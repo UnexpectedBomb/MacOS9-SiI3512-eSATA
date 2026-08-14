@@ -21,6 +21,10 @@
 #include <OSUtils.h>          /* Delay() */
 #include <Resources.h>        /* Get1Resource (M6.2a boot self-install) */
 #include <Files.h>            /* FSWrite boot log (M6.2a) */
+#include <Folders.h>          /* FindFolder (v71 DCE log)                       */
+#include <Script.h>           /* smSystemScript (v71 DCE log)                   */
+#include <MixedMode.h>        /* v71: NewRoutineDescriptor for the DCE dispatch UPP */
+#include <Notification.h>     /* v71: NMInstall retry trampoline                */
 
 #include "sil3512.h"
 
@@ -433,6 +437,212 @@ OSStatus sil_os_initialize(void *initInfo)
     return sil_disk_scan_and_add(info->refNum);  /* AddDrive HFS partitions */
 }
 
+/* ═══════════════════════════════════════════════════════════════════════════════════════ *
+ * v71 — THE DCE DISPATCH FIX: make our parcel-claimed unit-table entry OPENABLE.
+ *
+ * THE BUG (v64/v69 on hardware): opening the ROM-claimed driver -- whether by the OS expert
+ * auto-open (flags 0x02) or explicitly via OpenInstalledDriver -- died with a PowerPC unmapped
+ * memory exception, branching through a wild pointer (v69: PC=0x9141003C, dCtlWindow read back
+ * as 0xFFFFFFFF). That address is in no part of our PEF, so the OS never reached our code.
+ *
+ * THE MECHANISM (root-caused by the sibling USB2 project, builds h87-h91, which hit the IDENTICAL
+ * crash via Apple System Profiler -- ASP walks the unit table and _Open's EVERY driver):
+ *   The USL's PARCEL machinery creates a claimed native driver's unit-table entry with a
+ *   NEVER-FINISHED dispatch chain:  DCE -> (+0x1E dCtlWindow) -> RoutineDescriptor -> TVector
+ *   whose code word is garbage. The Toolbox open path does, in effect,
+ *        CallUniversalProc(*(DCE + 0x1E), procInfo 0xFFF1, ...)
+ *   and so branches through whatever that unfinished chain holds. The ROM's OWN driver installer
+ *   fills the field with NewRoutineDescriptor(DoDriverIO, 0xFFF1, kPowerPCISA); the parcel path
+ *   never does. Apple's own parcel ndrvs survive only because their clients open them at boot.
+ *   ★ VERIFIED BYTE-EXACT AGAINST OUR OWN CRASH (2026-08-13): USB2's ROM anchor for the open
+ *   path's read of DCE+0x1E is MacROM base+0x18B598 = 0xFFD8B598, which is precisely the `bl`
+ *   we disassembled from the v69 MacsBug photo (DriverLoaderLib code base 0xFFD8B230 + 0x368),
+ *   with LR 0xFFD8B59C matching the photo to the byte. Two independent derivations, one bug.
+ *
+ * THE FIX: plant our own RoutineDescriptor for DoDriverIO in that slot, UNCONDITIONALLY.
+ *   ⚠ DO NOT "VALIDATE THEN REPAIR". USB2 burned three hardware runs learning this: h87 assumed
+ *   the field was empty (it held a real RD); h88 checked the RD's 0xAAFE magic (magic was fine,
+ *   left it alone, still crashed); h89 checked the descriptor's target was a plausible pointer
+ *   (it was -- and it pointed at the very TVector whose garbage code word became the faulting PC).
+ *   Each check was one level too shallow. Nothing has EVER successfully dispatched through a
+ *   parcel-claimed entry, so there is nothing to preserve: log the old chain and replace it.
+ *   The old RD is deliberately leaked (its allocator is unknown).
+ *
+ * WHY THIS MATTERS EVEN IF WE MOUNT BY ANOTHER ROUTE: any ROM parcel we ship is walked and opened
+ * by ASP; an unfixed entry crashes ASP exactly as USB2's did. This is mandatory for a shipping
+ * parcel, not merely a route to our own I/O.
+ * ═══════════════════════════════════════════════════════════════════════════════════════ */
+
+/* Our driver's unified entry point (sil3512_driver.c). Declared with the same opaque-pointer
+ * ABI that file uses, so taking its address here is exact. */
+extern OSStatus DoDriverIO(void *spaceID, void *cmdID, void *contents,
+                           UInt32 code, UInt32 kind);
+
+/* A REPORTING CHANNEL THAT CANNOT BE SILENCED. The driver log goes quiet at the end of
+ * kInitialize (gLogQuiet) and the mount log only opens around PBMountVol, so a fix that lands
+ * post-boot would be invisible in both -- and "an instrument that cannot report is how a miss
+ * hides" (USB2 h87 lost a run exactly that way). Bounded by construction: a handful of lines,
+ * once per boot, never from an interrupt and never from inside a File Manager call chain. */
+/* ⚠ BOOT SAFETY -- the invariant that made v65/v69 boot to a stable desktop is that the
+ * ROM-claimed driver's kInitialize does NOTHING risky: no hardware, no Delay, no DMA, and no
+ * File Manager. kInitialize runs at EARLY boot, before the File Manager is up at top level.
+ * So the kInitialize pass of the DCE fix runs SILENT: gDceMayLog stays 0 until the post-boot
+ * NM response sets it, which is the same "the File Manager is ready now" moment sil3512_disk.c
+ * already relies on to mount. A log line is not worth reintroducing a boot hang.
+ * ⇒ CONSEQUENCE FOR READING A RUN: if "SiI3512 DCE Log" does not exist at all after a boot,
+ * the post-boot NM never fired (NMInstall failed at kInitialize) -- that absence is itself the
+ * diagnosis, not a missing instrument. */
+static int gDceMayLog = 0;
+static short gXLog = 0, gXVol = 0;
+static void XWrite(const char *s)
+{
+    long n = 0, one = 1, d; char cr = '\r'; FSSpec sp;
+    if (!gDceMayLog) return;
+    if (!gXLog) {
+        if (FindFolder(kOnSystemDisk, kSystemFolderType, kDontCreateFolder, &gXVol, &d) != noErr) return;
+        if (FSMakeFSSpec(gXVol, d, "\pSiI3512 DCE Log", &sp) == noErr) FSpDelete(&sp);
+        if (FSpCreate(&sp, 'ttxt', 'TEXT', smSystemScript) != noErr) return;
+        if (FSpOpenDF(&sp, fsRdWrPerm, &gXLog) != noErr) { gXLog = 0; return; }
+    }
+    if (gXLog) { while (s[n]) n++; (void)FSWrite(gXLog, &n, (Ptr)s);
+        (void)FSWrite(gXLog, &one, (Ptr)&cr); (void)FlushVol(NULL, gXVol); }
+}
+static void XWriteX(const char *label, unsigned long v)
+{
+    char b[112]; int i = 0, j; static const char hx[] = "0123456789ABCDEF";
+    while (label[i] && i < 88) { b[i] = label[i]; i++; }
+    b[i++] = ' '; b[i++] = '0'; b[i++] = 'x';
+    for (j = 28; j >= 0; j -= 4) b[i++] = hx[(v >> j) & 0xF];
+    b[i] = 0; XWrite(b);
+}
+
+/* Plausibility gate for every pointer we chase. Deliberately narrow: RAM only. A wild value
+ * (0, 0xFFFFFFFF, unaligned, MMIO/ROM space) must never be dereferenced -- we are repairing a
+ * crash, not reproducing it. */
+static int sil_dce_ptr_ok(UInt32 a) { return a >= 0x1000UL && a < 0x60000000UL && (a & 1) == 0; }
+
+static int gDceDone = 0;   /* latches only on a successful plant, so a miss stays re-callable */
+
+void sil_os_fix_native_dce(void)
+{
+    void **utab; int n, i, found = 0, planted = 0;
+
+    if (gDceDone) return;
+    utab = *(void ** volatile *)0x011CUL;          /* UTableBase  */
+    n    = (int)*(volatile short *)0x01D2UL;       /* UnitNtryCnt */
+    if (!sil_dce_ptr_ok((UInt32)utab) || n <= 0 || n > 1024) {
+        XWriteX("!! DCE unit table unavailable (retry will run post-boot); UTableBase", (UInt32)utab);
+        return;
+    }
+
+    for (i = 0; i < n; i++) {
+        void *dceh, *dce; unsigned char *drvr, *p; UInt32 v;
+
+        dceh = utab[i];
+        if (!sil_dce_ptr_ok((UInt32)dceh)) continue;
+        dce = *(void * volatile *)dceh;                    /* the unit table holds DCtlHandles */
+        if (!sil_dce_ptr_ok((UInt32)dce)) continue;
+        drvr = *(unsigned char * volatile *)dce;           /* dCtlDriver +0x00 -> DRVR header */
+        if (!sil_dce_ptr_ok((UInt32)drvr)) continue;
+
+        /* Match on the Pascal driver name at header+0x12 -- the field MacsBug displays, and the
+         * one USB2 confirmed on hardware (an open PB's ioNamePtr == DCE+0x38+0x12). Ours is
+         * TheDriverDescription.driverName = {11, "SiI3512SATA"}. */
+        if (drvr[0x12] != 11 ||
+            drvr[0x13] != 'S' || drvr[0x14] != 'i' || drvr[0x15] != 'I' || drvr[0x16] != '3' ||
+            drvr[0x17] != '5' || drvr[0x18] != '1' || drvr[0x19] != '2' || drvr[0x1A] != 'S' ||
+            drvr[0x1B] != 'A' || drvr[0x1C] != 'T' || drvr[0x1D] != 'A') continue;
+        found++;
+
+        p = (unsigned char *)dce + 0x1E;                   /* dCtlWindow -- the open path's UPP slot */
+        v = ((UInt32)p[0] << 24) | ((UInt32)p[1] << 16) | ((UInt32)p[2] << 8) | (UInt32)p[3];
+        XWriteX("!! DCE found our unit entry; slot<<16|refNum",
+                ((UInt32)i << 16) | (UInt32)(UInt16)*(volatile short *)((char *)dce + 0x18));
+        XWriteX("!!   dCtlWindow (+0x1E) BEFORE -- the vector the open dies through", v);
+
+        /* Record the old chain for the log BEFORE replacing it: this is the evidence that our
+         * crash and USB2's are the same bug, and it costs nothing. Read-only, fully guarded. */
+        if (sil_dce_ptr_ok(v) && *(volatile UInt16 *)v == 0xAAFEu) {
+            UInt32 tgt = *(volatile UInt32 *)(v + 0x14);   /* RD+0x14 = procDescriptor */
+            XWriteX("!!   old RD magic OK; procDescriptor (RD+0x14)", tgt);
+            if (sil_dce_ptr_ok(tgt))
+                XWriteX("!!   old TVector code word -- the value that became PC on the v69 crash",
+                        *(volatile UInt32 *)tgt);
+        } else {
+            XWrite("!!   old slot is not even a valid RoutineDescriptor (v69 read it as 0xFFFFFFFF)");
+        }
+
+        {   THz oldZone = GetZone();
+            UniversalProcPtr upp;
+            /* SYSTEM ZONE is mandatory: this runs in whatever process hosts boot, and an RD in an
+             * application heap dangles the moment that application quits. */
+            SetZone(SystemZone());
+            upp = NewRoutineDescriptor((ProcPtr)DoDriverIO, 0x0000FFF1UL, kPowerPCISA);
+            SetZone(oldZone);
+            if (!upp) { XWrite("!! NewRoutineDescriptor FAILED -- entry left as found"); continue; }
+            v = (UInt32)upp;
+            /* Byte math, not a struct store: Toolbox structures are mac68k-aligned and a
+             * PPC-aligned hand-laid struct is exactly what silently broke USB2's h82 alert. */
+            p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16);
+            p[2] = (unsigned char)(v >> 8);  p[3] = (unsigned char)v;
+            planted++;
+            XWriteX("!!   dCtlWindow AFTER -- DoDriverIO UPP planted (procInfo 0xFFF1, PowerPC)", v);
+        }
+        /* No break: patch EVERY matching entry, not just the first. */
+    }
+
+    if (found && planted) {
+        gDceDone = 1;
+        XWrite("!! DCE fix LANDED -- the claimed driver should now be openable (and ASP-safe)");
+    } else if (!found) {
+        XWrite("!! DCE pass found no SiI3512SATA unit entry yet -- expected at kInitialize; "
+               "the post-boot retry must catch it");
+    }
+}
+
+/* THE RETRY. USB2 h88 proved the kInitialize-time pass usually finds NOTHING, because the USL
+ * registers the unit entry only AFTER kInitialize returns -- so a fix called once at init is a
+ * fix that never lands. USB2 retried from its periodic task-level pump; we have no pump, so we
+ * arm a Notification Manager request, which fires POST-BOOT at task level in the Finder's event
+ * loop (the same vehicle sil3512_disk.c already uses to mount). It re-arms itself until the plant
+ * succeeds. NMInstall only ENQUEUES, which is what makes arming it legal from kInitialize.
+ * Its own NMRec, never shared with the mount NM or any user-facing alert. */
+static NMRec gDceNM;
+static short gDceNMArmed = 0;
+static int   gDceTries   = 0;
+
+static pascal void SilDceNMResp(NMRecPtr nmReqPtr)
+{
+    (void)nmReqPtr;
+    gDceNMArmed = 0;
+    /* We are now post-boot at task level in the Finder's event loop: the File Manager is up, so
+     * the fix may report from here on. Everything the silent kInitialize pass did is re-derived
+     * (the walk is idempotent), so nothing is lost by having stayed quiet at boot. */
+    gDceMayLog = 1;
+    { char b[64]; int i = 0; const char *s = "!! DCE post-boot retry fired, attempt ";
+      while (s[i] && i < 48) { b[i] = s[i]; i++; }
+      b[i++] = (char)('0' + ((gDceTries + 1) % 10)); b[i] = 0; XWrite(b); }
+    sil_os_fix_native_dce();
+    /* Re-arm while it has not landed, up to a bound. A retry that could loop forever would be a
+     * permanent task-level tax on the Finder -- exactly the starvation USB2 spent twenty builds on. */
+    if (!gDceDone && ++gDceTries < 8) sil_dce_arm_retry();
+    else if (!gDceDone) XWrite("!! DCE fix never landed after 8 post-boot attempts -- entry absent?");
+}
+
+void sil_dce_arm_retry(void)
+{
+    if (gDceDone || gDceNMArmed) return;
+    { UInt8 *q = (UInt8 *)&gDceNM; long i; for (i = 0; i < (long)sizeof(gDceNM); i++) q[i] = 0; }
+    gDceNM.qType   = nmType;
+    gDceNM.nmMark  = 0;
+    gDceNM.nmIcon  = NULL;
+    gDceNM.nmSound = NULL;
+    gDceNM.nmStr   = NULL;                 /* no alert, no sound: a pure task-level trampoline */
+    gDceNM.nmResp  = NewNMUPP(SilDceNMResp);
+    gDceNM.nmRefCon = 0;
+    if (gDceNM.nmResp && NMInstall(&gDceNM) == noErr) gDceNMArmed = 1;
+}
+
 /* v69: ROM-CLAIM model. When claimed from the ROM parcel, kInitialize runs at EARLY boot, where
  * the full bring-up hangs (v63: Delay()/DMA before the timer + DMA services are up). So the ROM
  * driver splits it: kInitialize only STASHES the DriverInitInfo (node + refNum) and returns noErr
@@ -449,6 +659,13 @@ OSStatus sil_os_init_stash(void *initInfo)
     gInitNode   = info->deviceEntry;
     gInitRefNum = info->refNum;
     gBroughtUp  = 0;
+    /* v71: finish our unit-table entry's dispatch chain so the driver can be OPENED at all
+     * (see the long note at sil_os_fix_native_dce). Touches no hardware, no Delay, no DMA, no
+     * File Manager -- so it does not violate the v69 boot-safe kInitialize invariant. Called
+     * here AND retried from a post-boot NM, because the USL registers the unit entry AFTER
+     * kInitialize returns and this early call therefore usually finds nothing (USB2 h87/h88). */
+    sil_os_fix_native_dce();
+    sil_dce_arm_retry();
     return noErr;
 }
 OSStatus sil_os_open_bringup(void)

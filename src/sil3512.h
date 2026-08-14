@@ -50,6 +50,12 @@ extern sil_softc gSil;
 OSStatus sil_os_initialize(void *initInfo);   /* from DoDriverIO kInitializeCommand */
 OSStatus sil_os_init_stash(void *initInfo);   /* v69: kInitialize -- stash init info only (boot-safe) */
 OSStatus sil_os_open_bringup(void);           /* v69: kOpen -- deferred bring-up + AddDrive (post-boot) */
+/* v71: finish the parcel-claimed unit-table entry's dispatch chain (DCE+0x1E) so the driver can be
+ * OPENED at all -- the v64/v69 garbage-UPP crash. Idempotent, latches on success; safe to call from
+ * kInitialize. sil_dce_arm_retry() schedules a post-boot task-level retry (the USL registers the
+ * unit entry only AFTER kInitialize returns). See the long note in sil3512_os.c. */
+void     sil_os_fix_native_dce(void);
+void     sil_dce_arm_retry(void);
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
 OSStatus sil_find_node(void *outRegEntryID);  /* find node by vendor/device ID; RegEntryIDPtr */
 OSStatus sil_os_open(void);
