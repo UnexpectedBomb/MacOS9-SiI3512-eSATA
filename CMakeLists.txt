@@ -1,6 +1,38 @@
 cmake_minimum_required(VERSION 3.13)
 project(SiI3512SATA C)
 
+# ★★★★ v71 — THE LOG LEVEL LIVES HERE, IN ONE PLACE, AND RELEASE BUILDS SHIP AT 0.
+#   0 = banner only (SHIPPING)     1 = "!!" findings + mount outcomes     2 = full per-I/O trace
+#
+# WHY A COMPILE-TIME SWITCH AND NOT A SMARTER FLUSH POLICY. Every log line in this driver is
+# FSWrite + FSWrite + FlushVol on the BOOT volume, synchronously. The sibling USB2 project MEASURED
+# that at ~190 ms PER LINE once the boot volume is busy, and a 160-line drain therefore held the
+# Finder's own thread for 30.7 seconds -- twice, to within 2%. Its mount path was never at fault;
+# the instrument was the disease. Its worst pump body went 30,872 ms -> 32 ms by compiling the
+# logging out, and only then did it get 5/5 clean boots after ~20 builds at a ~50% failure rate.
+# ⚠ It first tried NARROWING the window instead (cut the drain 384->6 lines AND stood it down 30 s
+# from AddDrive) -- that passed three runs and failed on the fourth. At level 0 the code is not
+# there, so a pass cannot be a coincidence of timing. Do not "tune" this back into a runtime gate.
+#
+# ⚠ THIS DRIVER'S OWN VERSION OF THE TRAP: gLogQuiet (sil3512_disk.c) is exactly a narrowed window
+# -- a RUNTIME flag set at the end of kInitialize. It stays (it is still the right thing during a
+# mount), but it is not the protection; the compile-time level is. And note WHY it matters here:
+# sil_disk_status/control/read/write are called BY THE FILE MANAGER, so any logging reachable from
+# DoDriverIO is inside an FM call chain, not merely "at task level".
+#
+# The banner is deliberately EXEMPT at every level: a run whose log has no banner is void, so run
+# validation must survive the shipping configuration.
+# ⚠ THE DEFAULT IS 1, NOT 2 -- a deliberate change from this driver's history. Level 2 is the OLD
+# behaviour (a synchronous FSWrite+FlushVol per I/O), and it is now a thing you must ASK for. The
+# next hardware run needs level 1 anyway: it is the level at which the DCE fix reports whether it
+# landed, and USB2 lost a run to exactly that being invisible. Release builds pass 0.
+set(SIL_LOG_LEVEL 1 CACHE STRING "0=banner only (ship), 1=!! findings + mount outcomes, 2=full trace")
+add_compile_definitions(SIL_LOG_LEVEL=${SIL_LOG_LEVEL})
+message(STATUS "SiI3512: SIL_LOG_LEVEL = ${SIL_LOG_LEVEL}")
+# NOTE: no PAINT axis yet -- this driver has no framebuffer watchdog. When the USB2 screen painter
+# is ported over (a log cannot be written by the thing whose death it reports), add SIL_PAINT here
+# in the same one-place style, never as a per-source #define.
+
 # Native PCI driver for the SiI3512 (LaCie 130823). Pipeline mirrors ../usb2-ehci:
 # SHARED lib -> MakePEF -> Rez wrap as file type 'ndrv'. M2 adds the bring-up/
 # command-engine sources and links the OS import libs.

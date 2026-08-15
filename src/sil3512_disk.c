@@ -56,12 +56,28 @@ static void DLogOpen(void)
     if (FSpCreate(&sp, 'ttxt', 'TEXT', smSystemScript) != noErr) return;
     if (FSpOpenDF(&sp, fsRdWrPerm, &gDLog) != noErr) gDLog = 0;
 }
-static void DWrite(const unsigned char *pstr)
+/* v71 LOG LEVELS (set in ONE place -- CMakeLists.txt, SIL_LOG_LEVEL; see the long note there).
+ * DWriteRaw is the actual File Manager write and is ALWAYS compiled, because the banner must
+ * survive the shipping level-0 configuration ("expected banner, or the run is void"). Everything
+ * else routes through the gated wrappers, so at level 0 the FSWrite/FlushVol calls -- the ~190 ms
+ * per line that held USB2's Finder thread for 30 seconds -- are simply not in the binary. */
+#ifndef SIL_LOG_LEVEL
+#define SIL_LOG_LEVEL 2
+#endif
+static void DWriteRaw(const unsigned char *pstr)
 {
     long n; char cr = '\r';
     if (!gDLog || gLogQuiet) return;
     n = pstr[0]; FSWrite(gDLog, &n, (Ptr)&pstr[1]); n = 1; FSWrite(gDLog, &n, &cr);
     FlushVol(NULL, gDVol);
+}
+static void DWrite(const unsigned char *pstr)
+{
+#if SIL_LOG_LEVEL >= 2
+    DWriteRaw(pstr);
+#else
+    (void)pstr;
+#endif
 }
 static void PApp(Str255 d, const char *s) { short l=d[0]; while(*s&&l<255)d[++l]=(unsigned char)*s++; d[0]=(unsigned char)l; }
 static void PAppN(Str255 d, long v) { Str255 n; short i; NumToString(v,n); for(i=1;i<=n[0]&&d[0]<255;i++)d[++d[0]]=n[i]; }
@@ -143,6 +159,12 @@ static int sil_diag_page(int mountPhase, int port, UInt32 lba){
 #endif /* SIL_DIAG_PAGEPROBE */
 static void DS(const char *s) { Str255 L; L[0]=0; PApp(L,s); DWrite(L); }
 static void DN(const char *s, long v) { Str255 L; L[0]=0; PApp(L,s); PAppN(L,v); DWrite(L); }
+/* v71: the identifying banner -- EXEMPT from SIL_LOG_LEVEL at every level, so a shipping level-0
+ * build can still be validated ("expected banner, or the run is void"). Bounded by construction:
+ * one line, once, at kInitialize, before gLogQuiet. Nothing else may use DWriteRaw -- a "critical"
+ * class that grows to cover the log is just the gate removed, with extra steps. */
+static void DBanner(const char *s, long v)
+{ Str255 L; L[0]=0; PApp(L,s); PAppN(L,v); DWriteRaw(L); }
 /* hex + ascii dump of n bytes (n<=64) after a label — for on-disk signatures */
 static void DHex(const char *label, const UInt8 *b, int n)
 {
@@ -172,6 +194,10 @@ static short  gMountRefNum  = 0;
 static short  gMLog = 0, gMVol = 0;
 static void MWrite(const char *s)
 {
+    /* v71: mount-outcome narrative -- level 1 and up. Lower risk than the per-I/O log (it is
+     * written only BEFORE and AFTER PBMountVol, never re-entrantly during a mount read), but it is
+     * still synchronous File Manager work on the boot volume, so it goes at ship. */
+#if SIL_LOG_LEVEL >= 1
     long n = 0, one = 1, d; char cr = '\r'; FSSpec sp;
     if (!gMLog) {
         if (FindFolder(kOnSystemDisk, kSystemFolderType, kDontCreateFolder, &gMVol, &d) != noErr) return;
@@ -181,6 +207,9 @@ static void MWrite(const char *s)
     }
     if (gMLog) { while (s[n]) n++; (void)FSWrite(gMLog, &n, (Ptr)s);
         (void)FSWrite(gMLog, &one, (Ptr)&cr); (void)FlushVol(NULL, gMVol); }
+#else
+    (void)s;
+#endif
 }
 static void MWriteX(const char *label, long v)
 {
@@ -382,7 +411,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
     (void)NewGestaltValue('SiPg', (long)&gPageRec);
     DN("=== SiI3512 driver v61 DIAGNOSTIC: page/SCR-link probe (verdict -> Gestalt 'SiPg'), refNum=", refNum);
 #else
-    DN("=== SiI3512 driver v69 ROM-CLAIM (bring-up in kOpen; node SunrichSATA3512, expert-control 0x05, REAL mount I/O), refNum=", refNum);
+    DBanner("=== SiI3512 driver v71 ROM-CLAIM (DCE dispatch fix; bring-up in kOpen; node SunrichSATA3512, expert-control 0x05), refNum=", refNum);
 #endif
     DHex("  bar5(logical)", (const UInt8 *)&gSil.bar5, 4);
     DHex("  bar5cfg(0x24) ", (const UInt8 *)&gSil.bar5cfg, 4);

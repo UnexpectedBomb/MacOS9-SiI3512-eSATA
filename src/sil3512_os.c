@@ -496,6 +496,11 @@ static int gDceMayLog = 0;
 static short gXLog = 0, gXVol = 0;
 static void XWrite(const char *s)
 {
+    /* v71: this is the "!!" findings channel -- level 1 and up. It is what documents whether the
+     * DCE fix landed, so it must be present in a LEVEL 1 diagnostic build: USB2's h87 miss hid
+     * precisely because it reported into a level-0 log ("an instrument that cannot report is how a
+     * miss hides"). Bounded by construction: a handful of lines, once per boot. */
+#if SIL_LOG_LEVEL >= 1
     long n = 0, one = 1, d; char cr = '\r'; FSSpec sp;
     if (!gDceMayLog) return;
     if (!gXLog) {
@@ -506,6 +511,9 @@ static void XWrite(const char *s)
     }
     if (gXLog) { while (s[n]) n++; (void)FSWrite(gXLog, &n, (Ptr)s);
         (void)FSWrite(gXLog, &one, (Ptr)&cr); (void)FlushVol(NULL, gXVol); }
+#else
+    (void)s;
+#endif
 }
 static void XWriteX(const char *label, unsigned long v)
 {
@@ -692,6 +700,11 @@ OSStatus sil_os_open_bringup(void)
 static short gILog = 0;
 static void ILog(const char *s)
 {
+    /* v71: the INIT-vehicle install narrative -- level 1 and up. It runs at INIT time (before the
+     * Finder exists) so it cannot stall a mount, but it is still synchronous File Manager work and
+     * has no place in a shipping build. USB2 measured ~520 log lines written before the Finder even
+     * appears, which the user experienced as slow extension loading. */
+#if SIL_LOG_LEVEL >= 1
     long n = 0, one = 1; char cr = '\r'; FSSpec sp;
     if (!gILog) {
         if (FSMakeFSSpec(0, 0, "\pSiI3512 InstallMe Log", &sp) == noErr) (void)FSpDelete(&sp);
@@ -699,6 +712,9 @@ static void ILog(const char *s)
     }
     if (gILog) { while (s[n]) n++; (void)FSWrite(gILog, &n, (Ptr)s);
         (void)FSWrite(gILog, &one, (Ptr)&cr); (void)FlushVol(0, 0); }
+#else
+    (void)s;
+#endif
 }
 static void ILogX(const char *label, long v)
 {
