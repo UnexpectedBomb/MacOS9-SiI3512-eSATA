@@ -69,13 +69,37 @@ if not path.exists(OUR_PEF):
     raise SystemExit('driver PEF not found: %s  (build it first)' % OUR_PEF)
 
 injected = False
+was_update = False
 for (parent, folders, files) in os.walk(src):
     folders.sort(); files.sort()
     if 'Parcelfile' not in files:
         continue
-    if any(fnmatch.fnmatch(fn, 'SiI3512SATA*.pef') for fn in os.listdir(parent)):
-        print('SiI3512 PEF already present in %s — skipping (idempotent)' % parent)
+    # ★★★★ RE-INJECTION MUST UPDATE, NOT SKIP — AND NOT DUPLICATE. (2026-08-15, adopting the fix
+    # usb2-ehci/rom/usb_rom_inject.py already carries.) Two distinct bugs were in the old check:
+    #
+    #  1. IT MATCHED ONLY THE NAME WE WRITE. `SiI3512SATA.pef` is the source name; once tbxi has
+    #     BUILT the ROM and it is dumped again, our parcel comes back named after the parcel —
+    #     `SunrichSATA3512-1.0.pef`. So on an already-patched ROM the check MISSED, and a second
+    #     parcel entry would be appended (tbxi then deduplicates the two into hash-suffixed names,
+    #     leaving a ROM with two eSATA entries and no file under the expected name at all).
+    #  2. WHERE IT DID MATCH, IT SKIPPED ENTIRELY — printing "idempotent" while leaving the OLD
+    #     driver PEF in place. That is strictly worse than duplicating: re-running after a rebuild
+    #     silently ships the PREVIOUS driver, with a fresh ROM filename and a plausible log. It is
+    #     the "the thing you edited is NOT what gets shipped" trap, which has cost this family of
+    #     projects real hardware cycles.
+    #
+    # So: glob BOTH names, overwrite every copy found, and leave Parcelfile untouched. Re-running
+    # this script is now an UPGRADE.
+    existing = [fn for fn in os.listdir(parent)
+                if fnmatch.fnmatch(fn, 'SiI3512SATA*.pef')
+                or fnmatch.fnmatch(fn, 'SunrichSATA3512*.pef')]
+    if existing:
+        for fn in existing:
+            shutil.copy(OUR_PEF, path.join(parent, fn))
+        print('SiI3512 parcel already present in %s — UPDATED the driver in place (%s), '
+              'Parcelfile untouched' % (parent, ', '.join(existing)))
         injected = True
+        was_update = True
         continue
     shutil.copy(OUR_PEF, path.join(parent, PEF_NAME))
     with open(path.join(parent, 'Parcelfile'), 'a') as f:
