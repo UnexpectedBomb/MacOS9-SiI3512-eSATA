@@ -319,6 +319,27 @@ static sil_drive gDrives[SIL3512_N_PORTS * 2];
 static int gNDrives = 0;
 static UInt32 gWrLogCtr = 0;   /* v28: throttle bulk-write logging (DIZero) */
 
+/* ★★★ v71 (USB2 b15) — the kDriveIcon/kMediaIcon response blob, one per drive.
+ * Layout is fixed by the Device Manager: a 256-byte 'ICN#' (32x32 1-bit icon then its 32x32 mask)
+ * followed IMMEDIATELY by a Pascal string naming where the drive physically lives. It must be static
+ * (the caller keeps the pointer after we return) and filled without allocating or touching the File
+ * Manager, so it is safe from any execution level.
+ * The icon is left BLANK deliberately: a zeroed ICN#/mask is a well-formed icon that simply draws as
+ * nothing, and the defect being fixed here is a caller rendering GARBAGE from an unfilled csParam --
+ * not a missing picture. Drawing real art is a cosmetic follow-up, and inventing 256 bytes of icon by
+ * hand is exactly the kind of unverifiable change that has no place in a boot-path driver. */
+static struct { UInt8 icon[256]; UInt8 where[32]; } gIconWhere[SIL3512_N_PORTS * 2];
+static void icon_where_fill(int dv)
+{
+    UInt8 *w = gIconWhere[dv].where;
+    int n = 0;
+    const char *s = "SATA bus, drive ";
+    /* icon[] stays zeroed (static storage) -- a valid, blank ICN# + mask. */
+    while (s[n] && n < 24) { w[1 + n] = (UInt8)s[n]; n++; }
+    w[1 + n] = (UInt8)('1' + (dv & 7)); n++;      /* per-drive, so two drives never look like one */
+    w[0] = (UInt8)n;                              /* Pascal length byte */
+}
+
 static sil_drive *find_drive(short driveNum)
 {
     int i; for (i = 0; i < gNDrives; i++)
@@ -601,6 +622,22 @@ OSStatus sil_disk_status(void *pbv)
          * response is a SCALAR written into the param block (no pointer to deref) => safe,
          * unlike the v24 pointer-type-selector crash that forced decline-all. */
         if (sel == 'lpwr') { dg->driverGestaltResponse = 0; return noErr; }
+        /* ★★★ v71 (USB2 b14, hardware-validated): ANSWER kdgFlush ('flus') honestly. Disk First Aid
+         * asks it up to three times per drive per run BEFORE listing a volume, and a statusErr is why
+         * USB2's volumes listed late or not at all. We keep NO software write-cache (our DMA path is
+         * polled and a write completes only once the device has taken it), so canFlush = false and
+         * needsFlush = false is the truthful answer.
+         * ⚠ WHY THIS IS SAFE DESPITE OUR OWN SCAR: v39 answered 'minf' and PBMountVol FROZE, which is
+         * why v40/v49 went back to declining every selector. But the danger was never "answering" --
+         * it was answering a POINTER-type selector without fully filling what it points at (the v24
+         * crash). kdgFlush's two booleans live INSIDE the response field: no pointer, nothing to
+         * half-fill. Same reasoning that makes the 'lpwr' scalar above safe. */
+        if (sel == kdgFlush) {
+            DriverGestaltFlushResponse *fr = GetDriverGestaltFlushResponse(dg);
+            fr->canFlush = false; fr->needsFlush = false;
+            dg->driverGestaltResponse2 = 0;          /* belt: zero the second response word too */
+            return noErr;
+        }
         /* v49: REMOVED the v46 'devt'='disk' answer. It never stopped the audio-CD claim (Audio CD
          * Access claims via the CD Controls, not 'devt'), and it is the one mount-path behavior added
          * since v42's clean PC Exchange MS-DOS mount — the prime suspect for the v48-Audio-CD-removed
@@ -652,6 +689,30 @@ OSStatus sil_disk_control(void *pbv)
     if (cs == kDriveInfo) {
         pb->cntrlParam.csParam[0] = 0;   /* attributes: assert nothing */
         pb->cntrlParam.csParam[1] = 1;   /* drive type 1 = unspecified drive */
+        return noErr;
+    }
+    /* ★★★ v71 (USB2 b15, hardware-validated on three machines): FILL kDriveIcon (21) / kMediaIcon (22).
+     * The response is csParam[0..1] = POINTER to a 256-byte 'ICN#' (32x32 1-bit icon + mask) followed
+     * IMMEDIATELY by a Pascal "where" string describing the drive's physical location -- the line Disk
+     * First Aid renders under each volume. Acking these with the blanket noErr below leaves csParam
+     * UNTOUCHED, so the caller dereferences its own leftover stack long and renders the bytes 256 past
+     * it as a Pascal string: USB2 saw deterministic garbage identically across drives, builds, days and
+     * machines, and b15 proved this Control -- not kDriveInfo or kdgFlush -- was its source.
+     * ⚠ FILL, DO NOT DECLINE: our own v50a ring recorded the built-in HFS mounter issuing cs=21 and 22
+     * during a mount, and v44/v45 proved that blanket-declining Controls the mount path uses breaks it.
+     * The blob is static driver data (resident) so the pointer stays valid after we return, and it is
+     * filled by byte copies only -- no allocation, no File Manager -- so it is safe at any level.
+     * The where-string is PER DRIVE: byte-identical location responses for two drives make them look
+     * like one physical drive to a caller that groups volumes that way. */
+    if (cs == kDriveIcon || cs == kMediaIcon) {
+        sil_drive *d = find_drive(pb->cntrlParam.ioVRefNum);
+        int dv = 0, i; unsigned long a;
+        if (d) { for (i = 0; i < gNDrives; i++) if (&gDrives[i] == d) { dv = i; break; } }
+        if (dv < 0 || dv >= (int)(sizeof(gIconWhere)/sizeof(gIconWhere[0]))) dv = 0;
+        icon_where_fill(dv);
+        a = (unsigned long)&gIconWhere[dv];
+        pb->cntrlParam.csParam[0] = (short)(a >> 16);
+        pb->cntrlParam.csParam[1] = (short)(a & 0xFFFF);
         return noErr;
     }
     /* ⚠ THE DEFAULT STAYS noErr -- DO NOT "harden" IT TO controlErr. This is the proven config:
