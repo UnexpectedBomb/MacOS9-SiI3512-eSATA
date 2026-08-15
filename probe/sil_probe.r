@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x70, 0x00, development, 0x70, verUS,
-    "70.0", "70.0 SiI3512 driver-binding DIFF: CLAIMED (driver-ref) vs InstallDriverFromMemory reference; no open, no mount"
+    0x71, 0x00, development, 0x71, verUS,
+    "71.0", "71.0 SiI3512 OPEN the ROM-claimed driver (DCE dispatch fix) -> kOpen bring-up -> AddDrive -> PBMountVol"
 };

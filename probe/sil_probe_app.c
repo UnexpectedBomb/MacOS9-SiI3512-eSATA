@@ -46,6 +46,11 @@ static void PCatDec(Str255 d, long v){ char t[12]; short n=0; unsigned long u; i
   if(!u){PCat(d,"0");return;} while(u){t[n++]=(char)('0'+(u%10));u/=10;} while(n>0&&d[0]<255)d[++d[0]]=t[--n]; }
 static void PCatHex(Str255 d, unsigned long v, int digits){ static const char h[]="0123456789ABCDEF"; int i; for(i=digits-1;i>=0;i--) if(d[0]<255) d[++d[0]]=(unsigned char)h[(v>>(i*4))&0xF]; }
 
+/* Mounted-volume queue (VCB @ 0x0356): counting it before and after is how we detect a volume the
+ * OS mounted for us, independently of PBMountVol's own result. */
+#define kVCBQ ((QHdrPtr)0x0356L)
+static int VcbCount(void){ QHdrPtr q=kVCBQ; int n=0; QElemPtr e; if(!q)return 0; for(e=q->qHead;e&&n<200;e=e->qLink)n++; return n; }
+
 static short gLogRef=0,gLogVol=0; static Str255 gLines[80]; static short gN=0;
 static void LogOpen(void){ long dirID; FSSpec sp;
   if(FindFolder(kOnSystemDisk,kSystemFolderType,kDontCreateFolder,&gLogVol,&dirID)!=noErr)return;
@@ -134,20 +139,23 @@ int main(void)
     RegEntryID card; OSErr err;
     DriverRefNum claimedRef=0, instRef=0;
     Handle pefH; long pefLen;
+    short mine[8]; int nmine=0; int vcbBase=0, vcbNow=0;
 
     InitGraf(&qd.thePort); InitFonts(); InitWindows(); InitMenus();
     TEInit(); InitDialogs(NULL); InitCursor();
     LogOpen();
 
     bounds.left=12; bounds.top=40; bounds.right=12+620; bounds.bottom=40+460;
-    win=NewWindow(NULL,&bounds,"\pSiI3512 v70 - driver-binding DIFF (no open, no mount)",true,documentProc,(WindowPtr)-1L,false,0);
+    win=NewWindow(NULL,&bounds,"\pSiI3512 v71 - OPEN the claimed driver (the DCE fix) + mount",true,documentProc,(WindowPtr)-1L,false,0);
     if(win){ SetPort((GrafPtr)win); TextFont(kFontIDMonaco); TextSize(9);
-      MoveTo(8,20); DrawString("\pSiI3512 v70: DUMP the ROM-claimed driver binding vs a known-openable InstallDriverFromMemory binding.");
-      MoveTo(8,36); DrawString("\pThe v69 open crash (0x9141003C) means the claimed driver is un-openable; this finds the malformed field.");
-      MoveTo(8,52); DrawString("\pREAD-ONLY, no open, no MMIO, no mount. Reboot before each run (the reference install is resident)."); }
+      MoveTo(8,20); DrawString("\pSiI3512 v71: the driver plants its own DoDriverIO UPP at DCE+0x1E, so the claimed driver becomes OPENABLE.");
+      MoveTo(8,36); DrawString("\pStep 2 shows whether the fix landed; step 3 is the OPEN that crashed at v69 (PC=0x9141003C).");
+      MoveTo(8,52); DrawString("\pRequires the MASS-STORAGE ROM. Reboot before EACH run (the driver is resident and brings up once)."); }
 
-    Say("=== SiI3512 v70 : driver-binding DIFF (CLAIMED vs InstallDriverFromMemory reference) ===");
-    Say("  v69 open crash = wild UPP 0x9141003C in DriverLoaderLib; dCtlWindow=0xFFFFFFFF. NO open here.");
+    Say("=== SiI3512 v71 : OPEN the ROM-CLAIMED driver (DCE dispatch fix) -> bring-up -> mount ===");
+    Say("  v69 died in the OS's own open dispatch, branching through an unfinished DCE->RD->TVector");
+    Say("  chain (PC=0x9141003C, dCtlWindow=0xFFFFFFFF). The driver now finishes that chain itself.");
+    Say("  ALSO READ 'SiI3512 DCE Log' -- if that file does not exist, the post-boot NM never fired.");
     Say("");
 
     if (sil_find_node(&card)!=noErr){ Say("card NOT FOUND"); goto finish; }
@@ -179,22 +187,67 @@ int main(void)
         DumpWordsG("    driver-ptr",(unsigned long)dp,8); } }
     Say("");
 
-    /* [3] KNOWN-OPENABLE reference: install our SAME PEF the ordinary way. v68 proved
-     *     this binding's kOpen dispatch works. Do NOT open it -- only dump the binding. */
-    Say("[3] REFERENCE: InstallDriverFromMemory(our embedded PEF), then dump its binding:");
-    pefH = GetResource('sPEF',128);
-    if(!pefH){ Say("    embedded 'sPEF' 128 NOT FOUND -- cannot build the reference"); }
-    else {
-      HLock(pefH); pefLen=GetHandleSize(pefH);
-      { Str255 L; L[0]=0; PCat(L,"    PEF len="); PCatDec(L,pefLen); Out(L); }
-      err = InstallDriverFromMemory(*pefH, pefLen, "\pSiI3512SATA-ref", &card, 48, 127, &instRef);
-      { Str255 L; L[0]=0; PCat(L,"    InstallDriverFromMemory err="); PCatDec(L,(long)err);
-        PCat(L,"  instRef="); PCatDec(L,(long)instRef); Out(L); }
-      if(err==noErr && instRef!=0) DumpDriverInfo("INSTALLED-REF", instRef);
-    }
+    /* ⚠ v71 DELIBERATELY DOES NOT InstallDriverFromMemory A SECOND INSTANCE. v70 did that to get a
+     * known-openable binding to diff against, but v68 proved the two-driver harness STRUCTURALLY routes
+     * the mount through the WRONG driver (AddDrive tags the drive with the probe instance's refNum), so
+     * every result it produced was about an UNCLAIMED driver. The whole point now is the CLAIMED one. */
+    (void)pefH; (void)pefLen; (void)instRef;
+
+    if (claimedRef == 0) { Say("no claimed refNum -- cannot open. Is the MASS-STORAGE ROM installed?"); goto finish; }
+    vcbBase = VcbCount();
+
+    /* [3] THE MOMENT OF TRUTH. v64 (expert auto-open) and v69 (this call) both died here, in the OS's
+     * own open dispatch, branching through the unfinished DCE chain. If the driver's DCE fix landed,
+     * dCtlWindow above now holds OUR DoDriverIO UPP and this returns instead of crashing -- and the
+     * claimed driver's kOpen then does the bring-up + AddDrive. */
+    Say("[3] OpenInstalledDriver(CLAIMED) -- the call that crashed at v64 and v69 ...");
+    { OSErr oe = OpenInstalledDriver(claimedRef, fsRdWrPerm);
+      Str255 L; L[0]=0; PCat(L,"    OpenInstalledDriver result="); PCatDec(L,(long)oe); Out(L);
+      if (oe != noErr) { Say("    open FAILED (but did not crash) -- see 'SiI3512 Driver Log'"); goto finish; }
+      Say("    >>> THE CLAIMED DRIVER OPENED WITHOUT CRASHING <<<"); }
     Say("");
-    Say("[=] DIFF CLAIMED vs INSTALLED-REF: connID / fragMain / dCtlDriver / dCtlFlags /");
-    Say("    dCtlWindow / openCount. The field that differs is the open blocker.");
+
+    /* [4] the claimed driver's kOpen should have brought the card up and AddDrive'd its partitions. */
+    Say("[4] our drive(s) in the drive queue (dQRefNum == the CLAIMED refNum) ...");
+    { QHdrPtr q = GetDrvQHdr(); DrvQElPtr el = q ? (DrvQElPtr)q->qHead : 0;
+      while (el) {
+        if (el->dQRefNum == claimedRef) {
+          UInt32 sz = ((UInt32)el->dQDrvSz2<<16)|el->dQDrvSz;
+          Str255 L; L[0]=0; PCat(L,"    our drive#="); PCatDec(L,(long)el->dQDrive);
+          PCat(L," size(blks)="); PCatDec(L,(long)sz); Out(L);
+          if (nmine<8) mine[nmine++]=el->dQDrive;
+        }
+        el = (DrvQElPtr)el->qLink;
+      }
+    }
+    if (nmine==0) { Say("    no drives added -- the bring-up or the APM scan failed; see the Driver Log"); goto finish; }
+    Say("");
+
+    /* [5] the read that has never once succeeded through the CLAIMED driver: the File-Manager mount.
+     * THIS is the aperture-at-mount question that has been open since v66 -- does routing the mount
+     * through the claimed driver keep the taskfile aperture (bar5+0x87) alive? */
+    Say("[5] PBMountVol each -> OS 9's built-in HFS mounter (the aperture-at-mount test) ...");
+    for (i=0;i<nmine;i++) {
+        ParamBlockRec pb; UInt8 *p=(UInt8*)&pb; long j; Str255 vn;
+        for(j=0;j<(long)sizeof(pb);j++)p[j]=0;
+        pb.volumeParam.ioVRefNum = mine[i];
+        err = PBMountVol((ParmBlkPtr)&pb);
+        { Str255 L; L[0]=0; PCat(L,"    drive#="); PCatDec(L,(long)mine[i]);
+          PCat(L," PBMountVol result="); PCatDec(L,(long)err); Out(L); }
+        if (err==noErr || err==volOnLinErr) {
+            ParamBlockRec vp; UInt8 *q2=(UInt8*)&vp; for(j=0;j<(long)sizeof(vp);j++)q2[j]=0;
+            vn[0]=0; vp.volumeParam.ioNamePtr=vn; vp.volumeParam.ioVRefNum=mine[i]; vp.volumeParam.ioVolIndex=0;
+            if (PBGetVInfo(&vp,false)==noErr){ Str255 L; L[0]=0; PCat(L,"      >>> MOUNTED: '"); PCatP(L,vn); PCat(L,"' <<<"); Out(L); }
+            else Say("      mounted (volume name read failed)");
+        }
+    }
+
+    Say("[6] letting the mount settle (~8s), watching the volume queue ...");
+    { long dl=TickCount()+8*60; while(TickCount()<dl) (void)WaitNextEvent(0,&evt,3,NULL); }
+    vcbNow = VcbCount();
+    { Str255 L; L[0]=0; PCat(L,"    VCB volumes: "); PCatDec(L,(long)vcbBase); PCat(L," -> "); PCatDec(L,(long)vcbNow); Out(L); }
+    if (vcbNow > vcbBase) Say(">>> A NEW VOLUME MOUNTED -- CHECK THE DESKTOP = GOAL 2 <<<");
+    else                  Say("    no new volume in the VCB queue (see PBMountVol result above)");
 
 finish:
     Say("");

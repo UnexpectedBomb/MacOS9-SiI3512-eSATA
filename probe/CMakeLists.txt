@@ -23,6 +23,15 @@ add_application(SiI3512Probe
 
 target_include_directories(SiI3512Probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
+# SIL_HOST_APP: this is an APP linking the driver's sources, not the driver. It compiles
+# ../src/sil3512_os.c but NOT sil3512_driver.c, so the v71 DCE dispatch fix (which takes
+# DoDriverIO's address) has nothing to reference -- and repairing a unit-table entry from an app
+# would be meaningless anyway, besides planting a RoutineDescriptor into an application heap.
+# The gate compiles it to no-ops here. SIL_LOG_LEVEL is set explicitly rather than left to default,
+# so the app's copy of the driver sources logs at a known level instead of an accidental one.
+set(SIL_LOG_LEVEL 1 CACHE STRING "0=banner only, 1=!! findings + mount outcomes, 2=full trace")
+target_compile_definitions(SiI3512Probe PRIVATE SIL_HOST_APP=1 SIL_LOG_LEVEL=${SIL_LOG_LEVEL})
+
 # Same CFM import libs the driver uses, plus DriverLoaderLib for InstallDriverFromMemory.
 target_link_libraries(SiI3512Probe
     PCILib DriverServicesLib NameRegistryLib DriverLoaderLib InterfaceLib)

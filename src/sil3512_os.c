@@ -473,6 +473,17 @@ OSStatus sil_os_initialize(void *initInfo)
  * parcel, not merely a route to our own I/O.
  * ═══════════════════════════════════════════════════════════════════════════════════════ */
 
+/* ⚠ DRIVER-ONLY. The probe/host APP compiles this file too (for sil_find_node, the bring-up, the DMA
+ * helpers) but NOT sil3512_driver.c, so DoDriverIO does not exist there. More importantly the fix would
+ * be MEANINGLESS in an app: an app has no unit-table entry of its own to repair, and planting a
+ * RoutineDescriptor that points into an application heap is the exact dangling-UPP hazard the system-zone
+ * allocation below exists to avoid. So in host-app builds these become no-ops and sil_os_init_stash's
+ * calls harmlessly do nothing. */
+#ifdef SIL_HOST_APP
+void sil_os_fix_native_dce(void) { }
+void sil_dce_arm_retry(void)     { }
+#else
+
 /* Our driver's unified entry point (sil3512_driver.c). Declared with the same opaque-pointer
  * ABI that file uses, so taking its address here is exact. */
 extern OSStatus DoDriverIO(void *spaceID, void *cmdID, void *contents,
@@ -492,6 +503,9 @@ extern OSStatus DoDriverIO(void *spaceID, void *cmdID, void *contents,
  * ⇒ CONSEQUENCE FOR READING A RUN: if "SiI3512 DCE Log" does not exist at all after a boot,
  * the post-boot NM never fired (NMInstall failed at kInitialize) -- that absence is itself the
  * diagnosis, not a missing instrument. */
+#ifndef SIL_LOG_LEVEL
+#define SIL_LOG_LEVEL 2        /* default = full; the build sets it (see CMakeLists) */
+#endif
 static int gDceMayLog = 0;
 static short gXLog = 0, gXVol = 0;
 static void XWrite(const char *s)
@@ -650,6 +664,7 @@ void sil_dce_arm_retry(void)
     gDceNM.nmRefCon = 0;
     if (gDceNM.nmResp && NMInstall(&gDceNM) == noErr) gDceNMArmed = 1;
 }
+#endif /* SIL_HOST_APP */
 
 /* v69: ROM-CLAIM model. When claimed from the ROM parcel, kInitialize runs at EARLY boot, where
  * the full bring-up hangs (v63: Delay()/DMA before the timer + DMA services are up). So the ROM
