@@ -474,6 +474,13 @@ static OSStatus disk_io(void *pbv, int isWrite)
     UInt32 lba, nblk; int ok, doLog; Str255 L;
     if (d == 0) d = (gNDrives > 0) ? &gDrives[0] : 0;    /* single-drive fallback */
     if (d == 0) { DS("  NO DRIVE"); return paramErr; }
+    /* ★ v71 (USB2 n25): the medium being GONE is not the medium being BAD, and the File Manager
+     * tells the two apart purely by our error code. offLinErr (-65, "R/W requested for an off-line
+     * drive") => the FM treats the medium as ABSENT and stays quiet; ioErr (-36) is its cue that
+     * the disk is DAMAGED, which is what produces the "there may be a problem with the disk" alert
+     * on a drive that is merely unplugged. Report absence honestly BEFORE touching any MMIO -- this
+     * also keeps a departed device off the taskfile entirely. */
+    if (!gSil.inited || !gSil.port[d->port].present) { DS("  MEDIA ABSENT -> offLinErr"); return offLinErr; }
     lba  = d->partStart + (UInt32)(pb->ioParam.ioPosOffset / 512);
     nblk = (UInt32)(pb->ioParam.ioReqCount / 512);
     if (nblk == 0) { pb->ioParam.ioActCount = 0; return noErr; }
@@ -606,5 +613,23 @@ OSStatus sil_disk_control(void *pbv)
      * as before (the built-in mounter's cs=70 during mount is pmActive, per the v50a ring, so the
      * working mount path is untouched). Pairs with the 'lpwr'=false gate in sil_disk_status. */
     if (cs == 70 && pb->cntrlParam.csParam[0] != 0) return controlErr;
+    /* ★ v71 (from USB2's h87 fix 2 + its b14 DFA run): ANSWER kDriveInfo (23) instead of letting
+     * it fall through to the blanket noErr below. The v50a ring proved OS 9's built-in HFS mounter
+     * DOES issue cs=23 during a mount, and "return noErr with the caller's buffer untouched" is the
+     * exact disease h87 named at the Device Manager layer -- the caller then parses whatever
+     * happened to be in csParam as a drive-attribute word. USB2 validated these deterministic
+     * values empirically: high word = no attribute bits asserted, low word = drive type 1
+     * (unspecified). Deterministic and sane where garbage lived. */
+    if (cs == kDriveInfo) {
+        pb->cntrlParam.csParam[0] = 0;   /* attributes: assert nothing */
+        pb->cntrlParam.csParam[1] = 1;   /* drive type 1 = unspecified drive */
+        return noErr;
+    }
+    /* ⚠ THE DEFAULT STAYS noErr -- DO NOT "harden" IT TO controlErr. This is the proven config:
+     * USB2's shipping block driver deliberately keeps "accept every other control query with
+     * noErr" (usb_disk.c: "r24 keeps that EXACT behavior"), and eSATA has its own scar here --
+     * v44/v45 blanket-declined Controls and BROKE the mount, because csCodes the working mount
+     * path uses were among them. Honest-error hardening belongs at the DoDriverIO command level
+     * (already done: paramErr default) and at Status (statusErr default), not here. */
     return noErr;
 }
