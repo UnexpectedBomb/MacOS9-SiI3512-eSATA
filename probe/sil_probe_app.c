@@ -47,6 +47,15 @@
 typedef struct { short kind, csCode, ioVRefNum, pad; long p0, p1, usec; } SilRingRec;   /* v103: 20 B */
 typedef struct { UInt32 magic, count, cap; SilRingRec recs[64]; } SilRing;
 #define SIL_RING_MAGIC_EXPECTED 0x5369334dUL   /* 'Si3M' -- v103 layout, with per-op usec */
+/* ★ v104: mirror of the driver's health block (sil3512_disk.c: SilHealth, Gestalt 'Si3H').
+ * ⚠ KEEP IN SYNC; the magic+ver are checked before anything is printed. */
+typedef struct {
+    UInt32 magic, ver;
+    UInt32 inIo, inIoMax, reentryRefused;
+    UInt32 wedgeResets, dmaShorts, pioFallbacks, tfRefused, consecFail;
+    UInt32 ioOps, ioBlocks, writeEnabled, usePio, maxSect;
+    UInt32 lastLba, lastNblk, lastWasWrite, lastUsec;
+} SilHealthMirror;
 
 /* ★ v90: THE VERSION NOW COMES FROM ONE PLACE FOR THE WHOLE PROJECT -- SIL_DRIVER_VER in
  * sil3512.h, which this file already includes. A separate SIL_PROBE_VER drifted THREE TIMES
@@ -268,6 +277,38 @@ int main(void)
         Say("    Installing a second one would put two bus masters on one controller (that hung v95),");
         Say("    so nothing will be installed. Dumping the driver's I/O ring instead.");
         Say("");
+        /* ★★★★★ v104: THE HEALTH BLOCK FIRST -- it is small, and it carries the counters the ring
+         * cannot. gInIoMax is the one that matters most: this driver is NOT re-entrant, and a value
+         * above 1 means two File-Manager requests were in flight at once on one taskfile. It has been
+         * recorded since v85 and never once read out, because reading it needed a MacsBug session. */
+        { long hAddr = 0;
+          if (Gestalt('Si3H', &hAddr) == noErr && hAddr != 0) {
+            const SilHealthMirror *H = (const SilHealthMirror *)hAddr;
+            if (H->magic != 0x53693348UL) Say("    'Si3H' magic mismatch -- skipping health block.");
+            else { Str255 L;
+              Say("    -- DRIVER HEALTH --");
+              L[0]=0; PCat(L,"    re-entrancy: inIo="); PCatDec(L,(long)H->inIo);
+              PCat(L,"  MAX="); PCatDec(L,(long)H->inIoMax);
+              PCat(L,"  refused="); PCatDec(L,(long)H->reentryRefused);
+              PCat(L, H->inIoMax > 1 ? "   *** CONCURRENT FM REQUESTS HAPPENED ***"
+                                     : "   (1 = never re-entered, concurrency exonerated)"); Out(L);
+              L[0]=0; PCat(L,"    errors: wedgeResets="); PCatDec(L,(long)H->wedgeResets);
+              PCat(L," dmaShorts="); PCatDec(L,(long)H->dmaShorts);
+              PCat(L," pioFallbacks="); PCatDec(L,(long)H->pioFallbacks);
+              PCat(L," tfRefused="); PCatDec(L,(long)H->tfRefused);
+              PCat(L," consecFail="); PCatDec(L,(long)H->consecFail); Out(L);
+              L[0]=0; PCat(L,"    totals: ops="); PCatDec(L,(long)H->ioOps);
+              PCat(L," blocks-ok="); PCatDec(L,(long)H->ioBlocks);
+              PCat(L,"  writes="); PCat(L, H->writeEnabled ? "ON" : "OFF");
+              PCat(L,"  path="); PCat(L, H->usePio ? "PIO" : "DMA");
+              PCat(L,"  cap="); PCatDec(L,(long)H->maxSect); Out(L);
+              L[0]=0; PCat(L,"    last op: lba="); PCatDec(L,(long)H->lastLba);
+              PCat(L," nblk="); PCatDec(L,(long)H->lastNblk);
+              PCat(L,"  "); PCat(L, H->lastWasWrite ? "WRITE" : "read");
+              PCat(L,"  usec="); PCatDec(L,(long)H->lastUsec); Out(L);
+              Say(""); }
+          } else Say("    Gestalt('Si3H') absent (driver older than v104).");
+        }
         if (Gestalt('Si3L', &ringAddr) != noErr || ringAddr == 0) {
             Say("    Gestalt('Si3L') absent -- no ring to read. REBOOT and run once to start fresh.");
             goto finish;

@@ -186,6 +186,26 @@ static void D1X(const char *str, unsigned long v)
  * fault. Its ADDRESS is printed in the scan-end baseline dump, so after a crash ONE MacsBug command
  * (dm <addr> 100) yields the complete gated-state picture, field-aligned with the baseline. */
 static int gInIo = 0, gInIoMax = 0;      /* v85: FM-path re-entrancy depth + high-water */
+/* ★★★★★ v104 -- THE HEALTH BLOCK. Disk Copy's 521 MB checksum verify crashed to MacsBug, and the ring
+ * dump taken just before it was PERFECTLY clean: 7997 ops, every one stage 9 / ret 1, including a wide
+ * read of the volume's last block. So nothing the ring records was wrong -- which means the answer is
+ * in state the ring does not carry. The counter that matters most is gInIoMax: this driver is NOT
+ * re-entrant (a second request entering while the first is mid-PIO would interleave taskfile access on
+ * one port), and Disk Copy is exactly the kind of app that issues ASYNCHRONOUS File Manager reads,
+ * which the Device Manager can deliver below task level. gInIo > 1 at any point proves it happened; 1
+ * throughout exonerates concurrency and sends us elsewhere. It has been recorded in the pre-op stash
+ * since v85 and has NEVER been read out, because reading it needed a MacsBug session.
+ * Published via Gestalt so the second-launch dumper prints it -- memory only, no File Manager. */
+#define SIL_HEALTH_MAGIC 0x53693348UL    /* 'Si3H' */
+typedef struct {
+    UInt32 magic, ver;
+    UInt32 inIo, inIoMax, reentryRefused;
+    UInt32 wedgeResets, dmaShorts, pioFallbacks, tfRefused, consecFail;
+    UInt32 ioOps, ioBlocks, writeEnabled, usePio, maxSect;
+    UInt32 lastLba, lastNblk, lastWasWrite, lastUsec;
+} SilHealth;
+static SilHealth gHealth;
+static UInt32 gReentryRefused = 0;
 static UInt32 gOpLba = 0, gOpNblk = 0, gOpChunks = 0;   /* v87: current op geometry */
 typedef struct {
     UInt32 magic;          /* 'Si3S' */
@@ -746,6 +766,8 @@ OSStatus sil_disk_scan_and_add(short refNum)
     gCsLog.magic = SIL_RING_MAGIC /* v103: 'Si3M' -- the record grew, so old dumpers must refuse */;
     gCsLog.count = 0; gCsLog.cap = SIL_CS_CAP;
     (void)NewGestaltValue('Si3L', (long)&gCsLog);   /* selector unchanged: it names the ring, not its layout */
+    gHealth.magic = SIL_HEALTH_MAGIC; gHealth.ver = 104;
+    (void)NewGestaltValue('Si3H', (long)&gHealth);  /* v104: the health block (see SilHealth) */
 #if SIL_DIAG_PAGEPROBE
     gPageRec.magic = 0x53695067UL /* 'SiPg' */; gPageRec.seq = 0;   /* mount-verdict stash */
     (void)NewGestaltValue('SiPg', (long)&gPageRec);
@@ -1359,6 +1381,16 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * concurrency. Memory only, stashed. */
     gInIo++;
     if (gInIo > gInIoMax) gInIoMax = gInIo;
+    /* ★★★★★ v104 -- REFUSE RE-ENTRY RATHER THAN INTERLEAVE. If a second request arrives while one is
+     * mid-transfer, the two would drive the SAME taskfile on the SAME port at once: one command's
+     * register setup landing inside another's DRQ stream. That is data corruption at best and a wedged
+     * controller at worst, and it is a plausible cause of the Disk Copy crash -- a 521 MB sustained
+     * read is the longest workload this driver has ever seen, and Disk Copy issues asynchronous reads.
+     * ioErr asks the File Manager to retry, which is exactly right: the first request will have
+     * finished by then. Counted, so the dump says whether this ever actually fires -- if
+     * reentryRefused stays 0 across a crashing run, concurrency is EXONERATED and the cause is
+     * elsewhere. Either way the driver no longer has an interleaving failure mode. */
+    if (gInIo > 1) { gReentryRefused++; gInIo--; return ioErr; }
     /* ★ v97: compute lba/nblk BEFORE stashing them. They were read one line above their own
      * assignment, so the pre-op stash -- the crash-forensics capture whose whole purpose is to say
      * which operation was in flight -- has been recording UNINITIALISED STACK for ten builds. The
@@ -1410,6 +1442,16 @@ static OSStatus disk_io(void *pbv, int isWrite)
     if (ok <= 0)      DS(isWrite ? "kW< FAIL" : "kR< FAIL");   /* always log failures */
     else if (doLog)   DHex(isWrite ? "kW< OK " : "kR< OK ", (UInt8 *)pb->ioParam.ioBuffer, 16);
     gInIo--;                               /* v85 */
+    /* v104: refresh the health block every op -- memory stores only, safe at any level. */
+    gHealth.inIo = (UInt32)gInIo;          gHealth.inIoMax = (UInt32)gInIoMax;
+    gHealth.reentryRefused = gReentryRefused;
+    gHealth.wedgeResets = gSil.wedgeResets; gHealth.dmaShorts = gSil.dmaShorts;
+    gHealth.pioFallbacks = gSil.pioFallbacks; gHealth.tfRefused = gSil.tfRefused;
+    gHealth.consecFail = gConsecFail;      gHealth.ioOps = gIoOps;
+    gHealth.ioBlocks = gIoBytes;           gHealth.writeEnabled = (UInt32)gSilWriteEnabled;
+    gHealth.usePio = (UInt32)gSilUsePio;   gHealth.maxSect = gSilMaxSect;
+    gHealth.lastLba = lba;                 gHealth.lastNblk = nblk;
+    gHealth.lastWasWrite = (UInt32)(isWrite ? 1 : 0); gHealth.lastUsec = gIoUsec;
     /* ★★★★★ v97 -- THE CIRCUIT BREAKER. PBMountVol has now hung indefinitely twice (v95, v96) and both
      * times the driver log was COMPLETE through the scan -- so the driver was alive and the mount was
      * spinning. The File Manager retries a failing read, and with a slow enough failure path that is

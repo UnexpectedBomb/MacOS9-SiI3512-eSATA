@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "103.0", "103.0 SiI3512: per-op microsecond timing in the ring -- measure throughput at last"
+    "104.0", "104.0 SiI3512: health block (gInIoMax at last) + refuse FM re-entry instead of interleaving"
 };
