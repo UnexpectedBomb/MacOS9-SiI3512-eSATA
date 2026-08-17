@@ -40,10 +40,13 @@
 #include <NameRegistry.h>
 #include "sil3512.h"
 
-/* ★ v73: ONE definition of the version, used by the window title, the banner and the log. The v72
- * run printed "v71" in its banner while the vers resource said 72.0 -- the run was genuinely v72,
- * but a log that misnames its own build breaks the "confirm the expected app" rule outright. */
-#define SIL_PROBE_VER "v88"
+/* ★ v90: THE VERSION NOW COMES FROM ONE PLACE FOR THE WHOLE PROJECT -- SIL_DRIVER_VER in
+ * sil3512.h, which this file already includes. A separate SIL_PROBE_VER drifted THREE TIMES
+ * (v72 printed "v71", v86 printed v85 by design, v89 printed "v88" by accident), and a log that
+ * misnames its own build violates the "confirm the expected app, or the run is void" rule. There is
+ * now exactly one string to bump, shared by the driver banner, the window title, the app banner and
+ * the log -- drift is structurally impossible. */
+#define SIL_PROBE_VER SIL_DRIVER_VER
 
 static void PCat(Str255 d, const char *s){ short l=d[0]; while(*s&&l<255)d[++l]=(unsigned char)*s++; d[0]=(unsigned char)l; }
 static void PCatP(Str255 d, const unsigned char *ps){ short l=d[0],i,n=ps[0]; for(i=1;i<=n&&l<255;i++)d[++l]=ps[i]; d[0]=(unsigned char)l; }

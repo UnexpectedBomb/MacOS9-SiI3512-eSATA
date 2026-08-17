@@ -583,12 +583,15 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
         if (!sil_dma_prepare(gStageP, bytes, isWrite, &prd, &ck)) return 0;
         gIoStage = 4;            /* v67: about to sil_ata_rw_dma */
         if (!sil_ata_rw_dma(&gSil, port, lba, (UInt16)n, prd, isWrite)) {
-            /* ★ v78: recovery moved HERE, the failure path -- the only place config cycles belong.
-             * One full remount_recover (wake/decode/BAR/re-map/re-init), one retry of this chunk. */
+            /* ★ v90: FAIL CLEANLY -- no heavyweight recovery, no immediate re-arm. The v89 trace showed
+             * the v78 retry path was what actually crashed the machine: a failed op triggered
+             * sil_remount_recover() (wake + decode + BAR re-map + COMRESET) and then instantly re-armed
+             * DMA on a chip that was still settling. With the completion condition fixed above these
+             * failures should not occur at all; if one does, returning the error is the honest answer
+             * and the File Manager can decide. Recovery stays available for the genuinely-unreachable
+             * case at op entry, where it is safe. */
             sil_dma_complete(ck, bytes);
-            (void)sil_remount_recover();
-            if (!sil_dma_prepare(gStageP, bytes, isWrite, &prd, &ck)) return 0;
-            if (!sil_ata_rw_dma(&gSil, port, lba, (UInt16)n, prd, isWrite)) { sil_dma_complete(ck, bytes); return 0; }
+            return 0;
         }
         sil_dma_complete(ck, bytes);
         if (!isWrite) BlockMoveData(gStageP, buf, (long)bytes);      /* staging -> FM buffer */

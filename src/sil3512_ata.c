@@ -224,12 +224,24 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
          * INTERRUPT before touching the taskfile; the IRQ latch is that same signal, readable from the
          * BMDMA status byte -- which lives in the global block that has NEVER faulted, in any run, in
          * any build. So we gate on the truth instead of the proxy, at zero risk. */
+        /* ★★★★★ v90 -- THE ACTUAL COMPLETION CONDITION. The v89 phase trace caught this red-handed:
+         *   1-block read  -> phase6 bmdma-st = 0x04  (IRQ set, ACTIVE clear)  -> completes cleanly
+         *   8-block read  -> phase6 bmdma-st = 0x05  (IRQ set, ACTIVE STILL SET) -> failed, then the
+         *                    retry path crashed the machine
+         * v84 broke out on IRQ alone. But IRQ means the DEVICE asserted INTRQ (its command is done);
+         * ACTIVE stays set until the HOST engine has drained the last of the data. Breaking out on IRQ
+         * alone therefore stops the bus-master engine MID-DRAIN, which is both a corrupt transfer and
+         * a half-torn-down engine -- and that is a race whose odds grow with transfer size, which is
+         * exactly the "probabilistic, size-correlated" behaviour that made this so hard to pin down.
+         * The SFF-8038i completion condition is BOTH: interrupt asserted AND the engine no longer
+         * active. ERR is the only early exit. */
         for (i = 0; i < 1200; i++) {
             st = sil_r8(sc->bar5, bm + SIL_BMDMA_STATUS);
-            if (st & (SIL_BMDMA_IRQ | SIL_BMDMA_ERR)) break;   /* true completion, or error */
+            if (st & SIL_BMDMA_ERR) break;                                  /* hard error */
+            if ((st & SIL_BMDMA_IRQ) && !(st & SIL_BMDMA_ACTIVE)) break;    /* TRUE completion */
             sil_delay_ms(1);
         }
-        if (!(st & (SIL_BMDMA_IRQ | SIL_BMDMA_ERR))) {
+        if (!(st & SIL_BMDMA_ERR) && !((st & SIL_BMDMA_IRQ) && !(st & SIL_BMDMA_ACTIVE))) {
             /* ★ v82 -- DMA never completed: the device is stalled mid-command. Stopping the HOST
              * engine does not abort the command the DEVICE is still executing (that was the old
              * code's fatal assumption -- its post-stop taskfile status read is where the machine

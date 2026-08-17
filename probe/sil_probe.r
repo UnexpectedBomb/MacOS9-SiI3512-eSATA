@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x89, 0x00, development, 0x89, verUS,
-    "89.0", "89.0 SiI3512 8-PHASE DMA TRACE around the ladder reads -- names the exact phase that dies"
+    0x90, 0x00, development, 0x90, verUS,
+    "90.0", "90.0 SiI3512 THE COMPLETION FIX: wait for IRQ set AND ACTIVE clear (v84 broke out mid-drain)"
 };
