@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x79, 0x00, development, 0x79, verUS,
-    "79.0", "79.0 SiI3512 I/O-window feasibility probe: BAR0-4 pairings + page-checked read of the I/O taskfile"
+    0x80, 0x00, development, 0x80, verUS,
+    "80.0", "80.0 SiI3512 I/O probe ARMED: cmd bit0 (I/O decode) enabled at bring-up + readback-gated reads, rows-first"
 };

@@ -52,6 +52,7 @@ UInt32 sil_dma_max_sectors(void)
 #define kPCICommandReg    0x04
 #define kPCICacheLineReg  0x0C
 #define kPCIBAR5Reg       0x24    /* config offset of BAR5 (our MMIO window) */
+#define kPCICmdIOSpace    0x0001   /* v80: never set before -- the I/O BARs were never armed */
 #define kPCICmdMemSpace   0x0002
 #define kPCICmdBusMaster  0x0004
 /* v54: PCI capability list + Power-Management capability (to see/undo a D3 power-down) */
@@ -81,6 +82,14 @@ void sil_delay_ms(UInt32 ms)
     unsigned long ticks = (ms * 60UL + 999UL) / 1000UL;   /* ms -> ticks, round up */
     if (ticks < 1) ticks = 1;
     Delay(ticks, &fin);
+}
+
+/* v80: current PCI command register, for the I/O-window probe's arm check (disk.c has no PCI.h). */
+UInt16 sil_pci_cmd_read(void)
+{
+    UInt16 v = 0;
+    (void)ExpMgrConfigReadWord((RegEntryIDPtr)&gSil.node, (LogicalAddress)kPCICommandReg, &v);
+    return v;
 }
 
 /* Raw PCI cache-line-size register (in 32-bit dwords) — sata_sil.c derives the
@@ -269,7 +278,11 @@ OSStatus sil_bringup(void *nodeArg)
     /* enable Memory Space + Bus Master, preserving other Command bits */
     err = ExpMgrConfigReadWord(node, (LogicalAddress)kPCICommandReg, &cmd);
     if (err != noErr) return err;
-    cmd |= (kPCICmdMemSpace | kPCICmdBusMaster);
+    /* v80: also enable I/O decode. The v79 I/O-window probe faulted on its very first byte read
+     * IN THE HEALTHY STATE -- because command-register bit 0 (I/O Space Enable) had never been set
+     * by anyone: the card was ignoring I/O cycles outright, which also explains every MacsBug
+     * "unable to access" at F20004xx. One-time, at bring-up (task level) -- not a hot-path cycle. */
+    cmd |= (kPCICmdIOSpace | kPCICmdMemSpace | kPCICmdBusMaster);
     err = ExpMgrConfigWriteWord(node, (LogicalAddress)kPCICommandReg, cmd);
     if (err != noErr) return err;
 
