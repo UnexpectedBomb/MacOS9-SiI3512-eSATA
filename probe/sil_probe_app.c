@@ -43,7 +43,7 @@
 /* ★ v73: ONE definition of the version, used by the window title, the banner and the log. The v72
  * run printed "v71" in its banner while the vers resource said 72.0 -- the run was genuinely v72,
  * but a log that misnames its own build breaks the "confirm the expected app" rule outright. */
-#define SIL_PROBE_VER "v85"
+#define SIL_PROBE_VER "v86"
 
 static void PCat(Str255 d, const char *s){ short l=d[0]; while(*s&&l<255)d[++l]=(unsigned char)*s++; d[0]=(unsigned char)l; }
 static void PCatP(Str255 d, const unsigned char *ps){ short l=d[0],i,n=ps[0]; for(i=1;i<=n&&l<255;i++)d[++l]=ps[i]; d[0]=(unsigned char)l; }
@@ -154,16 +154,17 @@ int main(void)
     LogOpen();
 
     bounds.left=12; bounds.top=40; bounds.right=12+620; bounds.bottom=40+460;
-    win=NewWindow(NULL,&bounds,"\pSiI3512 " SIL_PROBE_VER " - true refNum from the open PB; full drive-queue dump",true,documentProc,(WindowPtr)-1L,false,0);
+    win=NewWindow(NULL,&bounds,"\pSiI3512 " SIL_PROBE_VER " - NO ROM: app-installed driver (vehicle pivot)",true,documentProc,(WindowPtr)-1L,false,0);
     if(win){ SetPort((GrafPtr)win); TextFont(kFontIDMonaco); TextSize(9);
       MoveTo(8,20); DrawString("\pSiI3512 v71: the driver plants its own DoDriverIO UPP at DCE+0x1E, so the claimed driver becomes OPENABLE.");
       MoveTo(8,36); DrawString("\pStep 2 shows whether the fix landed; step 3 is the OPEN that crashed at v69 (PC=0x9141003C).");
       MoveTo(8,52); DrawString("\pRequires the MASS-STORAGE ROM. Reboot before EACH run (the driver is resident and brings up once)."); }
 
-    Say("=== SiI3512 " SIL_PROBE_VER " : plant -> OPEN -> bring-up -> AddDrive -> mount ===");
-    Say("  v73 OPENED THE CLAIMED DRIVER (beacon step 9) -- the v64/v69 wall is DOWN. But AddDrive");
-    Say("  ran with refNum=0 (the USL passes none at kInitialize), so [4] found nothing. v74 takes");
-    Say("  the TRUE refNum from the open PB's ioRefNum and dumps the WHOLE drive queue.");
+    Say("=== SiI3512 " SIL_PROBE_VER " : NO ROM -- the APP installs the driver -> OPEN -> mount ===");
+    Say("  VEHICLE PIVOT: the Mac-OS-ROM parcel is retired for eSATA -- v51 proved the taskfile gate");
+    Say("  hits an InstallDriverFromMemory instance at the SAME bar5+0x87, so the claim never fixed it.");
+    Say("  This app installs the driver ITSELF: no ROM, healthy DCE for free, no plant needed.");
+    Say("  ** RUN THIS ON A ROM WITHOUT THE eSATA PARCEL (plain USB2_MDD_G4_ROM) -- one instance only. **");
     Say("");
 
     if (sil_find_node(&card)!=noErr){ Say("card NOT FOUND"); goto finish; }
@@ -217,8 +218,29 @@ int main(void)
      * every result it produced was about an UNCLAIMED driver. The whole point now is the CLAIMED one. */
     (void)pefH; (void)pefLen; (void)instRef;
 
-    if (claimedRef == 0) { Say("no claimed refNum -- cannot open. Is the MASS-STORAGE ROM installed?"); goto finish; }
     vcbBase = VcbCount();
+
+    /* ★★★★ v86 -- THE VEHICLE PIVOT. Install our OWN driver instance instead of using a ROM-claimed
+     * one. Rationale (all from our own hardware data): (a) v51 crashed at the IDENTICAL bar5+0x87 via
+     * disk_io->disk_rw->wait_not_busy while running an InstallDriverFromMemory instance -- so the gate
+     * is VEHICLE-INDEPENDENT and the ROM claim never fixed it; (b) an InstallDriverFromMemory instance
+     * gets a HEALTHY binding for free (v72 used exactly that as the known-good reference), so the
+     * entire DCE-plant subsystem is unnecessary here; (c) iteration cost drops from a ROM install to a
+     * file copy. The Mac-ROM parcel tooling stays committed and one command away -- this is a deferral
+     * of the delivery choice, not a deletion. Boot-from-card was never gated on the Mac ROM: it needs
+     * FCode in the CARD's flash, which this pivot does not touch. */
+    Say("[2c] InstallDriverFromMemory(our embedded PEF) -- the app IS the vehicle now ...");
+    pefH = GetResource('sPEF',128);
+    if(!pefH){ Say("    embedded 'sPEF' 128 NOT FOUND -- cannot install"); goto finish; }
+    HLock(pefH); pefLen = GetHandleSize(pefH);
+    { Str255 L; L[0]=0; PCat(L,"    PEF len="); PCatDec(L,pefLen); Out(L); }
+    err = InstallDriverFromMemory(*pefH, pefLen, "\pSiI3512SATA", &card, 48, 127, &instRef);
+    { Str255 L; L[0]=0; PCat(L,"    InstallDriverFromMemory err="); PCatDec(L,(long)err);
+      PCat(L,"  refNum="); PCatDec(L,(long)instRef); Out(L); }
+    if (err != noErr || instRef == 0) { Say("    install FAILED -- stopping"); goto finish; }
+    claimedRef = instRef;              /* everything downstream uses OUR refNum */
+    DumpDriverInfo("APP-INSTALLED", claimedRef);
+    Say("");
 
     /* ★★★ [2c] v72 THE REPAIR, DONE FROM HERE. The driver cannot repair itself: the Device Manager
      * dispatches every command through the very fragMain that is broken, so its kInitialize is never
@@ -226,22 +248,10 @@ int main(void)
      * DOES run -- so we walk the unit table, find our entry by the 'SiI3512SATA' name at
      * dCtlDriver+0x12, and point dCtlWindow at a RoutineDescriptor wrapping the HEALTHY fragMain
      * from [1]. The RD is allocated in the SYSTEM zone: this app quits, the driver does not. */
-    Say("[2c] PLANT the dispatch UPP over the healthy fragMain (system zone) ...");
-    if (goodMain == 0) { Say("    no healthy fragMain from [1] -- cannot repair; ABORTING before the open"); goto finish; }
-    { sil_dce_result r; int n = sil_dce_plant((void *)goodMain, &r);
-      Str255 L; L[0]=0;
-      PCat(L,"    entries found="); PCatDec(L,r.found);
-      PCat(L," planted=");          PCatDec(L,r.planted); Out(L);
-      L[0]=0; PCat(L,"    DCE=0x");     PCatHex(L,r.dce,8);
-      PCat(L,"  dCtlWindow BEFORE=0x"); PCatHex(L,r.before,8);
-      PCat(L,"  AFTER=0x");             PCatHex(L,r.after,8); Out(L);
-      if (r.found && sil_dce_ptr_ok_app(r.before)) {
-        /* Record what the OS had left there -- this is the v71 crash captured as data. */
-        DumpWordsG("    old vector (RD?)", r.before, 8);
-      }
-      if (n <= 0) { Say("    PLANT FAILED -- not opening (that would just reproduce the v71 crash)"); goto finish; }
-      Say("    >>> dCtlWindow now points at OUR RoutineDescriptor <<<"); }
-    Say("");
+/* v86: the DCE plant is NOT needed for an app-installed driver -- InstallDriverFromMemory
+     * produces a well-formed dispatch chain (v72 proved it by using this very instance as the
+     * known-good reference against the broken parcel-claimed one). Code retained in the driver for
+     * the day the ROM parcel returns. */
 
     /* [3] THE MOMENT OF TRUTH. v64 (expert auto-open) and v69 (this call) both died here, in the OS's
      * own open dispatch, branching through the unfinished DCE chain. If the driver's DCE fix landed,

@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x85, 0x00, development, 0x85, verUS,
-    "85.0", "85.0 SiI3512 CONTEXT DISCRIMINATOR: 12 spaced reads in the safe scan context + FM re-entrancy counter"
+    0x86, 0x00, development, 0x86, verUS,
+    "86.0", "86.0 SiI3512 NO ROM -- app-installed driver (vehicle pivot) + v85 spaced-read discriminator"
 };
