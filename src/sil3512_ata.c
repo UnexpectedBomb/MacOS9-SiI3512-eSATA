@@ -16,6 +16,13 @@
  */
 #include "sil3512.h"
 
+/* ★ v84: TASKFILE-ACCESS BEACON. Every fault this project has taken is a taskfile access, but we
+ * have never known WHICH one (entry ready-poll / register setup / command write / completion status).
+ * gTfSite is set immediately before each access class and stashed by the pre-op capture, so a fault
+ * names its own site in the next log. Pure store to a global -- costs nothing, cannot fault. */
+UInt32 gTfSite = 0;
+#define TF_SITE(n)  (gTfSite = (n))
+
 /* taskfile byte access relative to a port's tf base.
  * ★ v81: prefer the I/O-space window (BAR0/BAR2, sc->ioTF) over the BAR5 memory window. Every
  * taskfile fault this project has ever taken -- v50-era, v74-boot2 through v80 -- was a READ of the
@@ -65,6 +72,7 @@ int sil_ata_identify(sil_softc *sc, int port, UInt16 *id256)
 {
     int i;
 
+    TF_SITE(5);                                   /* v84: IDENTIFY (scan path) */
     tf_w8(sc, port, SIL_TF_DEVICE, SIL_DEV_LBA);      /* select drive 0, LBA   */
     if (!wait_not_busy(sc, port, 20000)) return 0;    /* v82: longer patience (GC stalls); the full
                                                        * erratum treatment lives in sil_ata_rw_dma --
@@ -142,6 +150,7 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
     sil_w8(sc->bar5, bm2, 0);
     sil_w8(sc->bar5, bm + SIL_BMDMA_CMD, 0);
 
+    TF_SITE(1);                                   /* v84: entry ready-poll */
     if (!wait_not_busy(sc, port, 20000)) {
         /* ★ v82 -- device still busy at op entry (DRAM-less-SSD GC stalls run for seconds; the TEAM
          * drive only started stalling once its FTL had real state -- which is why the only clean
@@ -165,6 +174,7 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
      * the first write to each register latches the high half. A 32-bit LBA
      * (all Mac OS 9 can address, up to 2 TB) lives entirely in bits 0..31, so
      * the high LBA bytes (bits 32..47) are legitimately zero here. */
+    TF_SITE(2);                                   /* v84: LBA/count register setup */
     if (sc->port[port].lba48) {
         tf_w8(sc, port, SIL_TF_NSECT, (UInt8)(count >> 8));   /* count bits 8..15 */
         tf_w8(sc, port, SIL_TF_LBAL,  (UInt8)(lba >> 24));    /* LBA bits 24..31  */
@@ -178,6 +188,7 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
     tf_w8(sc, port, SIL_TF_DEVICE,
           (UInt8)(SIL_DEV_LBA | (sc->port[port].lba48 ? 0 : ((lba >> 24) & 0x0F))));
 
+    TF_SITE(3);                                   /* v84: command write */
     tf_w8(sc, port, SIL_TF_COMMAND,
           sc->port[port].lba48
               ? (isWrite ? SIL_CMD_WRITE_DMA_EXT : SIL_CMD_READ_DMA_EXT)
@@ -193,12 +204,24 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
      * touches the taskfile. */
     {
         UInt32 i;
+        /* ★★★★ v84 -- THE COMPLETION GATE. Until now this loop broke when BMDMA ACTIVE cleared, and
+         * then read the taskfile. But per SFF-8038i, ACTIVE clearing only means the HOST engine ran
+         * out of PRD -- it does NOT mean the DEVICE finished the command. The real "transfer complete"
+         * signal is the IRQ latch (SIL_BMDMA_IRQ, bit 2), which our register map has always defined
+         * and this driver has never once checked. Reading the taskfile on the ACTIVE-clear proxy is
+         * therefore reading it while the command may still be in progress -- EXACTLY what sata_sil.c
+         * says the controller refuses ("will not give us access to the taskfile registers while a DMA
+         * is in progress"), and exactly the fault we have photographed eight times.
+         * This is FirmTek's interrupt discipline made polled: their driver waits for the completion
+         * INTERRUPT before touching the taskfile; the IRQ latch is that same signal, readable from the
+         * BMDMA status byte -- which lives in the global block that has NEVER faulted, in any run, in
+         * any build. So we gate on the truth instead of the proxy, at zero risk. */
         for (i = 0; i < 1200; i++) {
             st = sil_r8(sc->bar5, bm + SIL_BMDMA_STATUS);
-            if (!(st & SIL_BMDMA_ACTIVE)) break;
+            if (st & (SIL_BMDMA_IRQ | SIL_BMDMA_ERR)) break;   /* true completion, or error */
             sil_delay_ms(1);
         }
-        if (st & SIL_BMDMA_ACTIVE) {
+        if (!(st & (SIL_BMDMA_IRQ | SIL_BMDMA_ERR))) {
             /* ★ v82 -- DMA never completed: the device is stalled mid-command. Stopping the HOST
              * engine does not abort the command the DEVICE is still executing (that was the old
              * code's fatal assumption -- its post-stop taskfile status read is where the machine
@@ -220,6 +243,8 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
      * unmasked, INTA stayed asserted indefinitely. Masked now (hw.c), and the latch is dropped. */
     sil_w8(sc->bar5, bm + SIL_BMDMA_STATUS, (UInt8)(st | SIL_BMDMA_ERR | SIL_BMDMA_IRQ));
     if (st & SIL_BMDMA_ERR) return 0;
+    TF_SITE(4);                                   /* v84: post-completion status read */
     if (tf_r8(sc, port, SIL_TF_STATUS) & (SIL_ATA_ERR | SIL_ATA_DF)) return 0;
+    TF_SITE(0);                                   /* clean exit */
     return 1;
 }

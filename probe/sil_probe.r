@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x83, 0x00, development, 0x83, verUS,
-    "83.0", "83.0 SiI3512 FM path made MMIO-identical to the proven scan path (documented-regs-only stash) + DIPM caps logged"
+    0x84, 0x00, development, 0x84, verUS,
+    "84.0", "84.0 SiI3512 COMPLETION GATE: wait for the BMDMA IRQ latch (true transfer-complete) before any taskfile read + tf-site beacon + IDENTIFY/DIPM"
 };

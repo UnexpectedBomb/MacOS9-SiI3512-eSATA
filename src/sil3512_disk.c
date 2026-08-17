@@ -193,6 +193,7 @@ typedef struct {
     UInt32 sata1_sstatus;  /* bar5+0x184 */
     UInt32 cfgCmd, cfgBar, pmcsr, reinit;
     UInt32 wedges;         /* v83: wedgeResets at stash time (COMRESET-on-timeout count) */
+    UInt32 tfSite;         /* v84: 1=entry poll 2=reg setup 3=cmd write 4=completion read 5=identify */
 } SilPreOpStash;
 static SilPreOpStash gPreOp;
 static void preop_stash(void)
@@ -215,6 +216,7 @@ static void preop_stash(void)
     for (i = 3; i < 24; i++) gPreOp.sata0[i] = 0;
     gPreOp.sata1_sstatus = sil_r32(gSil.bar5, 0x184UL);   /* port1 SStatus -- same class, safe */
     gPreOp.wedges = gSil.wedgeResets;                     /* v83: expose the GC-stall counter */
+    { extern UInt32 gTfSite; gPreOp.tfSite = gTfSite; }   /* v84: last taskfile-access site attempted */
     /* v78: NO config cycles here. The v77 capture showed cfgCmd=0x0000 while the SAME stash's MMIO
      * reads (microseconds earlier) worked -- a config read returning garbage, which is exactly what
      * an unserialized CONFIG_ADDR/CONFIG_DATA race produces. The stash now reports the LAST failure-
@@ -608,6 +610,21 @@ OSStatus sil_disk_scan_and_add(short refNum)
         UInt32 mapCnt, e;
         /* v74: log EVERY port's link state at level 1 -- an absent drive used to produce NO line at
          * all. SStatus DET (low nibble) = 3 means device present + PHY up. */
+        /* ★ v84 (retry of the v83 edit, which silently failed to match): IDENTIFY on the SCAN path --
+         * proven-safe taskfile territory. Fills lba48/nSectors/model properly (the v69+ kOpen flow
+         * never identified, so lba48 was always 0), and logs words 76/78/79: word78 bit3 = DIPM
+         * SUPPORTED, word79 bit3 = DIPM ENABLED -- the go/no-go for the device-initiated
+         * link-power-management theory, still uncollected after v83. */
+        if (gSil.port[port].present) {
+            static UInt16 idbuf[256];
+            if (sil_ata_identify(&gSil, port, idbuf)) {
+                sil_ata_parse_identify(&gSil.port[port], idbuf);
+                D1N("  IDENTIFY ok; lba48=", (long)gSil.port[port].lba48);
+                D1X("    word76 (SATA capabilities)=0x", (unsigned long)idbuf[76]);
+                D1X("    word78 (SATA feat SUPPORTED)=0x", (unsigned long)idbuf[78]);
+                D1X("    word79 (SATA feat ENABLED)=0x", (unsigned long)idbuf[79]);
+            } else D1S("  IDENTIFY failed (continuing on the LBA28 path)");
+        }
         D1N("port ", port);
         D1X("  SStatus=0x", sil_scr_read(&gSil, port, SIL_SCR_STATUS));  /* v75: was reading SControl (0x300) */
         if (!gSil.port[port].present) { D1S("  -> no device (skip)"); continue; }
@@ -707,6 +724,9 @@ OSStatus sil_disk_scan_and_add(short refNum)
     { Str255 L; L[0]=0; PApp(L,"taskfile bases: port0=0x"); PAppHex(L, gSil.ioTF[0]);
       PApp(L," port1=0x"); PAppHex(L, gSil.ioTF[1]);
       PApp(L," (0 = BAR5 memory window fallback)"); DWriteRaw(L); }
+    { extern UInt32 gTfSite; Str255 L; L[0]=0;
+      PApp(L,"tf beacon site="); PAppN(L,(long)gTfSite);
+      PApp(L,"  wedgeResets="); PAppN(L,(long)gSil.wedgeResets); DWriteRaw(L); }
     D1Global("global block BASELINE (healthy, scan end):");
     { Str255 L; UInt32 off;   /* v77: SATA block baseline (SControl..SIEN..sfis) */
       for (off = 0x100; off < 0x160; off += 0x10) {
