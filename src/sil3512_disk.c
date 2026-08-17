@@ -185,6 +185,7 @@ static void D1X(const char *str, unsigned long v)
  * -- pure MMIO reads of proven-alive regions plus config cycles, no File Manager, nothing that can
  * fault. Its ADDRESS is printed in the scan-end baseline dump, so after a crash ONE MacsBug command
  * (dm <addr> 100) yields the complete gated-state picture, field-aligned with the baseline. */
+static int gInIo = 0, gInIoMax = 0;      /* v85: FM-path re-entrancy depth + high-water */
 typedef struct {
     UInt32 magic;          /* 'Si3S' */
     UInt32 seq;            /* how many FM ops reached the stash point */
@@ -194,6 +195,7 @@ typedef struct {
     UInt32 cfgCmd, cfgBar, pmcsr, reinit;
     UInt32 wedges;         /* v83: wedgeResets at stash time (COMRESET-on-timeout count) */
     UInt32 tfSite;         /* v84: 1=entry poll 2=reg setup 3=cmd write 4=completion read 5=identify */
+    UInt32 inIoMax;        /* v85: max concurrent disk_io depth seen (>1 = re-entrancy proven) */
 } SilPreOpStash;
 static SilPreOpStash gPreOp;
 static void preop_stash(void)
@@ -217,6 +219,7 @@ static void preop_stash(void)
     gPreOp.sata1_sstatus = sil_r32(gSil.bar5, 0x184UL);   /* port1 SStatus -- same class, safe */
     gPreOp.wedges = gSil.wedgeResets;                     /* v83: expose the GC-stall counter */
     { extern UInt32 gTfSite; gPreOp.tfSite = gTfSite; }   /* v84: last taskfile-access site attempted */
+    gPreOp.inIoMax = (UInt32)gInIoMax;                    /* v85 */
     /* v78: NO config cycles here. The v77 capture showed cfgCmd=0x0000 while the SAME stash's MMIO
      * reads (microseconds earlier) worked -- a config read returning garbage, which is exactly what
      * an unserialized CONFIG_ADDR/CONFIG_DATA race produces. The stash now reports the LAST failure-
@@ -724,6 +727,33 @@ OSStatus sil_disk_scan_and_add(short refNum)
     { Str255 L; L[0]=0; PApp(L,"taskfile bases: port0=0x"); PAppHex(L, gSil.ioTF[0]);
       PApp(L," port1=0x"); PAppHex(L, gSil.ioTF[1]);
       PApp(L," (0 = BAR5 memory window fallback)"); DWriteRaw(L); }
+    /* ★★★★ v85 -- THE CONTEXT DISCRIMINATOR. Everything about WHAT we do to the chip has now been
+     * eliminated (time, USB, interrupts, config races, warm state, power, our instruments,
+     * proxy-completion, DIPM). What remains untested is the CONTEXT: the scan path is native PPC in a
+     * tight loop and has never faulted; the File-Manager path arrives through the 68K emulator and
+     * Mixed Mode, SPACED OUT over time, and dies every run. This test reproduces the FM path's
+     * TIMING inside the scan path's safe context -- same disk_rw, same taskfile, but with FM-like
+     * gaps between ops -- and it can LOG, because gLogQuiet is not set yet and no File Manager call
+     * is in flight (the v58 re-entrancy freeze does not apply here).
+     * If a spaced read faults: the gate is TIMING/idle-related and now reproducible at task level
+     * with full logging -- an enormous debugging upgrade. If all 12 pass: the fault needs the FM /
+     * MixedMode context itself, which points at re-entrancy or the emulated-caller path. */
+    if (gNDrives > 0) {
+        int t; int okAll = 1;
+        UInt32 base = gDrives[0].partStart;
+        D1S("--- v85 spaced-read discriminator (FM-like gaps, safe context) ---");
+        for (t = 0; t < 12 && okAll; t++) {
+            UInt32 lba = base + (UInt32)t * 64UL;
+            D1N("  spaced read #", (long)t);
+            if (!disk_rw(gDrives[0].port, lba, 1, blk, 0)) {
+                D1N("    FAILED at #", (long)t); okAll = 0;
+            } else {
+                D1X("    ok; blk0=0x", ((unsigned long)blk[0] << 8) | blk[1]);
+            }
+            if (okAll) sil_delay_ms(400);      /* FM-like spacing between ops */
+        }
+        D1N("spaced-read result (1=all passed): ", (long)okAll);
+    }
     { extern UInt32 gTfSite; Str255 L; L[0]=0;
       PApp(L,"tf beacon site="); PAppN(L,(long)gTfSite);
       PApp(L,"  wedgeResets="); PAppN(L,(long)gSil.wedgeResets); DWriteRaw(L); }
@@ -790,11 +820,17 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * on a drive that is merely unplugged. Report absence honestly BEFORE touching any MMIO -- this
      * also keeps a departed device off the taskfile entirely. */
     if (!gSil.inited || !gSil.port[d->port].present) { DS("  MEDIA ABSENT -> offLinErr"); return offLinErr; }
+    /* ★ v85: RE-ENTRANCY COUNTER. This driver is not re-entrant: if the File Manager ever has two
+     * requests in flight, the second would arm a DMA while the first is mid-transfer -- taskfile
+     * access during DMA, the exact erratum. gInIo>1 at any point proves it; 1 throughout exonerates
+     * concurrency. Memory only, stashed. */
+    gInIo++;
+    if (gInIo > gInIoMax) gInIoMax = gInIo;
     preop_stash();   /* v77: crash-proof capture BEFORE any taskfile touch (see SilPreOpStash) */
     lba  = d->partStart + pb_block(pb);          /* v75: wide-aware (see pb_block) */
     nblk = (UInt32)(pb->ioParam.ioReqCount / 512);
-    if (nblk == 0) { pb->ioParam.ioActCount = 0; return noErr; }
-    if (isWrite && !gSilWriteEnabled) { DS("kW write-protected"); return wPrErr; }
+    if (nblk == 0) { pb->ioParam.ioActCount = 0; gInIo--; return noErr; }
+    if (isWrite && !gSilWriteEnabled) { DS("kW write-protected"); gInIo--; return wPrErr; }
     /* Log EVERY read (few, during mount) but only every 256th write: DIZero does a
      * full-volume zero pass and each DWrite is an FSWrite+FlushVol that would both
      * flood the log and cripple throughput. Failures are always logged. Logging
@@ -815,6 +851,7 @@ static OSStatus disk_io(void *pbv, int isWrite)
     pb->ioParam.ioActCount = (ok > 0) ? (long)(nblk * 512UL) : 0;
     if (ok <= 0)      DS(isWrite ? "kW< FAIL" : "kR< FAIL");   /* always log failures */
     else if (doLog)   DHex(isWrite ? "kW< OK " : "kR< OK ", (UInt8 *)pb->ioParam.ioBuffer, 16);
+    gInIo--;                               /* v85 */
     if (ok < 0) return offLinErr;          /* v75: device unreachable = ABSENT, not damaged (USB2 n25) */
     return (ok > 0) ? noErr : ioErr;
 }

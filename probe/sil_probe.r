@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x84, 0x00, development, 0x84, verUS,
-    "84.0", "84.0 SiI3512 COMPLETION GATE: wait for the BMDMA IRQ latch (true transfer-complete) before any taskfile read + tf-site beacon + IDENTIFY/DIPM"
+    0x85, 0x00, development, 0x85, verUS,
+    "85.0", "85.0 SiI3512 CONTEXT DISCRIMINATOR: 12 spaced reads in the safe scan context + FM re-entrancy counter"
 };
