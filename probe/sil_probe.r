@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "104.0", "104.0 SiI3512: health block (gInIoMax at last) + refuse FM re-entry instead of interleaving"
+    "105.0", "105.0 SiI3512: 48 MB sustained-read soak with a checksum oracle"
 };

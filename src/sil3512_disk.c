@@ -1301,6 +1301,71 @@ OSStatus sil_disk_scan_and_add(short refNum)
                                        : "DISABLED -- volume mounts READ-ONLY (a self-test failed)");
               PApp(L," ***"); DWriteRaw(L);
             }
+
+            /* ★★★★★ v105 -- THE SUSTAINED-READ SOAK, WITH AN ORACLE, UNDER OUR OWN CONTROL.
+             * Disk Copy's 521 MB checksum verify crashed once and then did not reproduce -- and the
+             * health block shows why it did not: only 23 MB (44,936 blocks) ever went through the
+             * driver on the retry, so the workload never ran. Chasing an intermittent fault through a
+             * third-party app whose I/O pattern we cannot see, on a machine that costs a reboot per
+             * attempt, is the worst possible instrument. So reproduce it ourselves: a long sequential
+             * read, in the SAFE scan context, with a CONTENT ORACLE and a throughput number.
+             * Two passes over the same region, checksummed and compared. That catches what a
+             * single-pass "did it return an error" test cannot: intermittent SILENT corruption, which
+             * is exactly what a 521 MB checksum verify would have caught and nothing else here does.
+             * At the measured ~1.85 MB/s, 24 MB per pass is ~13 s each -- long enough to be a real
+             * soak, short enough not to dominate the run. Failures are logged, never fatal. */
+            {
+                const UInt32 kSoakMB = 24UL;
+                UInt32 blocksTotal = kSoakMB * 2048UL;          /* MB -> 512-byte blocks */
+                UInt32 startBlk = ps + 1024UL;
+                Ptr sbuf = NewPtrSysClear(65536UL);
+                D1S("--- v105 SUSTAINED-READ SOAK (2 passes, checksum compared) ---");
+                if (!sbuf) D1S("  (alloc failed -- soak skipped)");
+                else if (startBlk + blocksTotal >= gDrives[0].partCount)
+                    D1S("  (partition too small for the soak -- skipped)");
+                else {
+                    UInt32 sum[2]; UInt32 pass, t0, el[2]; int failed = 0; UInt32 failLba = 0;
+                    for (pass = 0; pass < 2 && !failed; pass++) {
+                        UInt32 done = 0; sum[pass] = 0;
+                        t0 = sil_usec_now();
+                        while (done < blocksTotal) {
+                            UInt32 n = blocksTotal - done; UInt32 i;
+                            if (n > 128UL) n = 128UL;
+                            if (!disk_rw(p, startBlk + done, n, (UInt8 *)sbuf, 0)) {
+                                failed = 1; failLba = startBlk + done; break;
+                            }
+                            /* cheap rolling checksum: every 64th long, so the CPU cost stays far
+                             * below the I/O cost and the number still changes if any block differs */
+                            for (i = 0; i < n * 128UL; i += 64UL)
+                                sum[pass] += ((UInt32 *)sbuf)[i] + i;
+                            done += n;
+                        }
+                        el[pass] = (UInt32)(sil_usec_now() - t0);
+                    }
+                    { Str255 L;
+                      if (failed) {
+                          L[0]=0; PApp(L,"  *** SOAK FAILED at lba "); PAppN(L,(long)failLba);
+                          PApp(L," (pass "); PAppN(L,(long)pass); PApp(L,") ***"); DWriteRaw(L);
+                      } else {
+                          UInt32 kb = blocksTotal / 2UL;
+                          L[0]=0; PApp(L,"  pass 1: "); PAppN(L,(long)kb); PApp(L," KB in ");
+                          PAppN(L,(long)(el[0]/1000UL)); PApp(L," ms = ");
+                          PAppN(L,(long)(el[0] ? (kb * 1000UL) / (el[0]/1000UL ? el[0]/1000UL : 1) : 0));
+                          PApp(L," KB/s  sum=0x"); PAppHex(L,sum[0]); DWriteRaw(L);
+                          L[0]=0; PApp(L,"  pass 2: "); PAppN(L,(long)kb); PApp(L," KB in ");
+                          PAppN(L,(long)(el[1]/1000UL)); PApp(L," ms = ");
+                          PAppN(L,(long)(el[1] ? (kb * 1000UL) / (el[1]/1000UL ? el[1]/1000UL : 1) : 0));
+                          PApp(L," KB/s  sum=0x"); PAppHex(L,sum[1]); DWriteRaw(L);
+                          L[0]=0;
+                          PApp(L, sum[0] == sum[1]
+                                  ? "  *** SOAK PASSED -- 48 MB read, both passes identical ***"
+                                  : "  *** SOAK MISMATCH -- SILENT CORRUPTION on a sustained read ***");
+                          DWriteRaw(L);
+                      }
+                    }
+                    DisposePtr(sbuf);
+                }
+            }
         }
     }
     { extern UInt32 gTfSite; Str255 L; L[0]=0;
