@@ -172,6 +172,10 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
     sil_w8(sc->bar5, bm2, 0);
     sil_w8(sc->bar5, bm + SIL_BMDMA_CMD, 0);
     st = sil_r8(sc->bar5, bm + SIL_BMDMA_STATUS);
+    /* ★ v76: clear the IRQ|ERR latches at op END too (W1C), not only before the next op. The old
+     * pre-op-only clear left IRQ latched after the LAST op of a burst -- with the interrupt then
+     * unmasked, INTA stayed asserted indefinitely. Masked now (hw.c), and the latch is dropped. */
+    sil_w8(sc->bar5, bm + SIL_BMDMA_STATUS, (UInt8)(st | SIL_BMDMA_ERR | SIL_BMDMA_IRQ));
     if (st & SIL_BMDMA_ERR) return 0;
     if (tf_r8(sc, port, SIL_TF_STATUS) & (SIL_ATA_ERR | SIL_ATA_DF)) return 0;
     return 1;

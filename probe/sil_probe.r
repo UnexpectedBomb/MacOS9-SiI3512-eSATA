@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x75, 0x00, development, 0x75, verUS,
-    "75.0", "75.0 SiI3512 wide-positioning fix + issue-site guard + custom icon + SStatus instrument fix"
+    0x76, 0x00, development, 0x76, verUS,
+    "76.0", "76.0 SiI3512 interrupt hygiene: MASK SiI IRQs (polled driver) + end-of-op IRQ clear + global-block diff dump"
 };

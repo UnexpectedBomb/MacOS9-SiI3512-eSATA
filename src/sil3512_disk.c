@@ -175,10 +175,29 @@ static void D1S(const char *str)         { Str255 L; L[0]=0; PApp(L,str); DWrite
 static void D1N(const char *str, long v) { Str255 L; L[0]=0; PApp(L,str); PAppN(L,v); DWriteRaw(L); }
 static void D1X(const char *str, unsigned long v)
 { Str255 L; L[0]=0; PApp(L,str); PAppHex(L,v); DWriteRaw(L); }
+/* ★ v76: the GLOBAL-BLOCK dump -- the healthy-vs-gated diff instrument. bar5+0x00..0x4C covers the
+ * BMDMA regs (0x00/0x08), the FIFO cfgs (0x40/0x44) and SYSCFG (0x48) and contains NO taskfile
+ * window, so it is readable even in the gated state (proven: MacsBug read bar5+0x100 while +0x80
+ * faulted, same page). Logged at scan end (BASELINE) and from the guard's failure path (GATED) --
+ * one artifact, two states, diff by eye. */
+static void D1Global(const char *tag)
+{
+    UInt32 off; Str255 L;
+    L[0]=0; PApp(L,tag); DWriteRaw(L);
+    for (off = 0; off < 0x50; off += 0x10) {
+        L[0]=0; PApp(L,"  +"); PAppHex(L,off);
+        PApp(L,": "); PAppHex(L, sil_r32(gSil.bar5, off));
+        PApp(L," ");  PAppHex(L, sil_r32(gSil.bar5, off+4));
+        PApp(L," ");  PAppHex(L, sil_r32(gSil.bar5, off+8));
+        PApp(L," ");  PAppHex(L, sil_r32(gSil.bar5, off+12));
+        DWriteRaw(L);
+    }
+}
 #else
 static void D1S(const char *str)         { (void)str; }
 static void D1N(const char *str, long v) { (void)str; (void)v; }
 static void D1X(const char *str, unsigned long v) { (void)str; (void)v; }
+static void D1Global(const char *tag) { (void)tag; }
 #endif
 /* hex + ascii dump of n bytes (n<=64) after a label — for on-disk signatures */
 static void DHex(const char *label, const UInt8 *b, int n)
@@ -485,7 +504,11 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
             sil_pci_snapshot();
             healthy = (pst == 0 && pi->count >= 1) &&
                       ((gSil.snapCmd & 0x0006UL) == 0x0006UL) && (gSil.snapBar == gSil.bar5cfg);
-            if (!healthy) { DS("  decode/mapping DEAD after full recovery -> offLinErr"); return -1; }
+            if (!healthy) {
+                D1S("guard: decode/mapping DEAD after full recovery -> offLinErr");
+                D1Global("global block GATED (diff against the baseline above):");
+                return -1;
+            }
         }
     }
     (void)sil_pci_reassert();   /* v55: wake to D0 + (on the wake transition) re-init the controller before MMIO.
@@ -588,6 +611,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
     }
     DN("disk init done, drives added=", gNDrives);
     D1N("scan complete: drives added=", gNDrives);
+    D1Global("global block BASELINE (healthy, scan end):");
 
     /* v50 diagnostic (crash-free, pre-mount): dump the HFS Master Directory Block (partition block 2)
      * of the first added partition, to confirm it's an HFS/HFS+ volume that reads clean through our

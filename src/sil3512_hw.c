@@ -72,11 +72,19 @@ static void sil_program_fifo(sil_softc *sc, int port)
     }
 }
 
-/* Unmask a port's IDE interrupt in the global SYSCFG register. */
-static void sil_unmask_irq(sil_softc *sc, int port)
+/* ★★★ v76 — MASK the IDE interrupts. INVERTED from every version before it, which UNMASKED them
+ * (faithfully copied from sata_sil.c, where it is correct because Linux HAS an interrupt handler).
+ * We are a POLLED driver: no handler is ever installed, and the completion path only cleared the
+ * BMDMA IRQ latch BEFORE each op -- so from the final scan DMA's completion onward the card held
+ * INTA ASSERTED into an interrupt line nobody owns. That is the unserviced-level-interrupt landmine
+ * both USB2 precedents name (the B&W b9 storm; the shared-line chaining rule), and its delivery
+ * timing -- whenever that line is enabled/serviced, which varies boot to boot -- matches the
+ * "kOpen scan works, taskfile gated seconds later" signature exactly. A polled driver wants the
+ * chip's interrupts OFF, both ports, unconditionally. */
+static void sil_mask_irq(sil_softc *sc, int port)
 {
     UInt32 cfg = sil_r32(sc->bar5, SIL_SYSCFG);
-    cfg &= ~(SIL_MASK_IDE0_INT << port);
+    cfg |= (SIL_MASK_IDE0_INT << port);
     sil_w32(sc->bar5, SIL_SYSCFG, cfg);
 }
 
@@ -89,8 +97,7 @@ OSStatus sil_hc_init(sil_softc *sc)
         sil_program_fifo(sc, port);
         sil_apply_rerr_quirk(sc, port);
         sc->port[port].present = (UInt8)sil_port_linkup(sc, port);
-        if (sc->port[port].present)
-            sil_unmask_irq(sc, port);
+        sil_mask_irq(sc, port);          /* v76: BOTH ports, present or not -- polled driver */
         /* IDENTIFY + capacity/model come in M3 (command engine). */
     }
     return 0;
