@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x86, 0x00, development, 0x86, verUS,
-    "86.0", "86.0 SiI3512 NO ROM -- app-installed driver (vehicle pivot) + v85 spaced-read discriminator"
+    0x87, 0x00, development, 0x87, verUS,
+    "87.0", "87.0 SiI3512 SIZE LADDER: the 32->33 block multi-chunk boundary (timing already exonerated)"
 };

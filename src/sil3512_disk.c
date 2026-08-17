@@ -186,6 +186,7 @@ static void D1X(const char *str, unsigned long v)
  * fault. Its ADDRESS is printed in the scan-end baseline dump, so after a crash ONE MacsBug command
  * (dm <addr> 100) yields the complete gated-state picture, field-aligned with the baseline. */
 static int gInIo = 0, gInIoMax = 0;      /* v85: FM-path re-entrancy depth + high-water */
+static UInt32 gOpLba = 0, gOpNblk = 0, gOpChunks = 0;   /* v87: current op geometry */
 typedef struct {
     UInt32 magic;          /* 'Si3S' */
     UInt32 seq;            /* how many FM ops reached the stash point */
@@ -196,6 +197,8 @@ typedef struct {
     UInt32 wedges;         /* v83: wedgeResets at stash time (COMRESET-on-timeout count) */
     UInt32 tfSite;         /* v84: 1=entry poll 2=reg setup 3=cmd write 4=completion read 5=identify */
     UInt32 inIoMax;        /* v85: max concurrent disk_io depth seen (>1 = re-entrancy proven) */
+    UInt32 opLba, opNblk;  /* v87: the current op's LBA + block count as the FM asked for it */
+    UInt32 opChunks;       /* v87: chunks required (>1 = MULTI-CHUNK, never tested before v87) */
 } SilPreOpStash;
 static SilPreOpStash gPreOp;
 static void preop_stash(void)
@@ -220,6 +223,8 @@ static void preop_stash(void)
     gPreOp.wedges = gSil.wedgeResets;                     /* v83: expose the GC-stall counter */
     { extern UInt32 gTfSite; gPreOp.tfSite = gTfSite; }   /* v84: last taskfile-access site attempted */
     gPreOp.inIoMax = (UInt32)gInIoMax;                    /* v85 */
+    gPreOp.opLba = gOpLba; gPreOp.opNblk = gOpNblk;       /* v87: the failing op's geometry */
+    gPreOp.opChunks = gOpChunks;                          /* v87: chunks this op needs (>1 = multi-chunk) */
     /* v78: NO config cycles here. The v77 capture showed cfgCmd=0x0000 while the SAME stash's MMIO
      * reads (microseconds earlier) worked -- a config read returning garbage, which is exactly what
      * an unserialized CONFIG_ADDR/CONFIG_DATA race produces. The stash now reports the LAST failure-
@@ -739,20 +744,38 @@ OSStatus sil_disk_scan_and_add(short refNum)
      * with full logging -- an enormous debugging upgrade. If all 12 pass: the fault needs the FM /
      * MixedMode context itself, which points at re-entrancy or the emulated-caller path. */
     if (gNDrives > 0) {
-        int t; int okAll = 1;
-        UInt32 base = gDrives[0].partStart;
-        D1S("--- v85 spaced-read discriminator (FM-like gaps, safe context) ---");
-        for (t = 0; t < 12 && okAll; t++) {
-            UInt32 lba = base + (UInt32)t * 64UL;
-            D1N("  spaced read #", (long)t);
-            if (!disk_rw(gDrives[0].port, lba, 1, blk, 0)) {
-                D1N("    FAILED at #", (long)t); okAll = 0;
-            } else {
-                D1X("    ok; blk0=0x", ((unsigned long)blk[0] << 8) | blk[1]);
+        /* ★★★★ v87 -- THE SIZE LADDER. v86 settled that TIMING is not the trigger: 12 single-block
+         * reads at 400 ms spacing ALL PASSED, and the app-installed vehicle failed identically to the
+         * ROM one. What is left is REQUEST SIZE -- and it is a genuine blind spot: gBounce is 32
+         * blocks, so anything larger becomes a MULTI-CHUNK loop (back-to-back ATA commands with
+         * taskfile access between them), and EVERY successful operation in this project's history has
+         * been a SINGLE block: the scan reads, the spaced test, IDENTIFY (PIO). A multi-chunk transfer
+         * has literally never been tested. seq=2 fits: FM op 1 = the MDB (1 block, single chunk, ok),
+         * op 2 = a larger read = the first multi-chunk transfer = the crash.
+         * The 32 -> 33 boundary is the entire experiment. Runs in the safe scan context, so a failure
+         * is LOGGED rather than fatal-in-PBMountVol, and names the exact size that breaks. */
+        static const UInt32 ladder[] = { 1, 8, 16, 32, 33, 40, 64, 128 };
+        int t; int okAll = 1; UInt32 base = gDrives[0].partStart;
+        Ptr big = NewPtrSysClear(128UL * 512UL);          /* 64 KB scratch, freed below */
+        D1S("--- v87 SIZE LADDER (multi-chunk discriminator; bounce=32 blk) ---");
+        if (!big) D1S("  (scratch alloc failed -- ladder skipped)");
+        else {
+            for (t = 0; t < (int)(sizeof(ladder)/sizeof(ladder[0])) && okAll; t++) {
+                UInt32 n = ladder[t];
+                UInt32 chunks = (n + 31UL) / 32UL;
+                Str255 L; L[0]=0;
+                PApp(L,"  read "); PAppN(L,(long)n); PApp(L," blk (");
+                PAppN(L,(long)chunks); PApp(L, chunks > 1 ? " chunks, MULTI)" : " chunk)"); DWriteRaw(L);
+                if (!disk_rw(gDrives[0].port, base + 64UL, n, (UInt8 *)big, 0)) {
+                    L[0]=0; PApp(L,"    *** FAILED at "); PAppN(L,(long)n);
+                    PApp(L," blocks / "); PAppN(L,(long)chunks); PApp(L," chunks ***"); DWriteRaw(L);
+                    okAll = 0;
+                } else D1S("    ok");
+                if (okAll) sil_delay_ms(200);
             }
-            if (okAll) sil_delay_ms(400);      /* FM-like spacing between ops */
+            DisposePtr(big);
+            D1N("size-ladder result (1=all passed): ", (long)okAll);
         }
-        D1N("spaced-read result (1=all passed): ", (long)okAll);
     }
     { extern UInt32 gTfSite; Str255 L; L[0]=0;
       PApp(L,"tf beacon site="); PAppN(L,(long)gTfSite);
@@ -826,6 +849,8 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * concurrency. Memory only, stashed. */
     gInIo++;
     if (gInIo > gInIoMax) gInIoMax = gInIo;
+    gOpLba = lba; gOpNblk = nblk;                         /* v87 */
+    gOpChunks = (nblk + 31UL) / 32UL;                     /* v87: 32-block bounce = chunk size */
     preop_stash();   /* v77: crash-proof capture BEFORE any taskfile touch (see SilPreOpStash) */
     lba  = d->partStart + pb_block(pb);          /* v75: wide-aware (see pb_block) */
     nblk = (UInt32)(pb->ioParam.ioReqCount / 512);
