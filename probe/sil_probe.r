@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x92, 0x00, development, 0x92, verUS,
-    "92.0", "92.0 SiI3512 STALL CAPTURE: tf status+error, SStatus/SError/SControl, DMA position at the stall"
+    0x93, 0x00, development, 0x93, verUS,
+    "93.0", "93.0 SiI3512 CRASH-PROOF: no taskfile access while DMA ACTIVE + PIO discriminator"
 };

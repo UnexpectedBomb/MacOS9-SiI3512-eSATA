@@ -798,8 +798,19 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 gDmaVerbose = 1;                       /* v89: phase-trace THIS read */
                 if (!disk_rw(gDrives[0].port, base + 64UL, n, (UInt8 *)big, 0)) {
                     gDmaVerbose = 0;
-                    L[0]=0; PApp(L,"    *** FAILED at "); PAppN(L,(long)n);
+                    L[0]=0; PApp(L,"    *** DMA FAILED at "); PAppN(L,(long)n);
                     PApp(L," blocks / "); PAppN(L,(long)chunks); PApp(L," chunks ***"); DWriteRaw(L);
+                    /* ★ v93: same sectors, NO DMA -- does the command path deliver them? */
+                    D1N("    PIO discriminator: reading the SAME ", (long)n);
+                    if (sil_ata_read_pio(&gSil, gDrives[0].port, base + 64UL, (UInt16)n, (UInt8 *)big)) {
+                        L[0]=0; PApp(L,"      PIO SUCCEEDED -> the command path is fine; the DMA "
+                                        "engine/PRD is the fault"); DWriteRaw(L);
+                        DHex("      PIO blk0", (UInt8 *)big, 8);
+                    } else {
+                        L[0]=0; PApp(L,"      PIO ALSO FAILED -> the device is not delivering "); 
+                        PAppN(L,(long)n); PApp(L," sectors for our command encoding"); DWriteRaw(L);
+                    }
+                    D1N("    tf refusals=", (long)gSil.tfRefused);
                     okAll = 0;
                 } else { gDmaVerbose = 0; D1S("    ok"); }
                 if (okAll) sil_delay_ms(200);

@@ -48,6 +48,7 @@ typedef struct {
      * the fix-by-construction candidate, and the run itself answers gate-survival. */
     UInt32           ioTF[SIL3512_N_PORTS];
     UInt8            fifoCls, fifoRaw;   /* v91: FIFO cls actually programmed + the raw cache-line reg */
+    UInt32           tfRefused;          /* v93: taskfile accesses refused because ACTIVE was set */
     UInt32           wedgeResets;        /* v82: engine-wedge COMRESETs (timeout path) -- the GC-stall count */
 } sil_softc;
 
@@ -88,7 +89,7 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v92"
+#define SIL_DRIVER_VER    "v93"
 typedef struct { UInt32 cfgReg, space, phys, logical; } SilBarInfo;   /* v79 */
 long     sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut);  /* v79: all BARs' pairings */
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
@@ -125,6 +126,7 @@ void     sil_scr_write(sil_softc *sc, int port, UInt32 scrOff, UInt32 val);
 
 /* --- sil3512_ata.c (ATA command engine; OS-independent) --- */
 int      sil_ata_identify(sil_softc *sc, int port, UInt16 *id256);
+int      sil_ata_read_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, UInt8 *buf); /* v93 */
 void     sil_ata_string(char *dst, const UInt16 *id256, int firstWord, int wordCount);
 void     sil_ata_parse_identify(sil_port_state *ps, const UInt16 *id256);
 int      sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,

@@ -30,14 +30,32 @@ UInt32 gTfSite = 0;
  * probe read ATA status 0x50 through the I/O window from this driver. Same sil_r8/sil_w8 accessors
  * (byte access needs no swap; keeps the eieio discipline), different base. Falls back to BAR5 if
  * the I/O base is unavailable (unmapped aperture / bit0 refused). */
+/* ★★★★★ v93 -- THE CRASH IS STRUCTURALLY IMPOSSIBLE FROM HERE ON.
+ * The v92 capture proved the mechanism beyond doubt: at the stall bmdma-st = 0x05, i.e. IRQ AND
+ * ACTIVE together, and the very next instruction -- a taskfile STATUS read -- took the bus error.
+ * Even writing 0 to both engine control registers first does NOT clear ACTIVE. This is sata_sil.c's
+ * erratum exactly: "the controller will not give us access to the taskfile registers while a DMA is
+ * in progress." So every taskfile access now checks the engine first, using the BMDMA status byte in
+ * the global block -- the one region that has never faulted once, in any build, in any run.
+ * Refusing costs one safe MMIO read per access and turns a machine-killing bus error into an honest
+ * 0xFF/no-op that our callers already treat as an error. This is a SAFETY NET, not a workaround: in
+ * healthy operation ACTIVE is clear at every one of these sites, so it never fires. */
+static int tf_blocked(sil_softc *sc, int port)
+{
+    UInt8 bs = sil_r8(sc->bar5, kSilPort[port].bmdma + SIL_BMDMA_STATUS);
+    if (bs & SIL_BMDMA_ACTIVE) { sc->tfRefused++; return 1; }
+    return 0;
+}
 static UInt8 tf_r8(sil_softc *sc, int port, UInt32 reg)
 {
+    if (tf_blocked(sc, port)) return 0xFF;          /* never touch the taskfile over a live DMA */
     if (sc->ioTF[port])
         return sil_r8((volatile void *)sc->ioTF[port], reg);
     return sil_r8(sc->bar5, kSilPort[port].tf + reg);
 }
 static void tf_w8(sil_softc *sc, int port, UInt32 reg, UInt8 v)
 {
+    if (tf_blocked(sc, port)) return;
     if (sc->ioTF[port])
         { sil_w8((volatile void *)sc->ioTF[port], reg, v); return; }
     sil_w8(sc->bar5, kSilPort[port].tf + reg, v);
@@ -251,16 +269,19 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
          * marginal. So before we COMRESET the evidence away, log everything: taskfile status AND error
          * (safe now -- the engine is stopped), the SCR block, and the engine's position. */
         if (gDmaVerbose) {
+            /* v93: SAFE REGISTERS ONLY. The v92 run died on the tf-status read here -- ACTIVE was
+             * still set, and no engine-register write clears it. BMDMA + SCR are in the always-alive
+             * regions; the taskfile is not, and tf_r8 would refuse it now anyway. */
             sil_w8(sc->bar5, bm2, 0);
-            sil_w8(sc->bar5, bm + SIL_BMDMA_CMD, 0);      /* engines off first, then it is safe */
-            sil_dbg("STALL bmdma-st",  (unsigned long)st);
-            sil_dbg("STALL dma-addr",  sil_r32(sc->bar5, 0x20UL));
-            sil_dbg("STALL dma-remain",sil_r32(sc->bar5, 0x24UL));
-            sil_dbg("STALL tf-status", (unsigned long)tf_r8(sc, port, SIL_TF_STATUS));
-            sil_dbg("STALL tf-error",  (unsigned long)tf_r8(sc, port, SIL_TF_ERROR));
-            sil_dbg("STALL SStatus",   sil_scr_read(sc, port, SIL_SCR_STATUS));
-            sil_dbg("STALL SError",    sil_scr_read(sc, port, SIL_SCR_ERROR));
-            sil_dbg("STALL SControl",  sil_scr_read(sc, port, SIL_SCR_CONTROL));
+            sil_w8(sc->bar5, bm + SIL_BMDMA_CMD, 0);
+            sil_dbg("STALL bmdma-st",   (unsigned long)st);
+            sil_dbg("STALL dma-addr",   sil_r32(sc->bar5, 0x20UL));
+            sil_dbg("STALL dma-remain", sil_r32(sc->bar5, 0x24UL));
+            sil_dbg("STALL SStatus",    sil_scr_read(sc, port, SIL_SCR_STATUS));
+            sil_dbg("STALL SError",     sil_scr_read(sc, port, SIL_SCR_ERROR));
+            sil_dbg("STALL SControl",   sil_scr_read(sc, port, SIL_SCR_CONTROL));
+            sil_dbg("STALL active-after-stop",
+                    (unsigned long)(sil_r8(sc->bar5, bm + SIL_BMDMA_STATUS) & SIL_BMDMA_ACTIVE));
         }
         if (!(st & SIL_BMDMA_ERR) && !((st & SIL_BMDMA_IRQ) && !(st & SIL_BMDMA_ACTIVE))) {
             /* ★ v82 -- DMA never completed: the device is stalled mid-command. Stopping the HOST
@@ -271,6 +292,12 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
             sil_w8(sc->bar5, bm + SIL_BMDMA_CMD, 0);
             sc->port[port].present = (UInt8)sil_port_linkup(sc, port);
             sc->wedgeResets++;
+            if (gDmaVerbose) {
+                sil_dbg("after-COMRESET bmdma-st",
+                        (unsigned long)sil_r8(sc->bar5, bm + SIL_BMDMA_STATUS));
+                sil_dbg("after-COMRESET SError", sil_scr_read(sc, port, SIL_SCR_ERROR));
+                sil_dbg("tf-refusals so far",    (unsigned long)sc->tfRefused);
+            }
             return 0;
         }
     }
@@ -290,5 +317,48 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
     if (tf_r8(sc, port, SIL_TF_STATUS) & (SIL_ATA_ERR | SIL_ATA_DF)) return 0;
     if (gDmaVerbose) sil_dbg("phase8-COMPLETE", 0);
     TF_SITE(0);                                   /* clean exit */
+    return 1;
+}
+
+
+/* ★★★ v93 -- THE PIO DISCRIMINATOR. The stall says bmdma-st = IRQ|ACTIVE, which per SFF-8038i means
+ * one thing: the device delivered FEWER bytes than the PRD described (a short transfer). That is a
+ * disagreement between what we told the DEVICE to send and what we told the ENGINE to expect -- so the
+ * next question is which side is wrong. This reads the same sectors with NO DMA at all: READ SECTORS
+ * (PIO), one 512-byte burst per sector straight off the data port. IDENTIFY already proves the PIO
+ * path moves 256 words correctly, so:
+ *   PIO 8 sectors WORKS  => the command/taskfile side is fine and the fault is the DMA engine or our
+ *                           PRD -- and a PIO fallback is a legitimate (slow) shipping option.
+ *   PIO 8 sectors FAILS  => the device is not delivering 8 sectors for our command at all, and the
+ *                           command encoding (LBA48 HOB, sector count) is where to look.
+ * Returns 1 on success. Uses only the taskfile, which is safe here: no DMA is ever armed. */
+int sil_ata_read_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, UInt8 *buf)
+{
+    UInt16 sec;
+    if (!wait_not_busy(sc, port, 5000)) return 0;
+    if (sc->port[port].lba48) {
+        tf_w8(sc, port, SIL_TF_NSECT, (UInt8)(count >> 8));
+        tf_w8(sc, port, SIL_TF_LBAL,  (UInt8)(lba >> 24));
+        tf_w8(sc, port, SIL_TF_LBAM,  0);
+        tf_w8(sc, port, SIL_TF_LBAH,  0);
+    }
+    tf_w8(sc, port, SIL_TF_NSECT, (UInt8)count);
+    tf_w8(sc, port, SIL_TF_LBAL,  (UInt8)(lba));
+    tf_w8(sc, port, SIL_TF_LBAM,  (UInt8)(lba >> 8));
+    tf_w8(sc, port, SIL_TF_LBAH,  (UInt8)(lba >> 16));
+    tf_w8(sc, port, SIL_TF_DEVICE,
+          (UInt8)(SIL_DEV_LBA | (sc->port[port].lba48 ? 0 : ((lba >> 24) & 0x0F))));
+    tf_w8(sc, port, SIL_TF_COMMAND,
+          (UInt8)(sc->port[port].lba48 ? 0x24 /* READ SECTORS EXT */ : 0x20 /* READ SECTORS */));
+    for (sec = 0; sec < count; sec++) {
+        int w;
+        if (!wait_drq(sc, port, 5000)) return 0;
+        for (w = 0; w < 256; w++) {
+            UInt16 d = sc->ioTF[port]
+                     ? sil_r16((volatile void *)sc->ioTF[port], SIL_TF_DATA)
+                     : sil_r16(sc->bar5, kSilPort[port].tf + SIL_TF_DATA);
+            *buf++ = (UInt8)(d >> 8); *buf++ = (UInt8)d;      /* ATA data is little-endian on the wire */
+        }
+    }
     return 1;
 }
