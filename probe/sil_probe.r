@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x90, 0x00, development, 0x90, verUS,
-    "90.0", "90.0 SiI3512 THE COMPLETION FIX: wait for IRQ set AND ACTIVE clear (v84 broke out mid-drain)"
+    0x91, 0x00, development, 0x91, verUS,
+    "91.0", "91.0 SiI3512 FIFO NEVER PROGRAMMED -- a big-endian aliasing bug made cacheline read 0 since M2"
 };

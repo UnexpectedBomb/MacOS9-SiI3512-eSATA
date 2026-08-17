@@ -775,6 +775,11 @@ OSStatus sil_disk_scan_and_add(short refNum)
         int t; int okAll = 1; UInt32 base = gDrives[0].partStart;
         Ptr big = NewPtrSysClear(128UL * 512UL);          /* 64 KB scratch, freed below */
         { Str255 L; L[0]=0;
+      PApp(L,"FIFO cfg: cacheline-raw="); PAppN(L,(long)gSil.fifoRaw);
+      PApp(L," cls="); PAppN(L,(long)gSil.fifoCls);
+      PApp(L,"  port0 reg(0x40) reads back=0x"); PAppHex(L, sil_r32(gSil.bar5, 0x40UL));
+      PApp(L, gSil.fifoRaw ? "" : "  (raw was 0 -> used the 8-dword fallback)"); DWriteRaw(L); }
+    { Str255 L; L[0]=0;
       PApp(L,"staging buffer: base=0x"); PAppHex(L,(unsigned long)sil_stage_buf());
       PApp(L," phys=0x"); PAppHex(L,(unsigned long)sil_stage_phys());
       PApp(L," bytes="); PAppN(L,(long)sil_stage_bytes());

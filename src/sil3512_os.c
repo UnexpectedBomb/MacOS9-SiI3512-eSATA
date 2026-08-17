@@ -96,10 +96,21 @@ UInt16 sil_pci_cmd_read(void)
  * per-port FIFO cls value from this. */
 UInt8 sil_pci_cacheline(void)
 {
-    UInt32 v = 0;
+    /* ★★★★★ v91 -- A BIG-ENDIAN ALIASING BUG THAT HAS BEEN HERE SINCE MILESTONE 2, and it is the
+     * reason large DMAs never complete. This used to declare `UInt32 v = 0` and pass `(UInt8 *)&v`:
+     * ExpMgrConfigReadByte writes ONE byte at that pointer, which on big-endian PowerPC is the MOST
+     * significant byte of the UInt32 -- while `return (UInt8)v` takes the LEAST significant byte.
+     * So this function returned 0 on EVERY call, forever, whatever the register actually held.
+     * Consequence: sil_program_fifo's `if (clsRaw)` never fired, so each port's FIFO configuration
+     * register (bar5+0x40 / +0x44) stayed ZERO -- confirmed on hardware by the v90 global-block dump.
+     * With no FIFO arbitration a 512-byte transfer squeezes through, but a 4 KB transfer stalls
+     * forever: exactly the v90 signature (1 block completes with bmdma-st 0x04; 8 blocks never
+     * completes at all). sata_sil.c warns about precisely this state -- "cache line size not set.
+     * Driver may not function" -- and we walked into it via a pointer cast. */
+    UInt8 v = 0;
     (void)ExpMgrConfigReadByte((RegEntryIDPtr)&gSil.node,
-                               (LogicalAddress)kPCICacheLineReg, (UInt8 *)&v);
-    return (UInt8)v;
+                               (LogicalAddress)kPCICacheLineReg, &v);
+    return v;
 }
 
 /* Read a Name Registry property into a pool buffer (freed by caller). */

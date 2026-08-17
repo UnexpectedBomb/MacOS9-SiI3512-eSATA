@@ -65,11 +65,19 @@ static void sil_apply_rerr_quirk(sil_softc *sc, int port)
  * (sata_sil.c: raw = PCI_CACHE_LINE_SIZE reg; cls = (raw>>3)+1; writew((cls<<8)|cls)). */
 static void sil_program_fifo(sil_softc *sc, int port)
 {
-    UInt8 clsRaw = sil_pci_cacheline();      /* raw register, in 32-bit dwords */
-    if (clsRaw) {
-        UInt32 cls = (UInt32)(clsRaw >> 3) + 1;
-        sil_w16(sc->bar5, kSilPort[port].fifo_cfg, (UInt16)((cls << 8) | cls));
-    }
+    UInt8  clsRaw = sil_pci_cacheline();     /* raw register, in 32-bit dwords */
+    UInt32 cls;
+    /* ★★ v91: NEVER LEAVE THE FIFO UNPROGRAMMED. Linux warns and continues when the PCI cache-line
+     * register reads 0 ("Driver may not function"); on this machine it genuinely can read 0, and an
+     * unconfigured FIFO stalls any transfer larger than a sector -- the v90 fault. So fall back to a
+     * sane 32-byte (8-dword) cache line, which is what these G4-era bridges use anyway, and program
+     * the register unconditionally. The value is logged by the caller so it is verified, not assumed. */
+    if (clsRaw == 0) clsRaw = 8;             /* 8 dwords = 32-byte cache line */
+    cls = (UInt32)(clsRaw >> 3) + 1;
+    if (cls > 0x1F) cls = 0x1F;              /* the field is 5 bits per half */
+    sil_w16(sc->bar5, kSilPort[port].fifo_cfg, (UInt16)((cls << 8) | cls));
+    sc->fifoCls = (UInt8)cls;
+    sc->fifoRaw = clsRaw;
 }
 
 /* ★★★ v76 — MASK the IDE interrupts. INVERTED from every version before it, which UNMASKED them
