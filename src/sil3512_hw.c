@@ -98,6 +98,12 @@ OSStatus sil_hc_init(sil_softc *sc)
         sil_apply_rerr_quirk(sc, port);
         sc->port[port].present = (UInt8)sil_port_linkup(sc, port);
         sil_mask_irq(sc, port);          /* v76: BOTH ports, present or not -- polled driver */
+        /* ★ v77: also zero SIEN, the SATA-side interrupt enables (0x148/0x1C8) -- the second
+         * interrupt door, which nothing ever programmed: it sat at whatever OF's FCode left.
+         * PhyRdy-change / CRC / device-exchange events otherwise assert the same INTA line the
+         * v76 mask closed on the IDE side. Also makes the SATA block's state DETERMINISTIC for
+         * the healthy-vs-gated diff. */
+        sil_w32(sc->bar5, kSilPort[port].sien, 0);
         /* IDENTIFY + capacity/model come in M3 (command engine). */
     }
     return 0;

@@ -175,6 +175,38 @@ static void D1S(const char *str)         { Str255 L; L[0]=0; PApp(L,str); DWrite
 static void D1N(const char *str, long v) { Str255 L; L[0]=0; PApp(L,str); PAppN(L,v); DWriteRaw(L); }
 static void D1X(const char *str, unsigned long v)
 { Str255 L; L[0]=0; PApp(L,str); PAppHex(L,v); DWriteRaw(L); }
+/* ★★★ v77 — THE PRE-OP MEMORY STASH: the gated-state capture that survives the crash.
+ * Two hard lessons shaped this: (1) the guard cannot DETECT the chip-gate (page+config are healthy;
+ * only the taskfile faults, and testing the taskfile IS faulting), so a guard-failure dump never
+ * fires; (2) a log write at mount time re-enters the File Manager (the v58 freeze -- gLogQuiet
+ * exists for exactly that), so the capture cannot be FSWrite. So: at the FIRST FM-routed op, BEFORE
+ * the first taskfile touch, every safe register (global block 0x00..0x5C, port0 SCR/SIEN/sfis block
+ * 0x100..0x15C, port1 SStatus, config snapshot, reinitCount) is stashed to this MAGIC-tagged struct
+ * -- pure MMIO reads of proven-alive regions plus config cycles, no File Manager, nothing that can
+ * fault. Its ADDRESS is printed in the scan-end baseline dump, so after a crash ONE MacsBug command
+ * (dm <addr> 100) yields the complete gated-state picture, field-aligned with the baseline. */
+typedef struct {
+    UInt32 magic;          /* 'Si3S' */
+    UInt32 seq;            /* how many FM ops reached the stash point */
+    UInt32 glob[24];       /* bar5+0x00..0x5C */
+    UInt32 sata0[24];      /* bar5+0x100..0x15C (SControl,SStatus,SError,...,SIEN@0x48,sfis@0x4C) */
+    UInt32 sata1_sstatus;  /* bar5+0x184 */
+    UInt32 cfgCmd, cfgBar, pmcsr, reinit;
+} SilPreOpStash;
+static SilPreOpStash gPreOp;
+static void preop_stash(void)
+{
+    int i;
+    gPreOp.magic = 0x53693353UL;  /* 'Si3S' */
+    gPreOp.seq++;
+    for (i = 0; i < 24; i++) gPreOp.glob[i]  = sil_r32(gSil.bar5, (UInt32)(i * 4));
+    for (i = 0; i < 24; i++) gPreOp.sata0[i] = sil_r32(gSil.bar5, 0x100UL + (UInt32)(i * 4));
+    gPreOp.sata1_sstatus = sil_r32(gSil.bar5, 0x184UL);
+    sil_pci_snapshot();
+    gPreOp.cfgCmd = gSil.snapCmd; gPreOp.cfgBar = gSil.snapBar;
+    gPreOp.pmcsr = gSil.snapPmcsr; gPreOp.reinit = gSil.reinitCount;
+}
+
 /* ★ v76: the GLOBAL-BLOCK dump -- the healthy-vs-gated diff instrument. bar5+0x00..0x4C covers the
  * BMDMA regs (0x00/0x08), the FIFO cfgs (0x40/0x44) and SYSCFG (0x48) and contains NO taskfile
  * window, so it is readable even in the gated state (proven: MacsBug read bar5+0x100 while +0x80
@@ -612,6 +644,17 @@ OSStatus sil_disk_scan_and_add(short refNum)
     DN("disk init done, drives added=", gNDrives);
     D1N("scan complete: drives added=", gNDrives);
     D1Global("global block BASELINE (healthy, scan end):");
+    { Str255 L; UInt32 off;   /* v77: SATA block baseline (SControl..SIEN..sfis) */
+      for (off = 0x100; off < 0x160; off += 0x10) {
+        L[0]=0; PApp(L,"  +"); PAppHex(L,off); PApp(L,": ");
+        PAppHex(L, sil_r32(gSil.bar5, off));      PApp(L," ");
+        PAppHex(L, sil_r32(gSil.bar5, off+4));    PApp(L," ");
+        PAppHex(L, sil_r32(gSil.bar5, off+8));    PApp(L," ");
+        PAppHex(L, sil_r32(gSil.bar5, off+12));   DWriteRaw(L); }
+      L[0]=0; PApp(L,"reinitCount="); PAppN(L,(long)gSil.reinitCount); DWriteRaw(L);
+      L[0]=0; PApp(L,"*** AFTER A CRASH: in MacsBug do  dm ");
+      PAppHex(L,(unsigned long)&gPreOp); PApp(L," 100   (the pre-op stash: 'Si3S', seq, glob[24], sata0[24], sata1, cfg) ***");
+      DWriteRaw(L); }
 
     /* v50 diagnostic (crash-free, pre-mount): dump the HFS Master Directory Block (partition block 2)
      * of the first added partition, to confirm it's an HFS/HFS+ volume that reads clean through our
@@ -663,6 +706,7 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * on a drive that is merely unplugged. Report absence honestly BEFORE touching any MMIO -- this
      * also keeps a departed device off the taskfile entirely. */
     if (!gSil.inited || !gSil.port[d->port].present) { DS("  MEDIA ABSENT -> offLinErr"); return offLinErr; }
+    preop_stash();   /* v77: crash-proof capture BEFORE any taskfile touch (see SilPreOpStash) */
     lba  = d->partStart + pb_block(pb);          /* v75: wide-aware (see pb_block) */
     nblk = (UInt32)(pb->ioParam.ioReqCount / 512);
     if (nblk == 0) { pb->ioParam.ioActCount = 0; return noErr; }

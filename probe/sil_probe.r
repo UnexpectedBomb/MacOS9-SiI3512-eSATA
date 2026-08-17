@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x76, 0x00, development, 0x76, verUS,
-    "76.0", "76.0 SiI3512 interrupt hygiene: MASK SiI IRQs (polled driver) + end-of-op IRQ clear + global-block diff dump"
+    0x77, 0x00, development, 0x77, verUS,
+    "77.0", "77.0 SiI3512 SIEN=0 + crash-proof pre-op memory stash (dm-able) + extended SATA-block baseline"
 };
