@@ -104,7 +104,7 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v94"
+#define SIL_DRIVER_VER    "v95"
 typedef struct { UInt32 cfgReg, space, phys, logical; } SilBarInfo;   /* v79 */
 long     sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut);  /* v79: all BARs' pairings */
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
@@ -119,6 +119,10 @@ UInt32   sil_remount_recover(void);           /* v57: one-shot pre-mount full re
 UInt16   sil_pci_cmd_read(void);              /* v80: config cmd reg (I/O-probe arm check)  */
 UInt8    sil_pci_cacheline(void);             /* raw PCI cache-line reg (dwords)  */
 UInt8    sil_pci_set_cacheline(UInt8 dwords); /* v94: write PCI cfg 0x0C; returns the READBACK */
+UInt16   sil_pci_status(void);                /* v95: PCI cfg 0x06 -- why a bus master stopped early */
+void     sil_pci_status_clear(UInt16 bits);   /* v95: W1C the latched error bits                    */
+UInt8    sil_pci_latency(void);               /* v95: PCI cfg 0x0D master latency timer              */
+UInt8    sil_pci_set_latency(UInt8 clocks);   /* v95: write it; returns the READBACK                 */
 /* wire a client buffer + build the PRD table; pair with sil_dma_complete */
 int      sil_dma_prepare(void *buf, UInt32 len, int isWrite,
                          UInt32 *prdPhysOut, void **cookieOut);

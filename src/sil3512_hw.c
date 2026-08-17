@@ -104,7 +104,11 @@ static void sil_program_fifo(sil_softc *sc, int port)
 static void sil_program_xfer_mode(sil_softc *sc, int port)
 {
     UInt32 tmp = sil_r32(sc->bar5, kSilPort[port].xfer_mode);
-    if (port == 0) sc->xferAsFound = (UInt8)(tmp & 0x3F);
+    /* ★ v95: LATCH IT ONCE. v94 re-captured "as-found" on every call, so once the matrix had
+     * programmed UDMA the next cell's control condition read back 3 and the experiment lost its
+     * baseline after cell 1 -- the log's own "xfer-mode=3 (as-found)" for cell 2 gave it away.
+     * 0xFF = not yet captured (a real value is always <= 0x3F). */
+    if (port == 0 && sc->xferAsFound == 0xFF) sc->xferAsFound = (UInt8)(tmp & 0x3F);
     if (gSilXferMode <= 3) {
         tmp &= ~((1UL << 5) | (1UL << 4) | (1UL << 1) | (1UL << 0));
         tmp |= (gSilXferMode & 0x3UL);                   /* device 0 */

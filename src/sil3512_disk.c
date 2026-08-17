@@ -268,6 +268,19 @@ static void DHex(const char *label, const UInt8 *b, int n)
     if(L[0]<255) L[++L[0]]='|';
     DWrite(L);
 }
+/* v95: the same dump, ALWAYS emitted. DHex goes through DWrite, which is compiled out below log
+ * level 2 -- which is exactly why v93's PIO discriminator printed no bytes and I read "returned 1"
+ * as "the data is correct". The content oracle's evidence must survive the level we actually run. */
+static void DHexRaw(const char *label, const UInt8 *b, int n)
+{
+    static const char hx[] = "0123456789ABCDEF";
+    Str255 L; int i; L[0]=0; PApp(L,label);
+    for (i=0;i<n && L[0]<248;i++){ L[++L[0]]=' '; L[++L[0]]=hx[(b[i]>>4)&0xF]; L[++L[0]]=hx[b[i]&0xF]; }
+    if(L[0]<253){ L[++L[0]]=' '; L[++L[0]]='|'; }
+    for (i=0;i<n && L[0]<254;i++){ char c=(char)b[i]; L[++L[0]]=(unsigned char)((c>=32&&c<127)?c:'.'); }
+    if(L[0]<255) L[++L[0]]='|';
+    DWriteRaw(L);
+}
 
 #if SIL_DRIVER_SELF_MOUNTS
 /* ---- M6.2b: deferred auto-mount via the Notification Manager (no app) --------------- *
@@ -519,6 +532,10 @@ static short pick_drive_num(void)
  * aligned or contiguous, which is what the v87 ladder exposed at the 1-page boundary. */
 int gDmaVerbose = 0;                    /* v89: set only around the size-ladder reads */
 int gDmaBroken  = 0;                    /* v94: latched after 3 short transfers -> reads go PIO */
+/* ★ v95: hard-off switch for the PIO fallback. Set around every DMA experiment: v94 measured
+ * its own fallback instead of the DMA engine and drew the wrong conclusion from it. A test of
+ * mechanism X must not silently route around X. */
+int gPioNoFallback = 0;
 void sil_dbg(const char *tag, unsigned long v)
 {
     Str255 L; L[0]=0; PApp(L,"    ~ "); PApp(L,tag);
@@ -592,7 +609,7 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
          * Reads only: there is no PIO write path, and inventing one on the same build that changes the
          * transfer mode would put two untested mechanisms in the same run. A failed write returns an
          * honest error -- it never writes partial data. */
-        if (!isWrite && gDmaBroken) {
+        if (!isWrite && gDmaBroken && !gPioNoFallback) {
             if (sil_ata_read_pio(&gSil, port, lba, (UInt16)n, gStageP)) {
                 gSil.pioFallbacks++;
                 sil_dma_complete(ck, bytes);
@@ -603,7 +620,8 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
             /* PIO failed too -- fall through and let DMA have its try after all. */
         }
         if (!sil_ata_rw_dma(&gSil, port, lba, (UInt16)n, prd, isWrite)) {
-            if (!isWrite && sil_ata_read_pio(&gSil, port, lba, (UInt16)n, gStageP)) {
+            if (!isWrite && !gPioNoFallback
+                && sil_ata_read_pio(&gSil, port, lba, (UInt16)n, gStageP)) {
                 gSil.pioFallbacks++;
                 if (gSil.dmaShorts >= 3 && !gDmaBroken) {
                     gDmaBroken = 1;      /* three strikes: stop attempting DMA reads this session */
@@ -825,9 +843,21 @@ OSStatus sil_disk_scan_and_add(short refNum)
       PApp(L, (gSil.xferAsFound & 3) == 3 ? " (UDMA)" :
               (gSil.xferAsFound & 3) == 2 ? " (MDMA)" : " *** PIO -- never programmed ***");
       PApp(L,"  now=0x"); PAppHex(L,(unsigned long)gSil.xferNow); DWriteRaw(L); }
+    /* ★★★★★ v95 -- THE CARD'S PCI CONFIG SPACE, WHICH NOTHING HAS EVER CONFIGURED. v94 measured the
+     * cache-line register at 1 dword (a 4-byte "cache line" on a 32-byte-line G4) and then proved it
+     * ACCEPTS 8 -- so the register is writable and the firmware simply never set it. OS 9 does not
+     * configure it because no driver claimed the card, and the FCode set up only enough to exist. The
+     * latency timer is the other half of that neglect and has never been read. */
     { Str255 L; L[0]=0;
-      PApp(L,"PCI cache-line: write 8 -> readback="); PAppN(L,(long)sil_pci_set_cacheline(8));
-      PApp(L," dwords"); DWriteRaw(L); }
+      PApp(L,"PCI cfg BEFORE: cmd=0x");   PAppHex(L,(unsigned long)sil_pci_cmd_read());
+      PApp(L," status=0x");               PAppHex(L,(unsigned long)sil_pci_status());
+      PApp(L," cacheline=");              PAppN(L,(long)sil_pci_cacheline());
+      PApp(L," latency=");                PAppN(L,(long)sil_pci_latency()); DWriteRaw(L); }
+    { Str255 L; L[0]=0;
+      PApp(L,"PCI cfg AFTER:  cacheline write 8 -> "); PAppN(L,(long)sil_pci_set_cacheline(8));
+      PApp(L,"  latency write 32 -> ");               PAppN(L,(long)sil_pci_set_latency(32));
+      DWriteRaw(L); }
+    sil_pci_status_clear(0xF900);        /* start the experiment with a clean slate */
     /* ★★★★★ v94 -- THE 2x2 MATRIX. v93 settled that the command path is sound (PIO reads the same 8
      * sectors perfectly) and the PRD is right (0xEFC moved + 0x104 remaining = exactly the 0x1000 we
      * programmed). What is left is how the controller was CONFIGURED, and there are exactly two
@@ -836,50 +866,114 @@ OSStatus sil_disk_scan_and_add(short refNum)
      * bet a hardware run on one of them, test all four combinations of the 8-block read -- the
      * smallest known-failing size -- and report bytes-moved for each. Four cells, one run, and no
      * reading required: the table says which factor matters, or whether it needs both, or neither. */
+    /* ★★★★★ v95 -- THE CONTENT ORACLE, FIRST, BECAUSE v94's INSTRUMENTS LIED THREE WAYS.
+     * v94's matrix reported "8 BLOCKS OK" for all four cells and concluded the FIFO threshold was the
+     * cause. All three parts of that were wrong:
+     *   1. It called disk_rw, which by cell 2 was serving reads through the NEW PIO FALLBACK -- so the
+     *      pass/fail column measured the fallback, not DMA. dmaShorts=3 and pioFallbacks=11 in the
+     *      same log prove cells 0/1/2 all short-transferred. I contaminated my own experiment with the
+     *      feature I added in the same build.
+     *   2. xferAsFound was re-captured on every call, so after cell 1 programmed UDMA the "as-found"
+     *      control read back 3 -- visible in the log as `cell 2: xfer-mode=3 (as-found)`.
+     *   3. NOTHING EVER CHECKED A BYTE. "ok" meant the call returned 1. That is also what v93's
+     *      headline "PIO SUCCEEDED" really meant, and it is why the mount then failed with extFSErr:
+     *      the PIO path had its byte pairs swapped (fixed in sil3512_ata.c this build).
+     * ⇒ RULE EARNED THE HARD WAY: a transfer test that does not compare CONTENT is not a test.
+     * The oracle: read the volume's MDB (partStart+2) by single-block DMA -- the one path with a
+     * clean bill of health at every size -- and check for HFS 'BD'; then read the same block by PIO
+     * and compare all 512 bytes. Two independent paths agreeing on a known signature is proof. */
     if (big) {
-        static const UInt32 mxFifo[4] = { 0x0101, 0x0101, 0x0202, 0x0202 };
-        int m, firstGood = -1;
         int port = gDrives[0].port;
-        D1S("--- v94 2x2 MATRIX: xfer_mode x FIFO cfg, 8-block read ---");
-        for (m = 0; m < 4; m++) {
-            int ok; Str255 L;
-            /* cells 0,2 = the as-found mode (the control); cells 1,3 = UDMA */
-            gSilXferMode = (m & 1) ? 3UL : (UInt32)(gSil.xferAsFound & 3);
-            gSilFifoCfg  = mxFifo[m];
-            sil_program_port_cfg(&gSil, port);
-            L[0]=0; PApp(L,"  cell "); PAppN(L,(long)m);
-            PApp(L,": xfer-mode="); PAppN(L,(long)gSilXferMode);
-            PApp(L, gSilXferMode == 3 ? " (UDMA)" : " (as-found)");
-            PApp(L,"  fifo=0x"); PAppHex(L,gSilFifoCfg);
-            PApp(L,"  readback mode=0x"); PAppHex(L,(unsigned long)gSil.xferNow);
-            PApp(L," fifo=0x"); PAppHex(L, sil_r32(gSil.bar5, 0x40UL)); DWriteRaw(L);
-            ok = disk_rw(port, base + 64UL, 8, (UInt8 *)big, 0);
-            L[0]=0; PApp(L,"    -> ");
-            if (ok) PApp(L,"*** 8 BLOCKS OK ***");
-            else {
-                UInt32 moved = gSil.lastDmaAddr - sil_stage_phys();
-                PApp(L,"FAILED  bmdma-st=0x"); PAppHex(L,gSil.lastBmSt);
-                PApp(L,"  moved="); PAppN(L,(long)moved);
-                PApp(L," of 4096  remain="); PAppN(L,(long)(gSil.lastDmaRemain & 0xFFFFUL));
-            }
-            DWriteRaw(L);
-            if (ok && firstGood < 0) firstGood = m;
-            sil_delay_ms(200);
+        Ptr mdbD = NewPtrSysClear(512), mdbP = NewPtrSysClear(512);
+        D1S("--- v95 CONTENT ORACLE (MDB at partStart+2, DMA vs PIO, 512 bytes) ---");
+        if (!mdbD || !mdbP) D1S("  (alloc failed -- oracle skipped)");
+        else {
+            int dOK, pOK, same = 1; UInt32 i; Str255 L;
+            gPioNoFallback = 1;                     /* DMA means DMA in every test from here on */
+            dOK = disk_rw(port, base + 2UL, 1, (UInt8 *)mdbD, 0);
+            pOK = sil_ata_read_pio(&gSil, port, base + 2UL, 1, (UInt8 *)mdbP);
+            for (i = 0; i < 512UL; i++)
+                if (((UInt8 *)mdbD)[i] != ((UInt8 *)mdbP)[i]) { same = 0; break; }
+            L[0]=0; PApp(L,"  DMA  1-blk ret="); PAppN(L,(long)dOK);
+            PApp(L,"  sig=0x"); PAppHex(L,(unsigned long)
+                (((UInt8 *)mdbD)[0] << 8 | ((UInt8 *)mdbD)[1]));
+            PApp(L, (((UInt8 *)mdbD)[0]==0x42 && ((UInt8 *)mdbD)[1]==0x44)
+                    ? "  *** HFS 'BD' -- DMA CONTENT IS CORRECT ***" : "  not 'BD'"); DWriteRaw(L);
+            L[0]=0; PApp(L,"  PIO  1-blk ret="); PAppN(L,(long)pOK);
+            PApp(L,"  sig=0x"); PAppHex(L,(unsigned long)
+                (((UInt8 *)mdbP)[0] << 8 | ((UInt8 *)mdbP)[1]));
+            PApp(L, (((UInt8 *)mdbP)[0]==0x42 && ((UInt8 *)mdbP)[1]==0x44)
+                    ? "  *** HFS 'BD' -- PIO BYTE ORDER IS FIXED ***" : "  not 'BD'"); DWriteRaw(L);
+            L[0]=0; PApp(L,"  DMA vs PIO 512-byte compare: ");
+            PApp(L, same ? "*** IDENTICAL -- both paths are byte-correct ***"
+                         : "*** DIFFER -- first mismatch at offset ");
+            if (!same) { PAppN(L,(long)i); PApp(L," ***"); } DWriteRaw(L);
+            DHexRaw("  DMA[0..15]", (UInt8 *)mdbD, 16);
+            DHexRaw("  PIO[0..15]", (UInt8 *)mdbP, 16);
         }
-        /* Leave the winning configuration programmed for the ladder below; if nothing worked, take
-         * the best-informed guess (UDMA + the correct 32-byte FIFO) so the ladder is still a real
-         * test rather than a repeat of the v93 baseline. */
-        gSilXferMode = (firstGood >= 0 && !(firstGood & 1))
-                     ? (UInt32)(gSil.xferAsFound & 3) : 3UL;
-        gSilFifoCfg  = mxFifo[firstGood >= 0 ? firstGood : 3];
-        sil_program_port_cfg(&gSil, port);
-        gDmaBroken = 0;                 /* the matrix's failures must not latch PIO for the ladder */
-        gSil.dmaShorts = 0;
-        { Str255 L; L[0]=0; PApp(L,"  MATRIX RESULT: ");
-          if (firstGood < 0) PApp(L,"no cell passed -- neither knob is the cause");
-          else { PApp(L,"cell "); PAppN(L,(long)firstGood); PApp(L," passed -> ");
-                 PApp(L, (firstGood & 1) ? "THE TRANSFER MODE" : "THE FIFO THRESHOLD"); }
-          DWriteRaw(L); }
+        if (mdbD) DisposePtr(mdbD);
+        if (mdbP) DisposePtr(mdbP);
+
+        /* ★★★★★ v95 -- THE LATENCY SWEEP, and it is a measurement rather than a guess this time.
+         * What v92-v94 actually established about the short transfer:
+         *   - the PRD is right (moved + remaining = exactly the programmed count, every time)
+         *   - the command path is right (the device delivers N sectors' worth of DRQ blocks)
+         *   - the SATA link is CLEAN (SError = 0 at every stall, Gen1 up)
+         *   - the chip reports no PCI error of its own (BMDMA ERR never sets)
+         *   - neither xfer_mode (MDMA as-found, or UDMA) nor the FIFO threshold changes anything
+         *   - 512 bytes ALWAYS completes; anything larger stops after a RANDOM amount in a NARROW
+         *     BAND (2792 / 3324 / 3836 / 4508 / 4860 bytes) whether we asked for 4, 8 or 16 KB
+         * A random stop in a fixed band is a HOST-SIDE DRAIN problem, not an encoding problem: the
+         * FIFO fills faster than the card can empty it across PCI, and the amount it manages first
+         * depends on who else is using the bus. The card's ability to hold the bus is the latency
+         * timer -- config 0x0D, never read in 94 builds, on a card whose cache-line register was
+         * still sitting at a nonsense 1 because nothing ever configured it.
+         * So: sweep it, at the smallest failing size, with the PIO fallback OFF, and read the PCI
+         * STATUS register after each attempt -- its latched bits name a master/target abort outright.
+         * The table cannot be ambiguous: bytes-moved per latency value, plus the abort verdict. */
+        {
+            static const UInt8 lat[4] = { 0, 8, 32, 128 };
+            int k, firstGood = -1;
+            D1S("--- v95 LATENCY-TIMER SWEEP (8-block DMA read, PIO fallback OFF) ---");
+            gSilXferMode = 3; gSilFifoCfg = 0x0202;   /* the correct config; both proven harmless */
+            for (k = 0; k < 4; k++) {
+                int ok; UInt16 pst; Str255 L;
+                UInt8 got = sil_pci_set_latency(lat[k]);
+                sil_program_port_cfg(&gSil, port);
+                sil_pci_status_clear(0xF900);
+                gDmaBroken = 0; gSil.dmaShorts = 0;
+                ok  = disk_rw(port, base + 64UL, 8, (UInt8 *)big, 0);
+                pst = sil_pci_status();
+                L[0]=0; PApp(L,"  latency="); PAppN(L,(long)lat[k]);
+                PApp(L," (readback "); PAppN(L,(long)got); PApp(L,") -> ");
+                if (ok) PApp(L,"*** 8 BLOCKS OK BY DMA ***");
+                else {
+                    PApp(L,"short: moved=");
+                    PAppN(L,(long)(gSil.lastDmaAddr - sil_stage_phys()));
+                    PApp(L," of 4096  bmdma-st=0x"); PAppHex(L,gSil.lastBmSt);
+                }
+                PApp(L,"  pci-status=0x"); PAppHex(L,(unsigned long)pst);
+                if (pst & 0x2000) PApp(L," RCVD-MASTER-ABORT");
+                if (pst & 0x1000) PApp(L," RCVD-TARGET-ABORT");
+                if (pst & 0x0800) PApp(L," SIG-TARGET-ABORT");
+                if (pst & 0x0100) PApp(L," MASTER-DATA-PARITY");
+                if (pst & 0x8000) PApp(L," DETECTED-PARITY");
+                if (pst & 0x4000) PApp(L," SIG-SERR");
+                DWriteRaw(L);
+                if (ok && firstGood < 0) firstGood = k;
+                sil_delay_ms(200);
+            }
+            { Str255 L; L[0]=0; PApp(L,"  SWEEP RESULT: ");
+              if (firstGood < 0) PApp(L,"no latency value fixes it -- the drain thesis is WRONG");
+              else { PApp(L,"DMA works from latency="); PAppN(L,(long)lat[firstGood]);
+                     PApp(L," *** THE LATENCY TIMER WAS THE BUG ***"); }
+              DWriteRaw(L); }
+            /* Leave the machine in the best known configuration for the ladder + the real mount. */
+            (void)sil_pci_set_latency(firstGood >= 0 ? lat[firstGood] : 32);
+            sil_program_port_cfg(&gSil, port);
+            gDmaBroken = 0; gSil.dmaShorts = 0;
+            gPioNoFallback = 0;      /* the mount may use the fallback -- it is correct now */
+        }
     }
     D1S("--- v87 SIZE LADDER (multi-chunk discriminator; bounce=32 blk) ---");
         if (!big) D1S("  (scratch alloc failed -- ladder skipped)");
@@ -887,6 +981,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
             for (t = 0; t < (int)(sizeof(ladder)/sizeof(ladder[0])) && okAll; t++) {
                 UInt32 n = ladder[t];
                 UInt32 chunks = (n + 31UL) / 32UL;
+                UInt32 pioBefore = gSil.pioFallbacks;   /* v95: DMA or fallback? */
                 Str255 L; L[0]=0;
                 PApp(L,"  read "); PAppN(L,(long)n); PApp(L," blk (");
                 PAppN(L,(long)chunks); PApp(L, chunks > 1 ? " chunks, MULTI)" : " chunk)"); DWriteRaw(L);
@@ -907,7 +1002,22 @@ OSStatus sil_disk_scan_and_add(short refNum)
                     }
                     D1N("    tf refusals=", (long)gSil.tfRefused);
                     okAll = 0;
-                } else { gDmaVerbose = 0; D1S("    ok"); }
+                } else {
+                    /* ★ v95: say HOW it passed. v94's ladder printed a bare "ok" for all eight
+                     * sizes while the last five were being served entirely by the PIO fallback,
+                     * which reads as "DMA works at 128 blocks" and is the opposite of the truth. */
+                    Str255 M; gDmaVerbose = 0; M[0]=0;
+                    PApp(M,"    ok  via ");
+                    if (gSil.pioFallbacks != pioBefore) {
+                        PApp(M,"PIO fallback ("); PAppN(M,(long)(gSil.pioFallbacks - pioBefore));
+                        PApp(M," chunk(s))");
+                    } else {
+                        PApp(M,"DMA, moved=");
+                        PAppN(M,(long)(gSil.lastDmaAddr - sil_stage_phys()));
+                        PApp(M," remain="); PAppN(M,(long)(gSil.lastDmaRemain & 0xFFFFUL));
+                    }
+                    DWriteRaw(M);
+                }
                 if (okAll) sil_delay_ms(200);
             }
             DisposePtr(big);

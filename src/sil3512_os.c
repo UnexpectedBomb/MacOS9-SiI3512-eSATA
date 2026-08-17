@@ -51,6 +51,7 @@ UInt32 sil_dma_max_sectors(void)
 /* PCI config space */
 #define kPCICommandReg    0x04
 #define kPCICacheLineReg  0x0C
+#define kPCILatencyReg    0x0D    /* v95: master latency timer, in PCI clocks */
 #define kPCIBAR5Reg       0x24    /* config offset of BAR5 (our MMIO window) */
 #define kPCICmdIOSpace    0x0001   /* v80: never set before -- the I/O BARs were never armed */
 #define kPCICmdMemSpace   0x0002
@@ -120,6 +121,51 @@ UInt8 sil_pci_cacheline(void)
  * hardwire it to 0), so the readback is the only honest report: it says whether the card accepted
  * the value or ignored us. Config space is the racy CONFIG_ADDR/CONFIG_DATA pair on this bridge
  * (see the v78 note), so this is called ONCE at bring-up, never in the hot path. */
+/* ★★★★★ v95 -- THE PCI STATUS REGISTER. Untouched for 94 builds, and it is the ONE register whose
+ * whole job is to say why a bus-master transfer stopped early. Latched bits (all write-1-to-clear):
+ *   0x0100 master data parity error   0x0800 signalled target abort   0x1000 received target abort
+ *   0x2000 received MASTER abort      0x4000 signalled SERR           0x8000 detected parity error
+ * v94 established that the truncation is NOT on the SATA side (SError = 0 at every stall, link clean
+ * at Gen1) and NOT the chip's own view of a PCI fault (the BMDMA ERR bit never sets). That leaves the
+ * PCI transaction itself, and this register is its verdict. Read it AFTER a short transfer, then
+ * clear it, so each attempt reports its own bits rather than an accumulated smear. */
+UInt16 sil_pci_status(void)
+{
+    UInt16 v = 0;
+    (void)ExpMgrConfigReadWord((RegEntryIDPtr)&gSil.node,
+                               (LogicalAddress)kPCIStatusReg, &v);
+    return v;
+}
+void sil_pci_status_clear(UInt16 bits)
+{
+    (void)ExpMgrConfigWriteWord((RegEntryIDPtr)&gSil.node,
+                                (LogicalAddress)kPCIStatusReg, bits);
+}
+
+/* ★★★ v95 -- THE LATENCY TIMER (PCI config 0x0D), also never read. This is the prime suspect now.
+ * v94 measured the cache-line register at 1 dword -- a 4-byte "cache line" on a 32-byte-line G4 --
+ * which is proof that NOTHING ever configured this card's config space: OS 9 does not, because no
+ * driver claimed the card, and the FCode only set up enough to exist. The latency timer is the other
+ * half of that same neglect, and if it is 0 the card is thrown off the bus after a single data phase
+ * per arbitration. On a bus it shares with the EHCI card, the internal ATA controller and video, its
+ * FIFO would then overrun after a RANDOM amount of data in a NARROW BAND -- which is exactly what
+ * v92-v94 measured (2792, 3324, 3836, 4508, 4860 bytes moved, never past ~4.9 KB, whether we asked
+ * for 4 KB, 8 KB or 16 KB) -- while a single 512-byte sector, which fits the FIFO outright, always
+ * completes. Returns the readback so we learn whether the card accepts the value. */
+UInt8 sil_pci_latency(void)
+{
+    UInt8 v = 0;
+    (void)ExpMgrConfigReadByte((RegEntryIDPtr)&gSil.node,
+                               (LogicalAddress)kPCILatencyReg, &v);
+    return v;
+}
+UInt8 sil_pci_set_latency(UInt8 clocks)
+{
+    (void)ExpMgrConfigWriteByte((RegEntryIDPtr)&gSil.node,
+                                (LogicalAddress)kPCILatencyReg, clocks);
+    return sil_pci_latency();
+}
+
 UInt8 sil_pci_set_cacheline(UInt8 dwords)
 {
     UInt8 v = 0;
@@ -429,6 +475,10 @@ OSStatus sil_bringup(void *nodeArg)
     err = stage_init();                     /* v88: wired contiguous DMA staging buffer */
     if (err != noErr) return err;
 
+    /* v95: arm the one-shot xfer_mode capture BEFORE hc_init programs anything. 0xFF = not yet
+     * captured; a real mode value is always <= 0x3F, and gSil is zero-initialized (0 would have
+     * read as a legitimately-captured PIO0 mode and silently lost the baseline). */
+    gSil.xferAsFound = 0xFF;
     gSil.inited = 1;
     return noErr;
 }

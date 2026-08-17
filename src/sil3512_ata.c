@@ -378,8 +378,26 @@ int sil_ata_read_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, UInt8 *b
             UInt16 d = sc->ioTF[port]
                      ? sil_r16((volatile void *)sc->ioTF[port], SIL_TF_DATA)
                      : sil_r16(sc->bar5, kSilPort[port].tf + SIL_TF_DATA);
-            *buf++ = (UInt8)(d >> 8); *buf++ = (UInt8)d;      /* ATA data is little-endian on the wire */
+            /* ★★★★★ v95 -- THE BYTE ORDER WAS BACKWARDS, AND IT INVALIDATED v93's HEADLINE.
+             * sil_r16 is lhbrx: it ALREADY byte-reverses the little-endian PCI register, so `d` is
+             * the ATA data word as a correct host value -- bits 7:0 are the LOW-numbered sector byte.
+             * v93/v94 stored (d >> 8) first, swapping every byte pair in every PIO read.
+             * Independently proven by IDENTIFY, which reads sil_r16 straight into a UInt16[] and gets
+             * capacity 234179424 and readable model strings -- numeric multi-word fields that could
+             * not parse if the words were swapped.
+             * CONSEQUENCES OF THE BUG, both of which cost a run:
+             *  - v93's "PIO SUCCEEDED" only ever meant the FUNCTION RETURNED 1. It never checked a
+             *    single byte (DHex was compiled out at log level 1). What it genuinely proved is that
+             *    the device delivers N sectors' worth of DRQ blocks -- real, but not "the data is
+             *    right", which is how I reported it.
+             *  - v94's PBMountVol -58 extFSErr. gDmaBroken had latched, so EVERY mount read went
+             *    through this path; the MDB's 'BD' signature arrived as 'DB' and OS 9's built-in HFS
+             *    mounter correctly concluded the volume was not its business. */
+            *buf++ = (UInt8)d; *buf++ = (UInt8)(d >> 8);
         }
     }
+    /* v95: and CHECK THE DEVICE at the end -- a PIO read that ends in ERR/DF returned garbage no
+     * matter how many DRQ blocks it counted. No DMA is armed here, so the taskfile is safe. */
+    if (tf_r8(sc, port, SIL_TF_STATUS) & (SIL_ATA_ERR | SIL_ATA_DF)) return 0;
     return 1;
 }

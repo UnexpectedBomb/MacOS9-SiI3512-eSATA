@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x94, 0x00, development, 0x94, verUS,
-    "94.0", "94.0 SiI3512: xfer_mode x FIFO 2x2 matrix + PIO read fallback"
+    0x95, 0x00, development, 0x95, verUS,
+    "95.0", "95.0 SiI3512: PIO byte order FIXED + content oracle + PCI latency sweep"
 };
