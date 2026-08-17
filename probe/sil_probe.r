@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x96, 0x00, development, 0x96, verUS,
-    "96.0", "96.0 SiI3512: per-command sector cap (the fix) + reliability sweep + stale-instance guard"
+    0x97, 0x00, development, 0x97, verUS,
+    "97.0", "97.0 SiI3512: no log in the cmd-to-START gap; PIO default both ways; circuit breaker"
 };

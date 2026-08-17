@@ -23,6 +23,16 @@
 UInt32 gTfSite = 0;
 #define TF_SITE(n)  (gTfSite = (n))
 
+/* ★★★ v97 -- BOUNDED TASKFILE WAITS. These were 5000 ms, and that is a hang generator: tf_r8 returns
+ * 0xFF when it refuses an access over a live DMA (v93's safety net), 0xFF has BSY set, so a refused
+ * taskfile makes wait_not_busy/wait_drq burn the FULL timeout and then fail -- FIVE SECONDS per
+ * sector, per attempt, with the File Manager free to retry. Two runs have now "hung indefinitely" at
+ * PBMountVol, and unbounded patience inside a File Manager call is how a slow path becomes an
+ * apparent lockup. 600 ms is far beyond any real ATA response (a spec-legal device asserts DRQ in
+ * microseconds; the 20 s IDENTIFY patience for SSD garbage-collection stalls is kept separately at
+ * its own call site) and it keeps a worst-case 12-sector PIO request inside ~7 s instead of 60. */
+#define SIL_TF_WAIT_MS  600UL
+
 /* taskfile byte access relative to a port's tf base.
  * ★ v81: prefer the I/O-space window (BAR0/BAR2, sc->ioTF) over the BAR5 memory window. Every
  * taskfile fault this project has ever taken -- v50-era, v74-boot2 through v80 -- was a READ of the
@@ -212,17 +222,33 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
           (UInt8)(SIL_DEV_LBA | (sc->port[port].lba48 ? 0 : ((lba >> 24) & 0x0F))));
 
     if (gDmaVerbose) sil_dbg("phase4-taskfile set, lba48", (unsigned long)sc->port[port].lba48);
+    /* ★★★★★ v97 -- NOTHING GOES BETWEEN THE COMMAND WRITE AND THE ENGINE START. NOT ONE INSTRUCTION
+     * MORE THAN NECESSARY, AND ABSOLUTELY NO LOGGING.
+     * v89 put a phase-trace line in exactly this gap -- `sil_dbg("phase5-cmd issued", tf_r8(STATUS))`
+     * between writing the ATA command and setting START -- and every log line in this driver is a
+     * SYNCHRONOUS FSWrite + FlushVol on the BOOT VOLUME, which this project has already measured at
+     * ~190 ms when that volume is busy. So for the last eight builds the device was told to start
+     * delivering 4-16 KB while the bus-master engine was still stopped, for a fifth of a second, and
+     * the data piled into the chip's FIFO with nobody draining it.
+     * ⇒ THAT is why the truncation looked probabilistic and size-correlated: the random variable was
+     * OUR OWN LOG WRITE LATENCY. It explains why 512 bytes never failed (one sector fits the FIFO
+     * outright), why the shortfall varied run to run, why SError stayed 0 and the PCI status register
+     * showed no abort (nothing errored -- we simply were not listening yet), and why a bigger latency
+     * timer helped (the engine recovers the backlog faster once it finally starts).
+     * ⇒ AND IT EXPLAINS THE ONE CONTRADICTION IN THE v96 LOG: Phase B, which does NOT set gDmaVerbose,
+     * measured cap=12 at 6/6; the ladder, which DOES, failed the very same 12-sector chunk twice in a
+     * row moments later. Same size, same latency, same disk -- the only difference was the log write.
+     * ⚠ This is the third time this exact disease has bitten this codebase (CLAUDE.md's File-Manager
+     * rules; USB2's 30,872 ms -> 32 ms pump body). A log line is not free and it is not neutral. */
     TF_SITE(3);                                   /* v84: command write */
     tf_w8(sc, port, SIL_TF_COMMAND,
           sc->port[port].lba48
               ? (isWrite ? SIL_CMD_WRITE_DMA_EXT : SIL_CMD_READ_DMA_EXT)
               : (isWrite ? SIL_CMD_WRITE_DMA     : SIL_CMD_READ_DMA));
-
     /* Kick the DMA engine. SiI-specific: START must be written to the bmdma2
      * register (not the standard command byte) or large-block transfers fail. */
-    if (gDmaVerbose) sil_dbg("phase5-cmd issued, tf-status",
-                              (unsigned long)tf_r8(sc, port, SIL_TF_STATUS));
     sil_w8(sc->bar5, bm2, (UInt8)(dir | SIL_BMDMA_START));
+    if (gDmaVerbose) sil_dbg("phase5-cmd issued + engine STARTED (no gap)", 0);
 
     /* poll for completion (interrupt-driven path is a later refinement).
      * v82: patience raised ~7s -> ~20s (a GC-stalled DRAM-less SSD can exceed the old cap; a frozen
@@ -356,7 +382,7 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
 int sil_ata_read_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, UInt8 *buf)
 {
     UInt16 sec;
-    if (!wait_not_busy(sc, port, 5000)) return 0;
+    if (!wait_not_busy(sc, port, SIL_TF_WAIT_MS)) return 0;
     if (sc->port[port].lba48) {
         tf_w8(sc, port, SIL_TF_NSECT, (UInt8)(count >> 8));
         tf_w8(sc, port, SIL_TF_LBAL,  (UInt8)(lba >> 24));
@@ -373,7 +399,7 @@ int sil_ata_read_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, UInt8 *b
           (UInt8)(sc->port[port].lba48 ? 0x24 /* READ SECTORS EXT */ : 0x20 /* READ SECTORS */));
     for (sec = 0; sec < count; sec++) {
         int w;
-        if (!wait_drq(sc, port, 5000)) return 0;
+        if (!wait_drq(sc, port, SIL_TF_WAIT_MS)) return 0;
         for (w = 0; w < 256; w++) {
             UInt16 d = sc->ioTF[port]
                      ? sil_r16((volatile void *)sc->ioTF[port], SIL_TF_DATA)
@@ -398,6 +424,54 @@ int sil_ata_read_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, UInt8 *b
     }
     /* v95: and CHECK THE DEVICE at the end -- a PIO read that ends in ERR/DF returned garbage no
      * matter how many DRQ blocks it counted. No DMA is armed here, so the taskfile is safe. */
+    if (tf_r8(sc, port, SIL_TF_STATUS) & (SIL_ATA_ERR | SIL_ATA_DF)) return 0;
+    return 1;
+}
+
+/* ★★★★ v97 -- THE PIO WRITE PATH, for symmetry and for data safety.
+ * Reads have had a PIO fallback since v94 while writes stayed DMA-only, and that asymmetry is a
+ * data-integrity hazard, not just an inconsistency: DMA short-transfers are size-correlated and this
+ * card's write path is no less marginal than its read path. A truncated write puts partial data on
+ * the platter. We do return an error rather than claiming success, so the File Manager is never lied
+ * to -- but "the volume is now inconsistent and the app got an I/O error" is not an acceptable
+ * shipping state, and it is a strong candidate for v74's Disk First Aid verdict ("this is not an HFS
+ * disk") after the user had copied files onto the volume.
+ * WRITE SECTORS EXT (0x34) / WRITE SECTORS (0x30), one 512-byte DRQ block per sector, then wait for
+ * BSY to clear and check ERR/DF -- the device reports a write fault here, so this is checked, not
+ * assumed. No DMA is ever armed, so the taskfile is safe throughout. */
+int sil_ata_write_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, const UInt8 *buf)
+{
+    UInt16 sec;
+    if (!wait_not_busy(sc, port, SIL_TF_WAIT_MS)) return 0;
+    if (sc->port[port].lba48) {
+        tf_w8(sc, port, SIL_TF_NSECT, (UInt8)(count >> 8));
+        tf_w8(sc, port, SIL_TF_LBAL,  (UInt8)(lba >> 24));
+        tf_w8(sc, port, SIL_TF_LBAM,  0);
+        tf_w8(sc, port, SIL_TF_LBAH,  0);
+    }
+    tf_w8(sc, port, SIL_TF_NSECT, (UInt8)count);
+    tf_w8(sc, port, SIL_TF_LBAL,  (UInt8)(lba));
+    tf_w8(sc, port, SIL_TF_LBAM,  (UInt8)(lba >> 8));
+    tf_w8(sc, port, SIL_TF_LBAH,  (UInt8)(lba >> 16));
+    tf_w8(sc, port, SIL_TF_DEVICE,
+          (UInt8)(SIL_DEV_LBA | (sc->port[port].lba48 ? 0 : ((lba >> 24) & 0x0F))));
+    tf_w8(sc, port, SIL_TF_COMMAND,
+          (UInt8)(sc->port[port].lba48 ? 0x34 /* WRITE SECTORS EXT */ : 0x30 /* WRITE SECTORS */));
+    for (sec = 0; sec < count; sec++) {
+        int w;
+        if (!wait_drq(sc, port, SIL_TF_WAIT_MS)) return 0;
+        for (w = 0; w < 256; w++) {
+            /* Mirror of the read path's byte order: the low-numbered sector byte is bits 7:0 of the
+             * word, and sil_w16 (sthbrx) byte-reverses on the way out. Getting this backwards is the
+             * v93/v94 bug in the opposite direction, and on a WRITE it would corrupt the volume
+             * rather than merely fail to mount it. */
+            UInt16 d = (UInt16)((UInt16)buf[0] | ((UInt16)buf[1] << 8));
+            buf += 2;
+            if (sc->ioTF[port]) sil_w16((volatile void *)sc->ioTF[port], SIL_TF_DATA, d);
+            else                sil_w16(sc->bar5, kSilPort[port].tf + SIL_TF_DATA, d);
+        }
+    }
+    if (!wait_not_busy(sc, port, SIL_TF_WAIT_MS)) return 0;
     if (tf_r8(sc, port, SIL_TF_STATUS) & (SIL_ATA_ERR | SIL_ATA_DF)) return 0;
     return 1;
 }

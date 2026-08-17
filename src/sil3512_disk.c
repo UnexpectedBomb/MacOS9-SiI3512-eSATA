@@ -536,6 +536,12 @@ int gDmaBroken  = 0;                    /* v94: latched after 3 short transfers 
  * its own fallback instead of the DMA engine and drew the wrong conclusion from it. A test of
  * mechanism X must not silently route around X. */
 int gPioNoFallback = 0;
+int gSilUsePio     = 1;   /* v97: PIO is the DEFAULT path both ways -- see the note in sil3512.h */
+/* v97: circuit-breaker + mount visibility. The mount has hung twice with ZERO instrumentation of its
+ * own; these are memory-only counters (no File Manager) so they are safe at any level, and the probe
+ * prints them after PBMountVol returns. */
+#define kSilMaxConsecFail 8
+static UInt32 gConsecFail = 0, gIoOps = 0, gIoBytes = 0;
 void sil_dbg(const char *tag, unsigned long v)
 {
     Str255 L; L[0]=0; PApp(L,"    ~ "); PApp(L,tag);
@@ -614,15 +620,23 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
          * Reads only: there is no PIO write path, and inventing one on the same build that changes the
          * transfer mode would put two untested mechanisms in the same run. A failed write returns an
          * honest error -- it never writes partial data. */
-        if (!isWrite && gDmaBroken && !gPioNoFallback) {
-            if (sil_ata_read_pio(&gSil, port, lba, (UInt16)n, gStageP)) {
+        /* ★★★★★ v97: PIO FIRST, BOTH DIRECTIONS. Reads AND writes -- the read-only fallback of v94-v96
+         * left writes on the marginal DMA path, and a truncated write puts partial data on the platter.
+         * We always returned an error rather than claiming success, so the File Manager was never lied
+         * to, but an inconsistent volume plus an I/O error is not a shipping state, and it is a live
+         * candidate for v74's Disk First Aid verdict after the user copied files across. */
+        if ((gSilUsePio || gDmaBroken) && !gPioNoFallback) {
+            int pok;
+            if (isWrite) pok = sil_ata_write_pio(&gSil, port, lba, (UInt16)n, gStageP);
+            else         pok = sil_ata_read_pio (&gSil, port, lba, (UInt16)n, gStageP);
+            if (pok) {
                 gSil.pioFallbacks++;
                 sil_dma_complete(ck, bytes);
-                BlockMoveData(gStageP, buf, (long)bytes);
+                if (!isWrite) BlockMoveData(gStageP, buf, (long)bytes);
                 lba += n; buf += bytes; nblocks -= n;
                 continue;
             }
-            /* PIO failed too -- fall through and let DMA have its try after all. */
+            /* PIO failed -- fall through and let DMA have its try after all. */
         }
         if (!sil_ata_rw_dma(&gSil, port, lba, (UInt16)n, prd, isWrite)) {
             if (!isWrite && !gPioNoFallback
@@ -1052,7 +1066,10 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 Str255 L; L[0]=0;
                 PApp(L,"  read "); PAppN(L,(long)n); PApp(L," blk (");
                 PAppN(L,(long)chunks); PApp(L, chunks > 1 ? " chunks, MULTI)" : " chunk)"); DWriteRaw(L);
-                gDmaVerbose = 1;                       /* v89: phase-trace THIS read */
+                /* ⚠ v97: the phase trace is now emitted only OUTSIDE the command-to-START window
+                 * (sil3512_ata.c), but every one of its lines is still a ~190 ms synchronous boot-volume
+                 * write. Keep it off for the ladder's own timing and turn it on only when a size fails
+                 * and we need the detail -- the trace is for diagnosis, not for measurement. */
                 if (!disk_rw(gDrives[0].port, base + 64UL, n, (UInt8 *)big, 0)) {
                     gDmaVerbose = 0;
                     L[0]=0; PApp(L,"    *** DMA FAILED at "); PAppN(L,(long)n);
@@ -1090,6 +1107,15 @@ OSStatus sil_disk_scan_and_add(short refNum)
             DisposePtr(big);
             D1N("size-ladder result (1=all passed): ", (long)okAll);
         }
+        /* ★★★★★ v97 -- DO NOT LET THE DIAGNOSTICS POISON THE REAL MOUNT. The ladder deliberately drives
+         * transfers past the known-good size, so it ALWAYS latched gDmaBroken before PBMountVol ran --
+         * meaning the mount has never once been attempted from a clean state, in any build. v95 and v96
+         * both hung there. Reset every latch and counter, and put the port back into the shipping
+         * configuration, so what the File Manager meets is the driver we intend to ship. */
+        gDmaBroken = 0; gSil.dmaShorts = 0; gPioNoFallback = 0;
+        gSil.wedgeResets = 0; gSil.pioFallbacks = 0;
+        sil_program_port_cfg(&gSil, gDrives[0].port);
+        D1S("*** diagnostics complete -- latches cleared, shipping config restored for the mount ***");
     }
     { extern UInt32 gTfSite; Str255 L; L[0]=0;
       PApp(L,"tf beacon site="); PAppN(L,(long)gTfSite);
@@ -1166,11 +1192,16 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * concurrency. Memory only, stashed. */
     gInIo++;
     if (gInIo > gInIoMax) gInIoMax = gInIo;
+    /* ★ v97: compute lba/nblk BEFORE stashing them. They were read one line above their own
+     * assignment, so the pre-op stash -- the crash-forensics capture whose whole purpose is to say
+     * which operation was in flight -- has been recording UNINITIALISED STACK for ten builds. The
+     * compiler warned about it on every single build (-Wmaybe-uninitialized on gOpLba/gOpNblk) and
+     * the warning was scrolled past. Any conclusion drawn from a stashed opLba/opNblk is void. */
+    lba  = d->partStart + pb_block(pb);          /* v75: wide-aware (see pb_block) */
+    nblk = (UInt32)(pb->ioParam.ioReqCount / 512);
     gOpLba = lba; gOpNblk = nblk;                         /* v87 */
     gOpChunks = (nblk + 31UL) / 32UL;                     /* v87: 32-block bounce = chunk size */
     preop_stash();   /* v77: crash-proof capture BEFORE any taskfile touch (see SilPreOpStash) */
-    lba  = d->partStart + pb_block(pb);          /* v75: wide-aware (see pb_block) */
-    nblk = (UInt32)(pb->ioParam.ioReqCount / 512);
     if (nblk == 0) { pb->ioParam.ioActCount = 0; gInIo--; return noErr; }
     if (isWrite && !gSilWriteEnabled) { DS("kW write-protected"); gInIo--; return wPrErr; }
     /* Log EVERY read (few, during mount) but only every 256th write: DIZero does a
@@ -1194,6 +1225,29 @@ static OSStatus disk_io(void *pbv, int isWrite)
     if (ok <= 0)      DS(isWrite ? "kW< FAIL" : "kR< FAIL");   /* always log failures */
     else if (doLog)   DHex(isWrite ? "kW< OK " : "kR< OK ", (UInt8 *)pb->ioParam.ioBuffer, 16);
     gInIo--;                               /* v85 */
+    /* ★★★★★ v97 -- THE CIRCUIT BREAKER. PBMountVol has now hung indefinitely twice (v95, v96) and both
+     * times the driver log was COMPLETE through the scan -- so the driver was alive and the mount was
+     * spinning. The File Manager retries a failing read, and with a slow enough failure path that is
+     * indistinguishable from a lockup: unbounded patience inside an FM call IS a hang.
+     * ioErr (-36) invites a retry; offLinErr (-65) tells the FM the medium is ABSENT and it stops.
+     * So: count CONSECUTIVE failures, and once it is clear we are not recovering, report absence and
+     * let PBMountVol return. A failed mount with counters in the log is a diagnosis; a hang is not.
+     * ⚠ This deliberately fails OPEN in the sense that matters here -- it never turns a working volume
+     * off (any success resets the counter), it only refuses to spin forever on a broken one. */
+    if (ok > 0) { gConsecFail = 0; gIoOps++; gIoBytes += nblk; }
+    else {
+        gIoOps++;
+        if (++gConsecFail == kSilMaxConsecFail) {
+            Str255 M; M[0]=0;
+            PApp(M,"*** CIRCUIT BREAKER: "); PAppN(M,(long)gConsecFail);
+            PApp(M," consecutive failures -> reporting the medium ABSENT so the File Manager stops"
+                   " retrying. ops="); PAppN(M,(long)gIoOps);
+            PApp(M," blocks-ok="); PAppN(M,(long)gIoBytes);
+            PApp(M," lastLba="); PAppN(M,(long)lba);
+            PApp(M," n="); PAppN(M,(long)nblk); DWriteRaw(M);
+        }
+        if (gConsecFail >= kSilMaxConsecFail) return offLinErr;
+    }
     if (ok < 0) return offLinErr;          /* v75: device unreachable = ABSENT, not damaged (USB2 n25) */
     return (ok > 0) ? noErr : ioErr;
 }

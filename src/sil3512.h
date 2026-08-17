@@ -104,7 +104,7 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v96"
+#define SIL_DRIVER_VER    "v97"
 typedef struct { UInt32 cfgReg, space, phys, logical; } SilBarInfo;   /* v79 */
 long     sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut);  /* v79: all BARs' pairings */
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
@@ -167,6 +167,22 @@ void     sil_scr_write(sil_softc *sc, int port, UInt32 scrOff, UInt32 val);
 /* --- sil3512_ata.c (ATA command engine; OS-independent) --- */
 int      sil_ata_identify(sil_softc *sc, int port, UInt16 *id256);
 int      sil_ata_read_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, UInt8 *buf); /* v93 */
+int      sil_ata_write_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, const UInt8 *buf); /* v97 */
+/* ★★★★★ v97 -- PIO IS THE DEFAULT TRANSFER PATH. Not a fallback, the default, in both directions.
+ * The case for it is now entirely evidence-based:
+ *   - PIO is PROVEN BYTE-CORRECT: v96's oracle read the HFS+ volume header by PIO and by DMA and
+ *     compared all 512 bytes -- IDENTICAL -- and Phase B repeated that on 6144-byte transfers.
+ *   - PIO has NEVER truncated. Not once, at any size, in any run.
+ *   - Bus-master DMA on this card in this machine is MARGINAL AT EVERY MULTI-SECTOR SIZE: v96 Phase B
+ *     measured 5/6 at 8 sectors, 6/6 at 12, 1/6 at 15, 0/6 at 16 and 24 -- and the ladder then failed
+ *     the same 12-sector chunk twice in a row. Some of that noise was our own log write in the
+ *     command-to-START gap (fixed this build), but "some" is not "all", and shipping a storage driver
+ *     on a transfer path that fails a sixth of the time is not defensible at any speed.
+ *   - Cost: roughly 1-4 MB/s instead of DMA's potential. A correct volume at 2 MB/s beats an
+ *     unreliable one at 10, and the user has already seen the DMA path drag (v74's transfer lag).
+ * DMA stays fully built and one flag away, so re-enabling it is a measurement, not a rewrite. The
+ * proper long-term fix is interrupt-driven completion, which this driver has always deferred. */
+extern int gSilUsePio;
 void     sil_ata_string(char *dst, const UInt16 *id256, int firstWord, int wordCount);
 void     sil_ata_parse_identify(sil_port_state *ps, const UInt16 *id256);
 int      sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
