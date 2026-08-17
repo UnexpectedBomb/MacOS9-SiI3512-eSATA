@@ -139,6 +139,29 @@ static OSStatus map_bar5(sil_softc *sc, RegEntryIDPtr node)
     return result;
 }
 
+/* ★ v79: enumerate every BAR's (config-reg, space, phys, OF logical) pairing from
+ * assigned-addresses + AAPL,address -- the generalization of map_bar5's walk, for the I/O-window
+ * feasibility probe. Fills up to maxOut rows; returns the count. space: 1=I/O, >=2=memory. */
+long sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut)
+{
+    RegEntryIDPtr node = (RegEntryIDPtr)nodeArg;
+    UInt32 *aa = NULL, *la = NULL; ByteCount aaSize = 0, laSize = 0;
+    UInt32 i, nEntries; long n = 0;
+    if (get_prop(node, "assigned-addresses", (void **)&aa, &aaSize) != noErr) return 0;
+    if (get_prop(node, "AAPL,address", (void **)&la, &laSize) != noErr) { PoolDeallocate(aa); return 0; }
+    nEntries = aaSize / (kAddrEntryWords * sizeof(UInt32));
+    for (i = 0; i < nEntries && (i * sizeof(UInt32)) < laSize && n < maxOut; i++) {
+        UInt32 physHi = aa[i * kAddrEntryWords];
+        out[n].cfgReg  = AA_REG(physHi);
+        out[n].space   = ((physHi) >> 24) & 0x3;
+        out[n].phys    = aa[i * kAddrEntryWords + 2];   /* phys.lo */
+        out[n].logical = la[i];
+        n++;
+    }
+    PoolDeallocate(aa); PoolDeallocate(la);
+    return n;
+}
+
 /* Allocate the wired PRD table (one contiguous, page-aligned block with a
  * stable physical address). Same wiring idiom as ../usb2-ehci alloc_framelist. */
 static OSStatus prd_pool_init(void)

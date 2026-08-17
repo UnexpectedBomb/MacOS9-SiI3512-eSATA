@@ -638,6 +638,39 @@ OSStatus sil_disk_scan_and_add(short refNum)
     }
     DN("disk init done, drives added=", gNDrives);
     D1N("scan complete: drives added=", gNDrives);
+    /* ★★★ v79 -- THE I/O-WINDOW FEASIBILITY PROBE (healthy state, page-checked, cannot fault).
+     * The SiI exposes the taskfile TWICE: the BAR5 memory window (which the gate kills) and the
+     * legacy I/O-space BAR0-4 windows (OF-mapped at F20004xx). MacsBug could not read the I/O
+     * logicals in the gated state -- but that is ambiguous: gated device vs simply no page mapping
+     * in MacsBug's context. So: enumerate every BAR pairing from the node properties, and for each
+     * I/O-space BAR ask the PAGE TABLES first (GetPageInformation -- query only, never faults).
+     * Only if mapped, read the byte at +7 (ATA status in an SFF command block; ~0x50 = DRDY).
+     * If an I/O window is mapped AND reads sane while healthy, v80 rebases ALL taskfile access
+     * onto it and the memory-window gate becomes irrelevant -- fix by construction. */
+    { SilBarInfo bars[8]; long nb = sil_bar_table((void *)&gSil.node, bars, 8); long bi;
+      D1N("I/O-window probe: BAR pairings found=", nb);
+      for (bi = 0; bi < nb; bi++) {
+        Str255 L; L[0]=0;
+        PApp(L,"  cfg 0x"); PAppHex(L, bars[bi].cfgReg);
+        PApp(L," space=");  PAppN(L, (long)bars[bi].space);
+        PApp(L," phys=0x"); PAppHex(L, bars[bi].phys);
+        PApp(L," log=0x");  PAppHex(L, bars[bi].logical);
+        DWriteRaw(L);
+        if (bars[bi].space == 1 && bars[bi].logical != 0) {   /* I/O-space BAR */
+          UInt8 pibuf[64]; PageInformation *pi = (PageInformation *)pibuf; OSStatus pst; long j;
+          for (j = 0; j < (long)sizeof(pibuf); j++) pibuf[j] = 0;
+          pst = GetPageInformation(kCurrentAddressSpaceID, (ConstLogicalAddress)bars[bi].logical,
+                                   0x10UL, kPageInformationVersion, pi);
+          if (pst == 0 && pi->count >= 1) {
+            UInt8 b7 = *(volatile UInt8 *)(bars[bi].logical + 7);
+            L[0]=0; PApp(L,"    MAPPED; byte@+7=0x"); PAppHex(L,(unsigned long)b7); DWriteRaw(L);
+          } else {
+            L[0]=0; PApp(L,"    NOT page-mapped (GetPageInformation st=");
+            PAppN(L,(long)pst); PApp(L,") -- would need our own mapping"); DWriteRaw(L);
+          }
+        }
+      }
+    }
     D1Global("global block BASELINE (healthy, scan end):");
     { Str255 L; UInt32 off;   /* v77: SATA block baseline (SControl..SIEN..sfis) */
       for (off = 0x100; off < 0x160; off += 0x10) {

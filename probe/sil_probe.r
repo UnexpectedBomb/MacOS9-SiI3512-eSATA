@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x78, 0x00, development, 0x78, verUS,
-    "78.0", "78.0 SiI3512 hot path de-configd: MMIO health check only; recovery on failure; no per-op config cycles"
+    0x79, 0x00, development, 0x79, verUS,
+    "79.0", "79.0 SiI3512 I/O-window feasibility probe: BAR0-4 pairings + page-checked read of the I/O taskfile"
 };
