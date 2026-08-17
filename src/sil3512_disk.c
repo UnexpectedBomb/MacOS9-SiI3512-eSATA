@@ -517,6 +517,12 @@ static short pick_drive_num(void)
  * bring-up, page-aligned, wired for life, and PROVEN physically contiguous -- so every DMA uses a
  * single-entry PRD. gStageP is resolved at scan time; the old static array could never be either
  * aligned or contiguous, which is what the v87 ladder exposed at the 1-page boundary. */
+int gDmaVerbose = 0;                    /* v89: set only around the size-ladder reads */
+void sil_dbg(const char *tag, unsigned long v)
+{
+    Str255 L; L[0]=0; PApp(L,"    ~ "); PApp(L,tag);
+    PApp(L,"=0x"); PAppHex(L,v); DWriteRaw(L);
+}
 static UInt8 *gStageP = 0;
 static UInt32 gStageN = 0;              /* usable blocks in the staging buffer */
 
@@ -781,11 +787,13 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 Str255 L; L[0]=0;
                 PApp(L,"  read "); PAppN(L,(long)n); PApp(L," blk (");
                 PAppN(L,(long)chunks); PApp(L, chunks > 1 ? " chunks, MULTI)" : " chunk)"); DWriteRaw(L);
+                gDmaVerbose = 1;                       /* v89: phase-trace THIS read */
                 if (!disk_rw(gDrives[0].port, base + 64UL, n, (UInt8 *)big, 0)) {
+                    gDmaVerbose = 0;
                     L[0]=0; PApp(L,"    *** FAILED at "); PAppN(L,(long)n);
                     PApp(L," blocks / "); PAppN(L,(long)chunks); PApp(L," chunks ***"); DWriteRaw(L);
                     okAll = 0;
-                } else D1S("    ok");
+                } else { gDmaVerbose = 0; D1S("    ok"); }
                 if (okAll) sil_delay_ms(200);
             }
             DisposePtr(big);

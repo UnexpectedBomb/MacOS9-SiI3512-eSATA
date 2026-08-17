@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x88, 0x00, development, 0x88, verUS,
-    "88.0", "88.0 SiI3512 WIRED CONTIGUOUS STAGING BUFFER + single-entry PRD (the v87 one-page boundary)"
+    0x89, 0x00, development, 0x89, verUS,
+    "89.0", "89.0 SiI3512 8-PHASE DMA TRACE around the ladder reads -- names the exact phase that dies"
 };

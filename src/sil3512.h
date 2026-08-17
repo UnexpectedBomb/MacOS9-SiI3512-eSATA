@@ -87,7 +87,7 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v88"
+#define SIL_DRIVER_VER    "v89"
 typedef struct { UInt32 cfgReg, space, phys, logical; } SilBarInfo;   /* v79 */
 long     sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut);  /* v79: all BARs' pairings */
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
@@ -112,6 +112,11 @@ UInt32   sil_stage_phys(void);
 UInt32   sil_dma_max_sectors(void);           /* max sectors one PRD table covers */
 
 /* --- sil3512_hw.c (controller bring-up; OS-independent) --- */
+/* v89: phase trace for the DMA engine. Implemented in sil3512_disk.c (which owns the log); called
+ * from sil3512_ata.c only while gDmaVerbose is set, i.e. during the size ladder in the SAFE scan
+ * context. Each line is flushed, so the LAST line before a fault names the exact phase that died. */
+extern int gDmaVerbose;
+void     sil_dbg(const char *tag, unsigned long v);
 OSStatus sil_hc_init(sil_softc *sc);          /* per-port FIFO/quirk/link-up      */
 int      sil_port_linkup(sil_softc *sc, int port);   /* COMRESET + wait DET==3    */
 UInt32   sil_scr_read(sil_softc *sc, int port, UInt32 scrOff);

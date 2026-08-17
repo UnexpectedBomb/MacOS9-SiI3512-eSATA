@@ -150,6 +150,8 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
     sil_w8(sc->bar5, bm2, 0);
     sil_w8(sc->bar5, bm + SIL_BMDMA_CMD, 0);
 
+    if (gDmaVerbose) { sil_dbg("phase1-entry lba", lba); sil_dbg("  nsect", (unsigned long)count);
+                       sil_dbg("  bmdma-st", (unsigned long)sil_r8(sc->bar5, bm + SIL_BMDMA_STATUS)); }
     TF_SITE(1);                                   /* v84: entry ready-poll */
     if (!wait_not_busy(sc, port, 20000)) {
         /* ★ v82 -- device still busy at op entry (DRAM-less-SSD GC stalls run for seconds; the TEAM
@@ -165,6 +167,7 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
     /* PRD table pointer at bmdma+4 (SFF), written NATIVE — sil_w32 already
      * byte-reverses to little-endian, so do NOT pre-swap. Then set direction in
      * the command byte (no start yet) and clear stale status (ERR|IRQ are W1C). */
+    if (gDmaVerbose) { sil_dbg("phase2-ready-ok, prdPhys", prdPhys); }
     sil_w32(sc->bar5, bm + SIL_BMDMA_PRD, prdPhys);
     sil_w8(sc->bar5, bm + SIL_BMDMA_CMD, dir);
     st = sil_r8(sc->bar5, bm + SIL_BMDMA_STATUS);
@@ -174,6 +177,8 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
      * the first write to each register latches the high half. A 32-bit LBA
      * (all Mac OS 9 can address, up to 2 TB) lives entirely in bits 0..31, so
      * the high LBA bytes (bits 32..47) are legitimately zero here. */
+    if (gDmaVerbose) { sil_dbg("phase3-prd+cmd written, bmdma-st",
+                                (unsigned long)sil_r8(sc->bar5, bm + SIL_BMDMA_STATUS)); }
     TF_SITE(2);                                   /* v84: LBA/count register setup */
     if (sc->port[port].lba48) {
         tf_w8(sc, port, SIL_TF_NSECT, (UInt8)(count >> 8));   /* count bits 8..15 */
@@ -188,6 +193,7 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
     tf_w8(sc, port, SIL_TF_DEVICE,
           (UInt8)(SIL_DEV_LBA | (sc->port[port].lba48 ? 0 : ((lba >> 24) & 0x0F))));
 
+    if (gDmaVerbose) sil_dbg("phase4-taskfile set, lba48", (unsigned long)sc->port[port].lba48);
     TF_SITE(3);                                   /* v84: command write */
     tf_w8(sc, port, SIL_TF_COMMAND,
           sc->port[port].lba48
@@ -196,6 +202,8 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
 
     /* Kick the DMA engine. SiI-specific: START must be written to the bmdma2
      * register (not the standard command byte) or large-block transfers fail. */
+    if (gDmaVerbose) sil_dbg("phase5-cmd issued, tf-status",
+                              (unsigned long)tf_r8(sc, port, SIL_TF_STATUS));
     sil_w8(sc->bar5, bm2, (UInt8)(dir | SIL_BMDMA_START));
 
     /* poll for completion (interrupt-driven path is a later refinement).
@@ -234,6 +242,7 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
         }
     }
 
+    if (gDmaVerbose) sil_dbg("phase6-poll done, bmdma-st", (unsigned long)st);
     /* stop the engine (clear START on both), then check BMDMA + ATA error status */
     sil_w8(sc->bar5, bm2, 0);
     sil_w8(sc->bar5, bm + SIL_BMDMA_CMD, 0);
@@ -243,8 +252,10 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
      * unmasked, INTA stayed asserted indefinitely. Masked now (hw.c), and the latch is dropped. */
     sil_w8(sc->bar5, bm + SIL_BMDMA_STATUS, (UInt8)(st | SIL_BMDMA_ERR | SIL_BMDMA_IRQ));
     if (st & SIL_BMDMA_ERR) return 0;
+    if (gDmaVerbose) sil_dbg("phase7-engine stopped, bmdma-st", (unsigned long)st);
     TF_SITE(4);                                   /* v84: post-completion status read */
     if (tf_r8(sc, port, SIL_TF_STATUS) & (SIL_ATA_ERR | SIL_ATA_DF)) return 0;
+    if (gDmaVerbose) sil_dbg("phase8-COMPLETE", 0);
     TF_SITE(0);                                   /* clean exit */
     return 1;
 }
