@@ -232,6 +232,33 @@ int main(void)
      * file copy. The Mac-ROM parcel tooling stays committed and one command away -- this is a deferral
      * of the delivery choice, not a deletion. Boot-from-card was never gated on the Mac ROM: it needs
      * FCode in the CARD's flash, which this pivot does not touch. */
+    /* ★★★★★ v96 -- REFUSE TO RUN WITH A STALE INSTANCE RESIDENT. This is what hung v95, and it was a
+     * test-procedure fault, not a driver fault. The v95 log convicts it three ways: the node carried a
+     * 'driver-ref' of 0xFFB8 (-72), Gestalt('Si3I') said kInitialize had ALREADY run before this run's
+     * own install, and the drive queue ended up with BOTH drive#9/refNum-72 (v94's instance, still
+     * resident because the v94 probe was never quit and the machine never rebooted) AND drive#10/
+     * refNum-74 (ours) pointing at the SAME physical disk. Two drivers then bus-mastered one SiI3512,
+     * each with its own staging buffer and PRD table, each COMRESETing the port and reprogramming the
+     * FIFO and latency timer under the other -- and [5] went on to PBMountVol the STALE instance's
+     * drive, whose PIO path still had the v94 byte-swap. An indefinite hang is the mildest thing that
+     * could have happened. The app's own banner has warned "one instance only" since v86; now it is
+     * ENFORCED instead of merely advised. Fail fast and say exactly what to do. */
+    if (claimedRef != 0) {
+        Say("*** STOP: A PREVIOUS DRIVER INSTANCE IS STILL RESIDENT ***");
+        Say("    The card's node already carries a 'driver-ref' (dumped above), so an earlier probe");
+        Say("    run's driver is still installed and open. Installing a second instance would put two");
+        Say("    bus masters on one controller -- that is what hung v95.");
+        Say("    FIX: REBOOT the machine, then run this probe ONCE. Do not re-run without a reboot.");
+        goto finish;
+    }
+    { long v=0;
+      if (Gestalt(kSilInitGestalt,&v)==noErr) {
+        Say("*** STOP: 'Si3I' IS ALREADY PUBLISHED ***");
+        Say("    Our kInitialize has run before in this boot, so a driver instance is resident even");
+        Say("    though the node has no driver-ref. Same hazard: two bus masters on one controller.");
+        Say("    FIX: REBOOT the machine, then run this probe ONCE.");
+        goto finish; } }
+
     Say("[2c] InstallDriverFromMemory(our embedded PEF) -- the app IS the vehicle now ...");
     pefH = GetResource('sPEF',128);
     if(!pefH){ Say("    embedded 'sPEF' 128 NOT FOUND -- cannot install"); goto finish; }

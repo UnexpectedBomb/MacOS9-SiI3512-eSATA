@@ -104,7 +104,7 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v95"
+#define SIL_DRIVER_VER    "v96"
 typedef struct { UInt32 cfgReg, space, phys, logical; } SilBarInfo;   /* v79 */
 long     sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut);  /* v79: all BARs' pairings */
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
@@ -147,6 +147,19 @@ OSStatus sil_hc_init(sil_softc *sc);          /* per-port FIFO/quirk/link-up    
 extern UInt32 gSilXferMode;
 extern UInt32 gSilFifoCfg;
 void     sil_program_port_cfg(sil_softc *sc, int port);
+/* ★★★★★ v96 -- THE PER-COMMAND SECTOR CAP, which is the actual fix for the whole 30-build hunt.
+ * v95 MEASURED the root cause: the truncation ceiling scales monotonically with the PCI latency
+ * timer (0 -> 2556 bytes, 16(as found) -> ~3300, 32 -> 3324, 128 -> 4096 complete and ~7800 at a
+ * 16-block request). The SATA link (150 MB/s at Gen1) is simply faster than this card can drain to
+ * a shared 33 MHz PCI bus, so the FIFO overruns on any command long enough to outlast the card's
+ * bus-hold budget -- and how far it gets depends on who else is using the bus, which is why the stop
+ * offset was always random inside a band. It is not a bug we can fix; it is a hardware limit we must
+ * stay under. Linux reached the same conclusion for this exact chip family and shipped the same
+ * remedy: sata_sil.c's sil_dev_config() sets dev->max_sectors = 15. 15 sectors = 7680 bytes, and our
+ * independently measured ceiling at latency 128 was 7164-7932 bytes. Same number, from hardware, 20
+ * years apart. So: cap the per-COMMAND transfer, which lets the FIFO drain between commands, and let
+ * disk_rw's existing chunk loop stitch large File Manager requests together. */
+extern UInt32 gSilMaxSect;
 int      sil_port_linkup(sil_softc *sc, int port);   /* COMRESET + wait DET==3    */
 UInt32   sil_scr_read(sil_softc *sc, int port, UInt32 scrOff);
 void     sil_scr_write(sil_softc *sc, int port, UInt32 scrOff, UInt32 val);

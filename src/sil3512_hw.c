@@ -67,6 +67,11 @@ static void sil_apply_rerr_quirk(sil_softc *sc, int port)
  * drove the FIFO threshold to its 0x0101 minimum. Both are swept by the disk.c matrix. */
 UInt32 gSilXferMode = 3;          /* 3 = UDMA; 0xFF = leave as found */
 UInt32 gSilFifoCfg  = 0x0202;     /* 0 = derive from the PCI cache-line register */
+/* v96: 8 sectors = 4096 bytes, the largest size v95 completed by DMA with margin. The worst ceiling
+ * v95 observed under contention was 7164 bytes, so 15 (Linux's value, 7680) is NOT safe here -- 8
+ * keeps a 1.75x margin against the worst measurement rather than sitting 500 bytes above it. The
+ * v96 reliability sweep re-derives this on hardware with repetition instead of a single shot. */
+UInt32 gSilMaxSect  = 8;
 
 /* Program per-port FIFO arbitration. gSilFifoCfg wins when nonzero; otherwise derive it the way
  * sata_sil.c does (raw = PCI_CACHE_LINE_SIZE reg; cls = (raw>>3)+1; writew((cls<<8)|cls)). */

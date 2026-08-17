@@ -559,6 +559,11 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     if (!gStageP) { gStageP = sil_stage_buf(); gStageN = sil_stage_bytes() / 512UL; }
     if (!gStageP) return 0;                       /* v88: no staging buffer, no DMA */
     bchunk = gStageN;
+    /* ★★★★★ v96: the measured hardware ceiling. See gSilMaxSect in sil3512.h -- the SATA link
+     * outruns this card's drain to a shared 33 MHz PCI bus, so a command longer than the card's
+     * bus-hold budget overruns the FIFO and truncates. Capping the COMMAND lets the FIFO drain
+     * between commands; the chunk loop below already stitches larger requests together. */
+    if (gSilMaxSect && chunk > gSilMaxSect) chunk = gSilMaxSect;
     gIoStage = 1;                /* v67: entered disk_rw */
 #if SIL_DIAG_PAGEPROBE
     /* DIAGNOSTIC build ONLY: probe the BAR mapping + SCR link, then at mount time (gLogQuiet==1)
@@ -897,13 +902,19 @@ OSStatus sil_disk_scan_and_add(short refNum)
             L[0]=0; PApp(L,"  DMA  1-blk ret="); PAppN(L,(long)dOK);
             PApp(L,"  sig=0x"); PAppHex(L,(unsigned long)
                 (((UInt8 *)mdbD)[0] << 8 | ((UInt8 *)mdbD)[1]));
-            PApp(L, (((UInt8 *)mdbD)[0]==0x42 && ((UInt8 *)mdbD)[1]==0x44)
-                    ? "  *** HFS 'BD' -- DMA CONTENT IS CORRECT ***" : "  not 'BD'"); DWriteRaw(L);
+            /* v96: accept 'H+' (0x482B) too. v95's oracle only knew HFS 'BD' and reported "not 'BD'"
+             * on a volume whose block 2 reads 48 2B 00 04 ... |H+.... .8.10| -- a PURE HFS PLUS volume
+             * header, which is correct data and a wrong expectation. The 512-byte DMA-vs-PIO compare
+             * came back IDENTICAL in the same breath, which is the evidence that actually mattered. */
+            PApp(L, ((((UInt8 *)mdbD)[0]==0x42 && ((UInt8 *)mdbD)[1]==0x44) ||
+                     (((UInt8 *)mdbD)[0]==0x48 && ((UInt8 *)mdbD)[1]==0x2B))
+                    ? "  *** HFS/HFS+ SIGNATURE -- DMA CONTENT IS CORRECT ***" : "  UNRECOGNISED"); DWriteRaw(L);
             L[0]=0; PApp(L,"  PIO  1-blk ret="); PAppN(L,(long)pOK);
             PApp(L,"  sig=0x"); PAppHex(L,(unsigned long)
                 (((UInt8 *)mdbP)[0] << 8 | ((UInt8 *)mdbP)[1]));
-            PApp(L, (((UInt8 *)mdbP)[0]==0x42 && ((UInt8 *)mdbP)[1]==0x44)
-                    ? "  *** HFS 'BD' -- PIO BYTE ORDER IS FIXED ***" : "  not 'BD'"); DWriteRaw(L);
+            PApp(L, ((((UInt8 *)mdbP)[0]==0x42 && ((UInt8 *)mdbP)[1]==0x44) ||
+                     (((UInt8 *)mdbP)[0]==0x48 && ((UInt8 *)mdbP)[1]==0x2B))
+                    ? "  *** HFS/HFS+ SIGNATURE -- PIO BYTE ORDER IS FIXED ***" : "  UNRECOGNISED"); DWriteRaw(L);
             L[0]=0; PApp(L,"  DMA vs PIO 512-byte compare: ");
             PApp(L, same ? "*** IDENTICAL -- both paths are byte-correct ***"
                          : "*** DIFFER -- first mismatch at offset ");
@@ -931,45 +942,101 @@ OSStatus sil_disk_scan_and_add(short refNum)
          * So: sweep it, at the smallest failing size, with the PIO fallback OFF, and read the PCI
          * STATUS register after each attempt -- its latched bits name a master/target abort outright.
          * The table cannot be ambiguous: bytes-moved per latency value, plus the abort verdict. */
+        /* ★★★★★ v96 -- THE RELIABILITY SWEEP. v95 found the root cause and this run turns it into the
+         * two numbers we ship. What v95 measured, and it was monotonic and unambiguous:
+         *     latency   0 -> moved 2556 of 4096      latency  32 -> moved 3324 of 4096
+         *     latency   8 -> moved 2300 (readback 0) latency 128 -> 4096 COMPLETE BY DMA
+         * and at latency 128 the ceiling had risen to ~7800 bytes (a 16-block request moved 7808 of
+         * 8192, a 33-block one 7932). So the ceiling is a HARD BYTE LIMIT that scales with the card's
+         * bus-hold budget: SATA Gen1 (150 MB/s) outruns what this card can drain to a shared 33 MHz
+         * PCI bus, the FIFO overruns on any command that outlasts its budget, and how far it gets
+         * depends on bus contention -- which is exactly why the stop offset was always random inside a
+         * band. Requests BELOW the ceiling complete perfectly, every time.
+         * ⇒ Linux reached the identical conclusion for this chip family and shipped the identical
+         * remedy: sata_sil.c sil_dev_config() sets dev->max_sectors = 15. 15 sectors = 7680 bytes; our
+         * measured ceiling was 7164-7932. Same limit, found independently, 20 years apart.
+         * ⚠ BUT 15 IS NOT SAFE HERE: our WORST observation was 7164 bytes, which is BELOW 7680. A
+         * single-shot test would have called 15 good and shipped a driver that corrupts under load.
+         * So this sweep uses REPETITION -- the variance IS the measurement -- and it validates CONTENT
+         * against PIO, because "the call returned 1" is what cost us v93 and v94. */
         {
-            static const UInt8 lat[4] = { 0, 8, 32, 128 };
-            int k, firstGood = -1;
-            D1S("--- v95 LATENCY-TIMER SWEEP (8-block DMA read, PIO fallback OFF) ---");
-            gSilXferMode = 3; gSilFifoCfg = 0x0202;   /* the correct config; both proven harmless */
-            for (k = 0; k < 4; k++) {
-                int ok; UInt16 pst; Str255 L;
-                UInt8 got = sil_pci_set_latency(lat[k]);
+            static const UInt32 caps[5] = { 8, 12, 15, 16, 24 };
+            static const UInt8  lats[3] = { 16, 32, 64 };
+            const int REPS = 6;
+            int ci, li, r, bestCap = 0; UInt8 bestLat = 128;
+            Ptr chk = NewPtrSysClear(24UL * 512UL);       /* PIO reference for the content check */
+            gSilXferMode = 3; gSilFifoCfg = 0x0202;       /* both proven harmless; keep them correct */
+            gPioNoFallback = 1;                           /* DMA means DMA */
+
+            { Str255 L; L[0]=0; PApp(L,"latency ceiling probe: write 240 -> readback ");
+              PAppN(L,(long)sil_pci_set_latency(240));
+              PApp(L,"   write 128 -> "); PAppN(L,(long)sil_pci_set_latency(128));
+              PApp(L,"  (granularity 16: v95 saw 8 read back as 0)"); DWriteRaw(L); }
+
+            D1S("--- v96 PHASE B: largest per-command chunk that passes 6/6 at latency 128 ---");
+            for (ci = 0; ci < 5; ci++) {
+                UInt32 n = caps[ci], worst = 0xFFFFFFFFUL;
+                int pass = 0, same = 1; Str255 L;
+                gSilMaxSect = n;                       /* one command per attempt, exactly n sectors */
                 sil_program_port_cfg(&gSil, port);
-                sil_pci_status_clear(0xF900);
-                gDmaBroken = 0; gSil.dmaShorts = 0;
-                ok  = disk_rw(port, base + 64UL, 8, (UInt8 *)big, 0);
-                pst = sil_pci_status();
-                L[0]=0; PApp(L,"  latency="); PAppN(L,(long)lat[k]);
-                PApp(L," (readback "); PAppN(L,(long)got); PApp(L,") -> ");
-                if (ok) PApp(L,"*** 8 BLOCKS OK BY DMA ***");
-                else {
-                    PApp(L,"short: moved=");
-                    PAppN(L,(long)(gSil.lastDmaAddr - sil_stage_phys()));
-                    PApp(L," of 4096  bmdma-st=0x"); PAppHex(L,gSil.lastBmSt);
+                for (r = 0; r < REPS; r++) {
+                    gDmaBroken = 0; gSil.dmaShorts = 0;
+                    sil_pci_status_clear(0xF900);
+                    if (disk_rw(port, base + 64UL, n, (UInt8 *)big, 0)) pass++;
+                    else { UInt32 mv = gSil.lastDmaAddr - sil_stage_phys();
+                           if (mv < worst) worst = mv; }
                 }
-                PApp(L,"  pci-status=0x"); PAppHex(L,(unsigned long)pst);
-                if (pst & 0x2000) PApp(L," RCVD-MASTER-ABORT");
-                if (pst & 0x1000) PApp(L," RCVD-TARGET-ABORT");
-                if (pst & 0x0800) PApp(L," SIG-TARGET-ABORT");
-                if (pst & 0x0100) PApp(L," MASTER-DATA-PARITY");
-                if (pst & 0x8000) PApp(L," DETECTED-PARITY");
-                if (pst & 0x4000) PApp(L," SIG-SERR");
+                /* CONTENT CHECK: the same sectors by PIO must match byte for byte. A DMA that
+                 * reported success but delivered wrong bytes is the one failure mode that would
+                 * silently corrupt a volume, and only a compare can see it. */
+                if (chk && pass == REPS
+                    && sil_ata_read_pio(&gSil, port, base + 64UL, (UInt16)n, (UInt8 *)chk)) {
+                    UInt32 i;
+                    for (i = 0; i < n * 512UL; i++)
+                        if (((UInt8 *)big)[i] != ((UInt8 *)chk)[i]) { same = 0; break; }
+                }
+                L[0]=0; PApp(L,"  cap="); PAppN(L,(long)n); PApp(L," sect (");
+                PAppN(L,(long)(n * 512UL)); PApp(L," B): ");
+                PAppN(L,(long)pass); PApp(L,"/"); PAppN(L,(long)REPS); PApp(L," by DMA");
+                if (pass < REPS) { PApp(L,"  worst moved="); PAppN(L,(long)worst); }
+                PApp(L, pass == REPS ? (same ? "  content=MATCHES PIO" : "  *** CONTENT DIFFERS ***")
+                                     : "");
                 DWriteRaw(L);
-                if (ok && firstGood < 0) firstGood = k;
-                sil_delay_ms(200);
+                if (pass == REPS && same && n > (UInt32)bestCap) bestCap = (int)n;
+                sil_delay_ms(150);
             }
-            { Str255 L; L[0]=0; PApp(L,"  SWEEP RESULT: ");
-              if (firstGood < 0) PApp(L,"no latency value fixes it -- the drain thesis is WRONG");
-              else { PApp(L,"DMA works from latency="); PAppN(L,(long)lat[firstGood]);
-                     PApp(L," *** THE LATENCY TIMER WAS THE BUG ***"); }
-              DWriteRaw(L); }
-            /* Leave the machine in the best known configuration for the ladder + the real mount. */
-            (void)sil_pci_set_latency(firstGood >= 0 ? lat[firstGood] : 32);
+
+            D1S("--- v96 PHASE C: smallest latency that keeps the best chunk at 6/6 ---");
+            if (bestCap == 0) D1S("  (no chunk passed cleanly at latency 128 -- skipping)");
+            else {
+                gSilMaxSect = (UInt32)bestCap;
+                for (li = 0; li < 3; li++) {
+                    int pass = 0; Str255 L;
+                    UInt8 got = sil_pci_set_latency(lats[li]);
+                    sil_program_port_cfg(&gSil, port);
+                    for (r = 0; r < REPS; r++) {
+                        gDmaBroken = 0; gSil.dmaShorts = 0;
+                        if (disk_rw(port, base + 64UL, (UInt32)bestCap, (UInt8 *)big, 0)) pass++;
+                    }
+                    L[0]=0; PApp(L,"  latency="); PAppN(L,(long)lats[li]);
+                    PApp(L," (readback "); PAppN(L,(long)got); PApp(L,")  cap=");
+                    PAppN(L,(long)bestCap); PApp(L," -> "); PAppN(L,(long)pass);
+                    PApp(L,"/"); PAppN(L,(long)REPS); DWriteRaw(L);
+                    if (pass == REPS && lats[li] < bestLat) bestLat = lats[li];
+                    sil_delay_ms(150);
+                }
+            }
+            if (chk) DisposePtr(chk);
+
+            /* ⚠ Prefer the SMALLEST latency that works. A high latency timer lets this card hold the
+             * PCI bus longer, which starves everything else on it -- the EHCI card, the internal ATA
+             * bus, audio. "Don't break coexisting drivers" is a standing rule here, so we take the
+             * least bus-hostile setting that is still reliable rather than simply maxing it out. */
+            { Str255 L; L[0]=0; PApp(L,"  *** SHIPPING CONFIG: cap=");
+              PAppN(L,(long)(bestCap ? bestCap : 8)); PApp(L," sectors, latency=");
+              PAppN(L,(long)bestLat); PApp(L," ***"); DWriteRaw(L); }
+            gSilMaxSect = (UInt32)(bestCap ? bestCap : 8);
+            (void)sil_pci_set_latency(bestLat);
             sil_program_port_cfg(&gSil, port);
             gDmaBroken = 0; gSil.dmaShorts = 0;
             gPioNoFallback = 0;      /* the mount may use the fallback -- it is correct now */
