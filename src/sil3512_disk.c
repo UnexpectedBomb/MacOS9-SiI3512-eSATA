@@ -542,6 +542,18 @@ int gSilUsePio     = 1;   /* v97: PIO is the DEFAULT path both ways -- see the n
  * prints them after PBMountVol returns. */
 #define kSilMaxConsecFail 8
 static UInt32 gConsecFail = 0, gIoOps = 0, gIoBytes = 0;
+/* ★★★★★ v98 -- MAKE THE MOUNT OBSERVABLE. Three consecutive runs "hung" at PBMountVol and produced
+ * NOT ONE LINE of evidence about it, because disk_io's per-op logging goes through DWrite, which is
+ * compiled out below SIL_LOG_LEVEL 2. So I theorised three times about a black box, and each theory
+ * was a guess dressed up as a diagnosis. That stops here: the first ops are logged UNCONDITIONALLY
+ * (DWriteRaw, FlushVol'd, so they survive a hang) WITH MICROSECOND TIMINGS, which is the number I
+ * have been estimating instead of measuring. ~190 ms per line is a real cost inside a File Manager
+ * mount, so only the first few ops pay it; after that we keep counting in memory only.
+ * A wall-clock budget then converts "grinds forever" into a bounded, diagnosed failure: if the mount
+ * cannot finish in kSilMountBudgetUs, say so with the throughput measured and let PBMountVol return. */
+#define kSilLogFirstOps    24
+#define kSilMountBudgetUs  45000000UL      /* 45 s of real mount time, then give up and report */
+static UInt32 gMountT0 = 0, gIoUsec = 0, gBudgetBlown = 0;
 void sil_dbg(const char *tag, unsigned long v)
 {
     Str255 L; L[0]=0; PApp(L,"    ~ "); PApp(L,tag);
@@ -569,7 +581,13 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
      * outruns this card's drain to a shared 33 MHz PCI bus, so a command longer than the card's
      * bus-hold budget overruns the FIFO and truncates. Capping the COMMAND lets the FIFO drain
      * between commands; the chunk loop below already stitches larger requests together. */
-    if (gSilMaxSect && chunk > gSilMaxSect) chunk = gSilMaxSect;
+    /* ⚠ v98: the cap is a DMA-CEILING WORKAROUND and must NOT throttle PIO. v96/v97 applied it to
+     * both paths, so with the cap at 8 the PIO path was issuing an ATA command every 4 KB instead of
+     * every 64 KB -- 16x the taskfile setup and 16x the BSY/DRQ handshakes for the same bytes, on the
+     * very path that carries every transfer now. PIO has never truncated at any size: the v97 ladder
+     * passed 1, 8, 16, 32, 33, 40, 64 and 128 blocks through it. Let PIO use the whole staging
+     * buffer; the cap applies only when DMA is actually doing the transfer. */
+    if (!gSilUsePio && gSilMaxSect && chunk > gSilMaxSect) chunk = gSilMaxSect;
     gIoStage = 1;                /* v67: entered disk_rw */
 #if SIL_DIAG_PAGEPROBE
     /* DIAGNOSTIC build ONLY: probe the BAR mapping + SCR link, then at mount time (gLogQuiet==1)
@@ -1219,7 +1237,24 @@ static OSStatus disk_io(void *pbv, int isWrite)
         PApp(L, " n=");   PAppN(L, (long)nblk);
         DWrite(L);
     }
-    ok = disk_rw(d->port, lba, nblk, (UInt8 *)pb->ioParam.ioBuffer, isWrite);
+    /* v98: measure every op; log the first few unconditionally. */
+    if (gMountT0 == 0) gMountT0 = sil_usec_now();
+    { UInt32 opT0 = sil_usec_now();
+      ok = disk_rw(d->port, lba, nblk, (UInt8 *)pb->ioParam.ioBuffer, isWrite);
+      gIoUsec = (UInt32)(sil_usec_now() - opT0); }
+    if (gIoOps < kSilLogFirstOps) {
+        Str255 M; M[0]=0;
+        PApp(M, isWrite ? "  FM kW #" : "  FM kR #"); PAppN(M,(long)gIoOps);
+        PApp(M," lba="); PAppN(M,(long)lba);
+        PApp(M," n=");   PAppN(M,(long)nblk);
+        PApp(M," via "); PApp(M, gSilUsePio ? "PIO" : "DMA");
+        PApp(M," ret="); PAppN(M,(long)ok);
+        PApp(M," usec="); PAppN(M,(long)gIoUsec);
+        if (gIoUsec > 0 && nblk > 0) {
+            PApp(M,"  KB/s="); PAppN(M,(long)((nblk * 512UL * 1000UL) / (gIoUsec ? gIoUsec : 1)));
+        }
+        DWriteRaw(M);
+    }
     iolog(lba, (short)(700 + gIoStage));   /* v67: trace outcome/stage of each FM-routed op (hang-safe ring) */
     pb->ioParam.ioActCount = (ok > 0) ? (long)(nblk * 512UL) : 0;
     if (ok <= 0)      DS(isWrite ? "kW< FAIL" : "kR< FAIL");   /* always log failures */
@@ -1234,6 +1269,23 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * let PBMountVol return. A failed mount with counters in the log is a diagnosis; a hang is not.
      * ⚠ This deliberately fails OPEN in the sense that matters here -- it never turns a working volume
      * off (any success resets the counter), it only refuses to spin forever on a broken one. */
+    /* ★ v98: the wall-clock budget. A mount that cannot finish in 45 s of real time is not going to,
+     * and grinding on in silence is exactly what has burned the last three runs. Report the measured
+     * throughput -- the datum that has been missing all along -- then fail ABSENT so PBMountVol
+     * returns and the log becomes readable. */
+    if (!gBudgetBlown && gMountT0 != 0
+        && (UInt32)(sil_usec_now() - gMountT0) > kSilMountBudgetUs) {
+        UInt32 el = (UInt32)(sil_usec_now() - gMountT0);
+        Str255 M; M[0]=0;
+        PApp(M,"*** MOUNT BUDGET BLOWN after "); PAppN(M,(long)(el / 1000000UL));
+        PApp(M," s: ops="); PAppN(M,(long)gIoOps);
+        PApp(M," blocks="); PAppN(M,(long)gIoBytes);
+        PApp(M," avg KB/s="); PAppN(M,(long)(el ? (gIoBytes * 512UL) / (el / 1000UL ? el / 1000UL : 1) : 0));
+        PApp(M,"  lastLba="); PAppN(M,(long)lba);
+        PApp(M," -> reporting ABSENT so PBMountVol returns"); DWriteRaw(M);
+        gBudgetBlown = 1;
+    }
+    if (gBudgetBlown) { gInIo = gInIo; return offLinErr; }
     if (ok > 0) { gConsecFail = 0; gIoOps++; gIoBytes += nblk; }
     else {
         gIoOps++;

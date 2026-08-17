@@ -19,6 +19,7 @@
 #include <DriverServices.h>
 #include <MacMemory.h>
 #include <OSUtils.h>          /* Delay() */
+#include <Timer.h>            /* v98: Microseconds() -- the real clock for data-path waits */
 #include <Resources.h>        /* Get1Resource (M6.2a boot self-install) */
 #include <Files.h>            /* FSWrite boot log (M6.2a) */
 #include <Folders.h>          /* FindFolder (v71 DCE log)                       */
@@ -71,6 +72,29 @@ UInt32 sil_dma_max_sectors(void)
 #define AA_SPACE(physhi)  (((physhi) >> 24) & 0x3)
 
 /* --- small helpers --------------------------------------------------------- */
+
+/* ★★★★★ v98 -- A REAL MICROSECOND CLOCK, because sil_delay_ms's granularity IS the hang.
+ * sil_delay_ms(1) is Delay(1) = ONE 60 Hz TICK = ~16.7 ms, and its own comment blesses that as "fine
+ * for reset/link-up polling" -- which it is. But it was also being used as the poll delay inside the
+ * PIO DATA LOOP and the DMA completion loop, where every unit is 16.7x larger than the number in the
+ * source says:
+ *   - wait_drq(600) is not a 600 ms bound, it is 600 ticks = 10 SECONDS. Per sector.
+ *   - the DMA poll's `for (i = 0; i < 1200; i++) { ...; sil_delay_ms(1); }` is 20 SECONDS, not 1.2.
+ *   - v94's "confirmed short transfer in ~50 ms" early exit is 50 ticks = 835 ms.
+ * A sequential PIO read asserts DRQ for the next sector within MICROSECONDS of finishing the last, so
+ * any poll that misses on its first status read pays 16.7 ms for nothing. Mounting a 112 GiB HFS+
+ * volume touches thousands of sectors; at even a fraction of those missing once, the mount takes
+ * minutes. THAT is the "indefinite hang" of v95, v96 and v97 -- and it is also why v94 did NOT hang:
+ * its byte-swapped data made the mounter give up after a handful of reads.
+ * Microseconds() is a cheap counter read, safe at task and interrupt level. Returning a wrapping
+ * 32-bit microsecond value is deliberate: only DIFFERENCES are ever used, and unsigned subtraction
+ * handles the wrap correctly. Lives here because sil3512_ata.c is OS-header-free by design. */
+UInt32 sil_usec_now(void)
+{
+    UnsignedWide t;
+    Microseconds(&t);
+    return t.lo;
+}
 
 void sil_delay_ms(UInt32 ms)
 {

@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x97, 0x00, development, 0x97, verUS,
-    "97.0", "97.0 SiI3512: no log in the cmd-to-START gap; PIO default both ways; circuit breaker"
+    0x98, 0x00, development, 0x98, verUS,
+    "98.0", "98.0 SiI3512: THE HANG IS Delay(1)=16.7ms in the PIO data loop -- real usec clock"
 };

@@ -31,7 +31,7 @@ UInt32 gTfSite = 0;
  * apparent lockup. 600 ms is far beyond any real ATA response (a spec-legal device asserts DRQ in
  * microseconds; the 20 s IDENTIFY patience for SSD garbage-collection stalls is kept separately at
  * its own call site) and it keeps a worst-case 12-sector PIO request inside ~7 s instead of 60. */
-#define SIL_TF_WAIT_MS  600UL
+#define SIL_TF_WAIT_MS  600UL      /* v98: and this is now REAL ms, not 600 ticks = 10 s */
 
 /* taskfile byte access relative to a port's tf base.
  * ★ v81: prefer the I/O-space window (BAR0/BAR2, sc->ioTF) over the BAR5 memory window. Every
@@ -71,28 +71,42 @@ static void tf_w8(sil_softc *sc, int port, UInt32 reg, UInt8 v)
     sil_w8(sc->bar5, kSilPort[port].tf + reg, v);
 }
 
-/* Spin until BSY clears (or timeout). Returns 1 on ready, 0 on timeout. */
+/* ★★★★★ v98 -- THE DATA-PATH WAIT, ON A REAL CLOCK. This is the hang.
+ * These loops used sil_delay_ms(1) as their poll delay, and that is Delay(1) = ONE 60 Hz TICK =
+ * ~16.7 ms. So every "ms" in the old timeouts was really 16.7 ms, and -- far worse -- any poll that
+ * missed DRQ on its first status read paid 16.7 ms of dead time for a signal that arrives in
+ * MICROSECONDS. A sequential PIO read of a 112 GiB HFS+ volume's metadata touches thousands of
+ * sectors; a 16.7 ms stall on even a fraction of them is minutes of apparent lockup. That is v95,
+ * v96 and v97's "indefinite hang" -- and it is also why v94 did NOT hang: its byte-swapped data made
+ * the mounter give up after a handful of reads, so the cost never accumulated.
+ * A polled driver's data path wants a TIGHT SPIN with a wall-clock deadline: no yielding, no tick
+ * granularity. The clock is only consulted every 64 polls so Microseconds() overhead stays negligible
+ * against the status reads themselves. Unsigned subtraction handles the counter wrap correctly. */
+static int tf_wait(sil_softc *sc, int port, UInt8 mask, UInt8 want, UInt32 usec)
+{
+    UInt32 t0 = sil_usec_now(), spins = 0;
+    for (;;) {
+        UInt8 st = tf_r8(sc, port, SIL_TF_STATUS);
+        if (st & SIL_ATA_ERR) return 0;
+        if ((st & mask) == want) return 1;
+        if (++spins >= 64) {
+            spins = 0;
+            if ((UInt32)(sil_usec_now() - t0) > usec) return 0;
+        }
+    }
+}
+
+/* Spin until BSY clears (or timeout). Returns 1 on ready, 0 on timeout.
+ * ⚠ `ms` is now REAL milliseconds, not ticks-pretending-to-be-milliseconds. */
 static int wait_not_busy(sil_softc *sc, int port, UInt32 ms)
 {
-    UInt32 i;
-    for (i = 0; i < ms; i++) {
-        if (!(tf_r8(sc, port, SIL_TF_STATUS) & SIL_ATA_BSY)) return 1;
-        sil_delay_ms(1);
-    }
-    return 0;
+    return tf_wait(sc, port, SIL_ATA_BSY, 0, ms * 1000UL);
 }
 
 /* Spin until DRQ sets with BSY clear (data ready), or timeout. */
 static int wait_drq(sil_softc *sc, int port, UInt32 ms)
 {
-    UInt32 i;
-    for (i = 0; i < ms; i++) {
-        UInt8 st = tf_r8(sc, port, SIL_TF_STATUS);
-        if (st & SIL_ATA_ERR) return 0;
-        if (!(st & SIL_ATA_BSY) && (st & SIL_ATA_DRQ)) return 1;
-        sil_delay_ms(1);
-    }
-    return 0;
+    return tf_wait(sc, port, (UInt8)(SIL_ATA_BSY | SIL_ATA_DRQ), SIL_ATA_DRQ, ms * 1000UL);
 }
 
 /* IDENTIFY DEVICE (PIO). Fills id256 with 256 16-bit words. Returns 1 on ok. */
@@ -279,11 +293,19 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
          * exactly the "probabilistic, size-correlated" behaviour that made this so hard to pin down.
          * The SFF-8038i completion condition is BOTH: interrupt asserted AND the engine no longer
          * active. ERR is the only early exit. */
-        UInt32 stableFor = 0, prevRem = 0xFFFFFFFFUL;
-        for (i = 0; i < 1200; i++) {
+        /* ★★★★★ v98: ON A REAL CLOCK. This loop's `sil_delay_ms(1)` made it a 1200-TICK = 20-SECOND
+         * budget, not the 1.2 s the code reads as, and v94's "confirmed short transfer in ~50 ms"
+         * early exit was really 50 ticks = 835 ms. Every failed DMA therefore cost the better part of
+         * a second before its COMRESET -- which is where v96's 39 wedgeResets went, and why the
+         * diagnostics ran so slowly. Deadline-based now: 3 s total patience for a device that has
+         * gone away, and a short-transfer verdict after 30 ms of a frozen remain counter. */
+        UInt32 stableFor = 0, prevRem = 0xFFFFFFFFUL, stableUs = 0;
+        UInt32 t0 = sil_usec_now();
+        for (i = 0; ; i++) {
             st = sil_r8(sc->bar5, bm + SIL_BMDMA_STATUS);
             if (st & SIL_BMDMA_ERR) break;                                  /* hard error */
             if ((st & SIL_BMDMA_IRQ) && !(st & SIL_BMDMA_ACTIVE)) break;    /* TRUE completion */
+            if ((UInt32)(sil_usec_now() - t0) > 3000000UL) break;           /* 3 s hard deadline */
             /* ★ v94 -- BAIL OUT OF A CONFIRMED SHORT TRANSFER IN ~50 ms, not 1200. IRQ set with
              * ACTIVE still set means the device has finished and the engine is still owed data. If
              * that were a mid-drain race it would resolve in microseconds; persisting for 50 ms is
@@ -292,10 +314,12 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
              * 1.2 s plus a COMRESET, and a mount issues dozens. Reads only safe registers. */
             if ((st & SIL_BMDMA_IRQ) && (st & SIL_BMDMA_ACTIVE)) {
                 UInt32 rem = sil_r32(sc->bar5, bm + 0x24UL);
-                if (rem == prevRem) { if (++stableFor >= 50) break; }
-                else { prevRem = rem; stableFor = 0; }
+                if (rem == prevRem) {
+                    /* 30 ms of a frozen remain counter with the device's IRQ asserted = terminal */
+                    if (++stableFor == 1) stableUs = sil_usec_now();
+                    else if ((UInt32)(sil_usec_now() - stableUs) > 30000UL) break;
+                } else { prevRem = rem; stableFor = 0; }
             }
-            sil_delay_ms(1);
         }
         /* v94: record the outcome for the caller's report, before any recovery erases it. */
         sc->lastBmSt      = (UInt32)st;
