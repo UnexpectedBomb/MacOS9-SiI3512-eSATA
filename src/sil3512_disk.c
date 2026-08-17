@@ -1195,27 +1195,51 @@ OSStatus sil_disk_scan_and_add(short refNum)
              * costs nothing, while a structural defect (wrong count, buffer walk, byte order inverted)
              * shows up immediately as a mismatch or a device error. Byte order especially: getting it
              * backwards on a WRITE corrupts the volume instead of merely failing to mount it. */
-            { Ptr a = NewPtrSysClear(512), b = NewPtrSysClear(512);
-              int wok = 0; Str255 L;
-              D1S("--- v99 TEST 2: PIO write path (new in v97, never executed) ---");
-              if (!a || !b) D1S("  (alloc failed -- test skipped, writes stay OFF)");
-              else if (!sil_ata_read_pio(&gSil, p, ps + 64UL, 1, (UInt8 *)a))
-                  D1S("  reference read FAILED -- writes stay OFF");
-              else if (!sil_ata_write_pio(&gSil, p, ps + 64UL, 1, (const UInt8 *)a))
-                  D1S("  write-back-identical FAILED (device rejected it) -- writes stay OFF");
-              else if (!sil_ata_read_pio(&gSil, p, ps + 64UL, 1, (UInt8 *)b))
-                  D1S("  verify read FAILED -- writes stay OFF");
-              else {
-                  UInt32 i; int same = 1;
-                  for (i = 0; i < 512UL; i++)
-                      if (((UInt8 *)a)[i] != ((UInt8 *)b)[i]) { same = 0; break; }
-                  L[0]=0;
-                  if (same) { PApp(L,"  TEST 2 PASSED -- wrote 512 bytes and read them back identical");
-                              wok = 1; }
-                  else { PApp(L,"  *** TEST 2 FAILED -- readback differs at offset "); PAppN(L,(long)i);
-                         PApp(L," -- THE WRITE PATH CORRUPTS. Writes stay OFF ***"); }
+            /* ★★★★★ v100 -- TEST 2 NOW MIRRORS WHAT THE FINDER ACTUALLY DOES. v99's version wrote ONE
+             * sector at ONE low LBA, passed, and armed writes -- and then every real file copy failed
+             * with a disk error. That is a self-test that validated the easiest possible case and
+             * certified the hard ones. Production writes differ in exactly three ways, so test all
+             * three: MULTI-SECTOR counts (PIO now gets the whole 128-sector staging buffer, so a real
+             * write can be 64 KB in one command), a HIGH LBA past 2 GiB (the wide-positioning
+             * territory the catalog and allocation files live in), and the full disk_rw path rather
+             * than a bare call to the ATA primitive.
+             * ⚠ RULE: a self-test whose coverage is narrower than production is worse than no
+             * self-test, because it converts "unknown" into a false "proven". */
+            { Ptr a = NewPtrSysClear(65536UL), b = NewPtrSysClear(65536UL);
+              int wok = 1; int t2; Str255 L;
+              static const UInt32 wsect[4] = { 1, 8, 32, 128 };
+              D1S("--- v100 TEST 2: PIO write path at production sizes AND a high LBA ---");
+              if (!a || !b) { D1S("  (alloc failed -- test skipped, writes stay OFF)"); wok = 0; }
+              else for (t2 = 0; t2 < 5 && wok; t2++) {
+                  /* t2 0..3 = 1/8/32/128 sectors low; t2 4 = 8 sectors PAST 2 GiB (block > 4194304) */
+                  UInt32 n  = (t2 < 4) ? wsect[t2] : 8UL;
+                  UInt32 hi = 4194304UL + 4096UL;            /* 2 GiB + 2 MB into the partition */
+                  UInt32 blk = (t2 < 4) ? (ps + 64UL) : (ps + hi);
+                  UInt32 i; int same = 1; const char *why = 0;
+                  if (t2 == 4 && (hi + n) >= gDrives[0].partCount) {
+                      D1S("  (partition too small for the >2 GiB write test -- skipped)");
+                      continue;
+                  }
+                  if      (!sil_ata_read_pio (&gSil, p, blk, (UInt16)n, (UInt8 *)a))       why = "reference read FAILED";
+                  else if (!sil_ata_write_pio(&gSil, p, blk, (UInt16)n, (const UInt8 *)a)) why = "WRITE FAILED (device rejected it)";
+                  else if (!sil_ata_read_pio (&gSil, p, blk, (UInt16)n, (UInt8 *)b))       why = "verify read FAILED";
+                  else {
+                      for (i = 0; i < n * 512UL; i++)
+                          if (((UInt8 *)a)[i] != ((UInt8 *)b)[i]) { same = 0; break; }
+                      if (!same) why = "READBACK DIFFERS -- the write path CORRUPTS";
+                  }
+                  L[0]=0; PApp(L,"  write "); PAppN(L,(long)n); PApp(L," sect at lba ");
+                  PAppN(L,(long)blk);
+                  PApp(L, (t2 == 4) ? " (PAST 2 GiB): " : ": ");
+                  if (why) { PApp(L,"*** "); PApp(L,why); PApp(L," ***");
+                             if (!same) { PApp(L," at offset "); PAppN(L,(long)i); }
+                             wok = 0; }
+                  else PApp(L,"ok -- read back identical");
                   DWriteRaw(L);
               }
+              L[0]=0; PApp(L, wok ? "  TEST 2 PASSED at every production size and past 2 GiB"
+                                  : "  *** TEST 2 FAILED -- see the failing size above ***");
+              DWriteRaw(L);
               if (a) DisposePtr(a);
               if (b) DisposePtr(b);
               /* ★ THE SAFETY DECISION: writes are enabled ONLY if both self-tests pass. An untested

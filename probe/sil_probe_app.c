@@ -40,6 +40,13 @@
 #include <NameRegistry.h>
 #include "sil3512.h"
 
+/* ★ v100: read-only mirror of the driver's memory I/O ring (sil3512_disk.c: SilCsRec / SilCsLog,
+ * magic 'Si3L', address published via NewGestaltValue). The driver keeps these types private, so this
+ * is a deliberate duplicate -- ⚠ KEEP THE LAYOUT IN SYNC WITH sil3512_disk.c. The magic word is
+ * checked before walking, so a mismatch shows up as a refusal rather than as garbage rows. */
+typedef struct { short kind, csCode, ioVRefNum, pad; long p0, p1; } SilRingRec;   /* 16 B */
+typedef struct { UInt32 magic, count, cap; SilRingRec recs[64]; } SilRing;
+
 /* ★ v90: THE VERSION NOW COMES FROM ONE PLACE FOR THE WHOLE PROJECT -- SIL_DRIVER_VER in
  * sil3512.h, which this file already includes. A separate SIL_PROBE_VER drifted THREE TIMES
  * (v72 printed "v71", v86 printed v85 by design, v89 printed "v88" by accident), and a log that
@@ -148,6 +155,7 @@ int main(void)
     WindowPtr win; Rect bounds; EventRecord evt; short i,y;
     RegEntryID card; OSErr err;
     DriverRefNum claimedRef=0, instRef=0;
+    long gestVal=0;                     /* v100: reused by the second-launch ring dumper */
     Handle pefH; long pefLen;
     short mine[8]; int nmine=0; int vcbBase=0, vcbNow=0;
     DriverEntryPointPtr goodMain=0;
@@ -243,21 +251,53 @@ int main(void)
      * drive, whose PIO path still had the v94 byte-swap. An indefinite hang is the mildest thing that
      * could have happened. The app's own banner has warned "one instance only" since v86; now it is
      * ENFORCED instead of merely advised. Fail fast and say exactly what to do. */
-    if (claimedRef != 0) {
-        Say("*** STOP: A PREVIOUS DRIVER INSTANCE IS STILL RESIDENT ***");
-        Say("    The card's node already carries a 'driver-ref' (dumped above), so an earlier probe");
-        Say("    run's driver is still installed and open. Installing a second instance would put two");
-        Say("    bus masters on one controller -- that is what hung v95.");
-        Say("    FIX: REBOOT the machine, then run this probe ONCE. Do not re-run without a reboot.");
+    /* ★★★★★ v100 -- ON A SECOND LAUNCH, BE THE RING DUMPER INSTEAD OF REFUSING.
+     * v99 mounted, opened and browsed the volume cleanly, then every real file copy failed with a disk
+     * error -- and there was no way to see why, because File-Manager-path ops cannot be logged to a
+     * file (DWriteRaw bails on gLogQuiet, and the gate is deliberate: a log write at mount time
+     * re-enters the File Manager). The driver's memory ring holds those ops and keeps recording long
+     * after this app has quit, but nothing could ever READ it.
+     * So the second launch does exactly that: detect the resident instance, install NOTHING, and dump
+     * the ring. Same binary, no new target, and the "refuse and do nothing" dead end becomes the
+     * instrument this project has needed for ten builds.
+     * PROCEDURE: reboot -> run once (mounts) -> copy files until something fails -> run AGAIN. */
+    if (claimedRef != 0 || Gestalt(kSilInitGestalt, &gestVal) == noErr) {
+        long ringAddr = 0;
+        Say("*** SECOND LAUNCH DETECTED -- a driver instance is already resident. ***");
+        Say("    Installing a second one would put two bus masters on one controller (that hung v95),");
+        Say("    so nothing will be installed. Dumping the driver's I/O ring instead.");
+        Say("");
+        if (Gestalt('Si3L', &ringAddr) != noErr || ringAddr == 0) {
+            Say("    Gestalt('Si3L') absent -- no ring to read. REBOOT and run once to start fresh.");
+            goto finish;
+        }
+        { const SilRing *R = (const SilRing *)ringAddr;
+          unsigned long n, first, i; Str255 L;
+          L[0]=0; PCat(L,"    ring at 0x"); PCatHex(L,(unsigned long)ringAddr,8);
+          PCat(L,"  magic=0x"); PCatHex(L,R->magic,8);
+          PCat(L,"  total ops="); PCatDec(L,(long)R->count);
+          PCat(L,"  cap="); PCatDec(L,(long)R->cap); Out(L);
+          if (R->magic != 0x5369334cUL) { Say("    magic is wrong -- refusing to walk it."); goto finish; }
+          n = R->count; first = (n > R->cap) ? (n - R->cap) : 0;
+          Say("    idx  stage  lba          nblk  ret  dir    wide");
+          for (i = first; i < n; i++) {
+            const SilRingRec *r = &R->recs[i % R->cap];
+            unsigned long det = (unsigned long)r->p1;
+            L[0]=0; PCat(L,"    "); PCatDec(L,(long)i);
+            PCat(L,"    "); PCatDec(L,(long)(r->csCode - 700));   /* gIoStage: 9 = completed OK */
+            PCat(L,"     "); PCatDec(L,(long)r->p0);
+            PCat(L,"   "); PCatDec(L,(long)(det & 0xFFFFUL));
+            PCat(L,"    "); PCatDec(L,(long)((det >> 16) & 3UL));
+            PCat(L,"   "); PCat(L, (det & (1UL<<25)) ? "WRITE" : "read ");
+            PCat(L,"  "); PCat(L, (det & (1UL<<24)) ? "WIDE" : "-");
+            Out(L);
+          }
+          Say("");
+          Say("    stage 9 = disk_rw completed; 1/2/3/4 = where it stopped (see gIoStage).");
+          Say("    ret 1 = ok, 0 = failed. The LAST failing WRITE row is the one that matters.");
+        }
         goto finish;
     }
-    { long v=0;
-      if (Gestalt(kSilInitGestalt,&v)==noErr) {
-        Say("*** STOP: 'Si3I' IS ALREADY PUBLISHED ***");
-        Say("    Our kInitialize has run before in this boot, so a driver instance is resident even");
-        Say("    though the node has no driver-ref. Same hazard: two bus masters on one controller.");
-        Say("    FIX: REBOOT the machine, then run this probe ONCE.");
-        goto finish; } }
 
     Say("[2c] InstallDriverFromMemory(our embedded PEF) -- the app IS the vehicle now ...");
     pefH = GetResource('sPEF',128);

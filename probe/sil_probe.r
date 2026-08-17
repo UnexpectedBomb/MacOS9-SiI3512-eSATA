@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x99, 0x00, development, 0x99, verUS,
-    "99.0", "99.0 SiI3512: self-test wide positioning + PIO writes; read-only unless both pass"
+    0x01, 0x00, development, 0x00, verUS,
+    "100.0", "100.0 SiI3512: write self-test at production sizes + 2nd launch dumps the I/O ring"
 };
