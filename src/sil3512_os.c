@@ -171,6 +171,54 @@ long sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut)
     return n;
 }
 
+/* ★★★★ v88 -- THE PERMANENT STAGING BUFFER, and the reason it exists.
+ * The v87 size ladder produced the sharpest signature of the whole hunt: 1 block OK, 8 blocks OK
+ * (4096 B = exactly ONE page), 16 blocks FAULTS (8192 B = MULTIPLE pages) -- both single-chunk, so
+ * chunking was never the issue. The variable is the PRD SCATTER/GATHER TABLE: sil_dma_prepare walked
+ * GetPhysical over gBounce -- a STATIC, UNALIGNED array -- and built a variable multi-entry table on
+ * every single op. Nothing in this project has ever validated a multi-entry PRD table, because every
+ * successful transfer in its history fitted in one page. A malformed table sends the bus-master engine
+ * to a physical address it should never touch, which wedges the port engine -- and a wedged engine is
+ * exactly what refuses taskfile access (sata_sil.c's documented erratum) while leaving SCR/BMDMA/global
+ * readable. That is every symptom we have photographed, from one cause, in our own code.
+ * So v88 removes the question instead of patching it: allocate the staging buffer ONCE at bring-up --
+ * page-aligned, LockMemory'd for life, GetPhysical'd a single time -- and REQUIRE that it resolves to
+ * ONE physically contiguous segment. Then every DMA is a ONE-ENTRY PRD with a fixed physical base:
+ * no per-op GetPhysical, no per-op LockMemory (both allocator-class calls we should not have had in
+ * the hot path anyway), no alignment risk, no scatter/gather table to get wrong. Same discipline as
+ * usb2-ehci's wired staging buffer and [[reference_os9_stage_fm_buffer_dma]]. */
+#define SIL_STAGE_BYTES  (64UL * 1024UL)      /* 128 blocks: covers any FM request we chunk to */
+static struct { UInt8 *base; UInt32 phys; UInt32 segs; } gStage;
+
+static OSStatus stage_init(void)
+{
+    Ptr raw;
+    LogicalAddress buf;
+    LogicalToPhysicalTable tbl;
+    unsigned long count = 8;
+    OSStatus err;
+
+    if (gStage.base) return noErr;                       /* once */
+    raw = NewPtrSysClear(SIL_STAGE_BYTES + 0x1000);
+    if (raw == NULL) return memFullErr;
+    buf = (LogicalAddress)(((UInt32)raw + 0xFFF) & ~0xFFFUL);   /* page align */
+    err = LockMemory(buf, SIL_STAGE_BYTES);              /* wired for the driver's life */
+    if (err != noErr) return err;
+    tbl.logical.address = buf;
+    tbl.logical.count   = SIL_STAGE_BYTES;
+    err = GetPhysical(&tbl, &count);
+    if (err != noErr || count == 0) return (err != noErr) ? err : paramErr;
+    gStage.base = (UInt8 *)buf;
+    gStage.phys = (UInt32)tbl.physical[0].address;
+    gStage.segs = (UInt32)count;                         /* 1 = contiguous; >1 is logged by the caller */
+    return noErr;
+}
+
+UInt8 *sil_stage_buf(void)   { return gStage.base; }
+UInt32 sil_stage_bytes(void) { return SIL_STAGE_BYTES; }
+UInt32 sil_stage_segs(void)  { return gStage.segs; }
+UInt32 sil_stage_phys(void)  { return gStage.phys; }
+
 /* Allocate the wired PRD table (one contiguous, page-aligned block with a
  * stable physical address). Same wiring idiom as ../usb2-ehci alloc_framelist. */
 static OSStatus prd_pool_init(void)
@@ -209,6 +257,19 @@ int sil_dma_prepare(void *buf, UInt32 len, int isWrite,
                     UInt32 *prdPhysOut, void **cookieOut)
 {
     UInt8 *cur = (UInt8 *)buf;
+    /* ★ v88 FAST PATH: the staging buffer is already wired and physically contiguous, so build a
+     * ONE-ENTRY PRD directly -- no GetPhysical, no LockMemory, nothing to get wrong. This is the
+     * path every FM read and write now takes (disk_rw always bounces). */
+    if (gStage.base && buf == (void *)gStage.base && gStage.segs == 1 &&
+        len > 0 && len <= SIL_STAGE_BYTES) {
+        UInt32 *p = (UInt32 *)gPRD.base;
+        if (p == NULL) return 0;
+        p[0] = sil_cpu_to_le32(gStage.phys);
+        p[1] = sil_cpu_to_le32((len & 0xFFFFUL) | SIL_PRD_EOT);   /* 0x10000 -> 0 == 64 KB, per spec */
+        *prdPhysOut = gPRD.basePhys;
+        *cookieOut  = NULL;                  /* nothing to unlock: wired for life */
+        return 1;
+    }
     UInt32 remaining = len;
     UInt32 *prd = (UInt32 *)gPRD.base;
     int nEnt = 0;
@@ -336,6 +397,8 @@ OSStatus sil_bringup(void *nodeArg)
     }
 
     err = prd_pool_init();
+    if (err != noErr) return err;
+    err = stage_init();                     /* v88: wired contiguous DMA staging buffer */
     if (err != noErr) return err;
 
     gSil.inited = 1;

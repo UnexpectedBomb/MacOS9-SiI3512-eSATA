@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x87, 0x00, development, 0x87, verUS,
-    "87.0", "87.0 SiI3512 SIZE LADDER: the 32->33 block multi-chunk boundary (timing already exonerated)"
+    0x88, 0x00, development, 0x88, verUS,
+    "88.0", "88.0 SiI3512 WIRED CONTIGUOUS STAGING BUFFER + single-entry PRD (the v87 one-page boundary)"
 };

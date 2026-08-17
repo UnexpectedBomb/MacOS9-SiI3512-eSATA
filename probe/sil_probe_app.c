@@ -43,7 +43,7 @@
 /* ★ v73: ONE definition of the version, used by the window title, the banner and the log. The v72
  * run printed "v71" in its banner while the vers resource said 72.0 -- the run was genuinely v72,
  * but a log that misnames its own build breaks the "confirm the expected app" rule outright. */
-#define SIL_PROBE_VER "v87"
+#define SIL_PROBE_VER "v88"
 
 static void PCat(Str255 d, const char *s){ short l=d[0]; while(*s&&l<255)d[++l]=(unsigned char)*s++; d[0]=(unsigned char)l; }
 static void PCatP(Str255 d, const unsigned char *ps){ short l=d[0],i,n=ps[0]; for(i=1;i<=n&&l<255;i++)d[++l]=ps[i]; d[0]=(unsigned char)l; }

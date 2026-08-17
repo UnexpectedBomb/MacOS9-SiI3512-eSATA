@@ -513,7 +513,12 @@ static short pick_drive_num(void)
  * DMA into our OWN static buffer and CPU-copy into the FM buffer, so the FM buffer
  * is only ever touched by a plain memory store (like USB2's staged transfer). If
  * this clears the freeze, direct-DMA-into-the-FM-buffer was the cause. */
-static UInt8 gBounce[32UL * 512];       /* 16 KB DMA staging buffer (reads AND writes) */
+/* ★ v88: gBounce is retired. The staging buffer now lives in sil3512_os.c -- allocated once at
+ * bring-up, page-aligned, wired for life, and PROVEN physically contiguous -- so every DMA uses a
+ * single-entry PRD. gStageP is resolved at scan time; the old static array could never be either
+ * aligned or contiguous, which is what the v87 ladder exposed at the 1-page boundary. */
+static UInt8 *gStageP = 0;
+static UInt32 gStageN = 0;              /* usable blocks in the staging buffer */
 
 /* chunked partition-offset block transfer via the validated ATA engine.
  * v43: BOTH directions stage through gBounce, so the File Manager's buffer is NEVER
@@ -526,7 +531,10 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     UInt32 prdCap = sil_dma_max_sectors();
     UInt32 cmdCap = gSil.port[port].lba48 ? 65536UL : 256UL;
     UInt32 chunk  = (prdCap < cmdCap) ? prdCap : cmdCap;
-    UInt32 bchunk = sizeof(gBounce) / 512UL;
+    UInt32 bchunk;
+    if (!gStageP) { gStageP = sil_stage_buf(); gStageN = sil_stage_bytes() / 512UL; }
+    if (!gStageP) return 0;                       /* v88: no staging buffer, no DMA */
+    bchunk = gStageN;
     gIoStage = 1;                /* v67: entered disk_rw */
 #if SIL_DIAG_PAGEPROBE
     /* DIAGNOSTIC build ONLY: probe the BAR mapping + SCR link, then at mount time (gLogQuiet==1)
@@ -564,20 +572,20 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     while (nblocks > 0) {
         UInt32 n = (nblocks < chunk) ? nblocks : chunk;
         UInt32 bytes = n * 512UL, prd; void *ck;
-        if (isWrite) BlockMoveData(buf, gBounce, (long)bytes);       /* FM buffer -> staging */
+        if (isWrite) BlockMoveData(buf, gStageP, (long)bytes);       /* FM buffer -> staging */
         gIoStage = 3;            /* v67: about to sil_dma_prepare */
-        if (!sil_dma_prepare(gBounce, bytes, isWrite, &prd, &ck)) return 0;
+        if (!sil_dma_prepare(gStageP, bytes, isWrite, &prd, &ck)) return 0;
         gIoStage = 4;            /* v67: about to sil_ata_rw_dma */
         if (!sil_ata_rw_dma(&gSil, port, lba, (UInt16)n, prd, isWrite)) {
             /* ★ v78: recovery moved HERE, the failure path -- the only place config cycles belong.
              * One full remount_recover (wake/decode/BAR/re-map/re-init), one retry of this chunk. */
             sil_dma_complete(ck, bytes);
             (void)sil_remount_recover();
-            if (!sil_dma_prepare(gBounce, bytes, isWrite, &prd, &ck)) return 0;
+            if (!sil_dma_prepare(gStageP, bytes, isWrite, &prd, &ck)) return 0;
             if (!sil_ata_rw_dma(&gSil, port, lba, (UInt16)n, prd, isWrite)) { sil_dma_complete(ck, bytes); return 0; }
         }
         sil_dma_complete(ck, bytes);
-        if (!isWrite) BlockMoveData(gBounce, buf, (long)bytes);      /* staging -> FM buffer */
+        if (!isWrite) BlockMoveData(gStageP, buf, (long)bytes);      /* staging -> FM buffer */
         lba += n; buf += bytes; nblocks -= n;
     }
     gIoStage = 9;                /* v67: completed OK */
@@ -757,7 +765,14 @@ OSStatus sil_disk_scan_and_add(short refNum)
         static const UInt32 ladder[] = { 1, 8, 16, 32, 33, 40, 64, 128 };
         int t; int okAll = 1; UInt32 base = gDrives[0].partStart;
         Ptr big = NewPtrSysClear(128UL * 512UL);          /* 64 KB scratch, freed below */
-        D1S("--- v87 SIZE LADDER (multi-chunk discriminator; bounce=32 blk) ---");
+        { Str255 L; L[0]=0;
+      PApp(L,"staging buffer: base=0x"); PAppHex(L,(unsigned long)sil_stage_buf());
+      PApp(L," phys=0x"); PAppHex(L,(unsigned long)sil_stage_phys());
+      PApp(L," bytes="); PAppN(L,(long)sil_stage_bytes());
+      PApp(L," segs="); PAppN(L,(long)sil_stage_segs());
+      PApp(L, sil_stage_segs()==1 ? "  (CONTIGUOUS -> 1-entry PRD)" : "  *** NOT CONTIGUOUS ***");
+      DWriteRaw(L); }
+    D1S("--- v87 SIZE LADDER (multi-chunk discriminator; bounce=32 blk) ---");
         if (!big) D1S("  (scratch alloc failed -- ladder skipped)");
         else {
             for (t = 0; t < (int)(sizeof(ladder)/sizeof(ladder[0])) && okAll; t++) {

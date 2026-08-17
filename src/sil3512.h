@@ -87,7 +87,7 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v87"
+#define SIL_DRIVER_VER    "v88"
 typedef struct { UInt32 cfgReg, space, phys, logical; } SilBarInfo;   /* v79 */
 long     sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut);  /* v79: all BARs' pairings */
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
@@ -105,6 +105,10 @@ UInt8    sil_pci_cacheline(void);             /* raw PCI cache-line reg (dwords)
 int      sil_dma_prepare(void *buf, UInt32 len, int isWrite,
                          UInt32 *prdPhysOut, void **cookieOut);
 void     sil_dma_complete(void *cookie, UInt32 len);
+UInt8   *sil_stage_buf(void);                 /* v88: wired, page-aligned, contiguous DMA staging  */
+UInt32   sil_stage_bytes(void);
+UInt32   sil_stage_segs(void);                /* 1 = contiguous (required for the 1-entry PRD)     */
+UInt32   sil_stage_phys(void);
 UInt32   sil_dma_max_sectors(void);           /* max sectors one PRD table covers */
 
 /* --- sil3512_hw.c (controller bring-up; OS-independent) --- */
