@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x77, 0x00, development, 0x77, verUS,
-    "77.0", "77.0 SiI3512 SIEN=0 + crash-proof pre-op memory stash (dm-able) + extended SATA-block baseline"
+    0x78, 0x00, development, 0x78, verUS,
+    "78.0", "78.0 SiI3512 hot path de-configd: MMIO health check only; recovery on failure; no per-op config cycles"
 };

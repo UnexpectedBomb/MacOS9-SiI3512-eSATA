@@ -202,7 +202,10 @@ static void preop_stash(void)
     for (i = 0; i < 24; i++) gPreOp.glob[i]  = sil_r32(gSil.bar5, (UInt32)(i * 4));
     for (i = 0; i < 24; i++) gPreOp.sata0[i] = sil_r32(gSil.bar5, 0x100UL + (UInt32)(i * 4));
     gPreOp.sata1_sstatus = sil_r32(gSil.bar5, 0x184UL);
-    sil_pci_snapshot();
+    /* v78: NO config cycles here. The v77 capture showed cfgCmd=0x0000 while the SAME stash's MMIO
+     * reads (microseconds earlier) worked -- a config read returning garbage, which is exactly what
+     * an unserialized CONFIG_ADDR/CONFIG_DATA race produces. The stash now reports the LAST failure-
+     * path snapshot instead of taking its own. */
     gPreOp.cfgCmd = gSil.snapCmd; gPreOp.cfgBar = gSil.snapBar;
     gPreOp.pmcsr = gSil.snapPmcsr; gPreOp.reinit = gSil.reinitCount;
 }
@@ -510,45 +513,30 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     (void)sil_diag_page(gLogQuiet, port, lba);
     if (gLogQuiet) return 0;
 #endif
-    /* ★★ v75 -- GUARD THE ISSUE SITE (USB2 rule: only the issue site knows the truth when it
-     * matters). The v74 boot-2 crash was an access exception at bar5+0x87 seconds after the desktop
-     * appeared: the CPU-side mapping/decode was dead when the first MMIO of the op touched it, and
-     * the config-only reassert below cannot restore a torn PAGE MAPPING. Both checks here are
-     * FAULT-FREE (GetPageInformation queries the page tables; sil_pci_snapshot is pure config
-     * cycles). If either fails: one full sil_remount_recover (wake D0 + decode + BAR + RE-MAP +
-     * re-init -- the v57 machinery), re-check, and if still dead return -1 so the File Manager gets
-     * offLinErr instead of the machine getting MacsBug. This NARROWS the window rather than closing
-     * it -- a teardown DURING the transfer can still fault -- but the op-start read at bar5+0x87 is
-     * where the v74 crash actually lived. */
-    {   UInt8 pibuf[64]; PageInformation *pi = (PageInformation *)pibuf; OSStatus pst; long j;
-        int healthy;
-        for (j = 0; j < (long)sizeof(pibuf); j++) pibuf[j] = 0;
-        pst = GetPageInformation(kCurrentAddressSpaceID, (ConstLogicalAddress)gSil.bar5, 0x88UL,
-                                 kPageInformationVersion, pi);
-        sil_pci_snapshot();
-        healthy = (pst == 0 && pi->count >= 1) &&
-                  ((gSil.snapCmd & 0x0006UL) == 0x0006UL) && (gSil.snapBar == gSil.bar5cfg);
-        if (!healthy) {
+    /* ★★★ v78 -- THE HOT PATH SHEDS EVERY CONFIG CYCLE. The v77 pre-op stash (seq=251) convicted
+     * the per-op config machinery itself: cfgCmd read 0x0000 while the same stash's MMIO reads had
+     * JUST worked (config lying, MMIO alive), and reinitCount=64 -- the per-op reassert "detected"
+     * a wake 64 times in 251 ops and ran 64 spurious COMRESETs into the middle of the mount stream
+     * (also the observed mount pause + transfer lag). PCI config access on this bridge is an
+     * unserialized CONFIG_ADDR/CONFIG_DATA pair: racing any other config user yields exactly this --
+     * garbage reads for us, and stray writes landing on wrong functions (a candidate for the
+     * taskfile gate itself). So: the v52-55 per-op reassert and the v75 per-op config snapshot are
+     * GONE from the hot path. The pre-op health check is ONE MMIO read -- SStatus, atomic, race-free,
+     * and provably alive even when config reads lie. The heavyweight recovery (config snapshot +
+     * remount_recover, the v57 machinery) now runs ONLY after an actual I/O failure, where it
+     * belongs. ACA -- the reason the per-op armor existed -- has been off the system since v58. */
+    {   UInt32 ss = sil_scr_read(&gSil, port, SIL_SCR_STATUS);
+        if ((ss & SIL_SSTS_DET_MASK) != SIL_SSTS_DET_READY) {
+            /* link genuinely not up: one recovery attempt, then fail soft (absent, not damaged) */
             (void)sil_remount_recover();
-            for (j = 0; j < (long)sizeof(pibuf); j++) pibuf[j] = 0;
-            pst = GetPageInformation(kCurrentAddressSpaceID, (ConstLogicalAddress)gSil.bar5, 0x88UL,
-                                     kPageInformationVersion, pi);
-            sil_pci_snapshot();
-            healthy = (pst == 0 && pi->count >= 1) &&
-                      ((gSil.snapCmd & 0x0006UL) == 0x0006UL) && (gSil.snapBar == gSil.bar5cfg);
-            if (!healthy) {
-                D1S("guard: decode/mapping DEAD after full recovery -> offLinErr");
-                D1Global("global block GATED (diff against the baseline above):");
+            ss = sil_scr_read(&gSil, port, SIL_SCR_STATUS);
+            if ((ss & SIL_SSTS_DET_MASK) != SIL_SSTS_DET_READY) {
+                D1S("pre-op: link down and recovery failed -> offLinErr");
                 return -1;
             }
         }
     }
-    (void)sil_pci_reassert();   /* v55: wake to D0 + (on the wake transition) re-init the controller before MMIO.
-                                 * ROOT CAUSE (v54): Audio CD Access power-downs our card to D3 (pmCap@0x60),
-                                 * which kills decode (v51-v53 bus-errored) AND resets the SATA controller.
-                                 * v54's D0 wake stopped the crash but reads came back garbage (badMDBErr -60).
-                                 * v55 re-establishes the link (sil_hc_init) after the wake so reads work. */
-    gIoStage = 2;                /* v67: passed sil_pci_reassert */
+    gIoStage = 2;                /* v67 stage kept: now means "passed the MMIO health check" */
     if (chunk > bchunk) chunk = bchunk;
     while (nblocks > 0) {
         UInt32 n = (nblocks < chunk) ? nblocks : chunk;
@@ -557,7 +545,14 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
         gIoStage = 3;            /* v67: about to sil_dma_prepare */
         if (!sil_dma_prepare(gBounce, bytes, isWrite, &prd, &ck)) return 0;
         gIoStage = 4;            /* v67: about to sil_ata_rw_dma */
-        if (!sil_ata_rw_dma(&gSil, port, lba, (UInt16)n, prd, isWrite)) { sil_dma_complete(ck, bytes); return 0; }
+        if (!sil_ata_rw_dma(&gSil, port, lba, (UInt16)n, prd, isWrite)) {
+            /* ★ v78: recovery moved HERE, the failure path -- the only place config cycles belong.
+             * One full remount_recover (wake/decode/BAR/re-map/re-init), one retry of this chunk. */
+            sil_dma_complete(ck, bytes);
+            (void)sil_remount_recover();
+            if (!sil_dma_prepare(gBounce, bytes, isWrite, &prd, &ck)) return 0;
+            if (!sil_ata_rw_dma(&gSil, port, lba, (UInt16)n, prd, isWrite)) { sil_dma_complete(ck, bytes); return 0; }
+        }
         sil_dma_complete(ck, bytes);
         if (!isWrite) BlockMoveData(gBounce, buf, (long)bytes);      /* staging -> FM buffer */
         lba += n; buf += bytes; nblocks -= n;
