@@ -137,7 +137,7 @@ enum {
  */
 extern OSStatus sil_os_initialize(void *initInfo);
 extern OSStatus sil_os_init_stash(void *initInfo);   /* v69: kInitialize stash-only (boot-safe) */
-extern OSStatus sil_os_open_bringup(void);           /* v69: kOpen deferred bring-up + AddDrive */
+extern OSStatus sil_os_open_bringup(void *openPB);   /* v69/v74: kOpen bring-up; openPB carries the true refNum */
 extern OSStatus sil_os_open(void);
 extern OSStatus sil_os_close(void);
 extern OSStatus sil_os_finalize(void);
@@ -182,7 +182,7 @@ OSStatus DoDriverIO(AddressSpaceID spaceID, IOCommandID cmdID,
         case kInitializeCommand: err = sil_os_init_stash((void *)contents); break;  /* v69: stash only (boot-safe) */
         /* v69: kOpen does the deferred bring-up + AddDrive (post-boot, app-triggered via
          * OpenInstalledDriver on the claimed driver). Guarded to run once. */
-        case kOpenCommand:       err = sil_os_open_bringup(); break;
+        case kOpenCommand:       err = sil_os_open_bringup((void *)contents); break;  /* v74: PB carries the true refNum */
         case kCloseCommand:      err = noErr; break;
         case kFinalizeCommand:   err = sil_os_finalize(); break;
         case kControlCommand:    err = sil_disk_control((void *)contents); break;

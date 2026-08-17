@@ -49,7 +49,9 @@ extern sil_softc gSil;
 /* --- sil3512_os.c (OS 9 glue) --- */
 OSStatus sil_os_initialize(void *initInfo);   /* from DoDriverIO kInitializeCommand */
 OSStatus sil_os_init_stash(void *initInfo);   /* v69: kInitialize -- stash init info only (boot-safe) */
-OSStatus sil_os_open_bringup(void);           /* v69: kOpen -- deferred bring-up + AddDrive (post-boot) */
+OSStatus sil_os_open_bringup(void *openPB);   /* v69/v74: kOpen -- bring-up + AddDrive; openPB = the open
+                                               * ParamBlock (its ioParam.ioRefNum is the TRUE refNum; the
+                                               * USL passes NO refNum in DriverInitInfo at kInitialize) */
 /* v71: finish the parcel-claimed unit-table entry's dispatch chain (DCE+0x1E) so the driver can be
  * OPENED at all -- the v64/v69 garbage-UPP crash. Idempotent, latches on success; safe to call from
  * kInitialize. sil_dce_arm_retry() schedules a post-boot task-level retry (the USL registers the
@@ -76,6 +78,9 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
  * steps: 1 entered, 2 stashed node rejected (trying fresh find), 3 bring-up failed, 4 PCI+BAR5 ok,
  *        5 hc_init failed, 6 controller+link up, 7 scan/AddDrive failed, 9 fully up. */
 #define kSilOpenGestalt   'Si3O'
+/* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
+ * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
+#define SIL_DRIVER_VER    "v74"
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
 OSStatus sil_find_node(void *outRegEntryID);  /* find node by vendor/device ID; RegEntryIDPtr */
 OSStatus sil_os_open(void);
@@ -109,7 +114,8 @@ int      sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
 OSStatus sil_scsi_register(void);
 
 /* --- sil3512_disk.c (drive-queue + block I/O; resident-driver path) --- */
-OSStatus sil_disk_scan_and_add(short refNum);   /* kInitialize: AddDrive HFS partitions */
+OSStatus sil_disk_scan_and_add(short refNum);   /* AddDrive HFS partitions (kOpen path) */
+long     sil_disk_drive_count(void);            /* v74: how many drives AddDrive'd (beacon step 9 payload) */
 OSStatus sil_disk_read(void *pb);               /* kRead:  ParmBlkPtr                    */
 OSStatus sil_disk_write(void *pb);              /* kWrite: ParmBlkPtr                    */
 OSStatus sil_disk_status(void *pb);             /* kStatus  (logs csCode)                */

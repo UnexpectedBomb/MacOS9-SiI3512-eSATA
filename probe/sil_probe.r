@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x73, 0x00, development, 0x73, verUS,
-    "73.0", "73.0 SiI3512 node fix (RegistryEntryIDCopy + fresh-find fallback) + kOpen progress beacon"
+    0x74, 0x00, development, 0x74, verUS,
+    "74.0", "74.0 SiI3512 true refNum from the open PB + level-1 scan narrative + full drive-queue dump"
 };

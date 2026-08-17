@@ -744,9 +744,10 @@ static void sil_open_beacon(long step, OSStatus err)
     else                                         (void)NewGestaltValue(kSilOpenGestalt, v);
 }
 
-OSStatus sil_os_open_bringup(void)
+OSStatus sil_os_open_bringup(void *openPB)
 {
     OSStatus err;
+    short ref = 0;
     if (gBroughtUp) return noErr;                 /* bring up + AddDrive exactly once */
     sil_open_beacon(1, 0);                        /* kOpen entered */
 
@@ -775,10 +776,26 @@ OSStatus sil_os_open_bringup(void)
     if (err != noErr) { sil_open_beacon(5, err); return err; }
     sil_open_beacon(6, 0);                        /* controller up, link established */
 
-    err = sil_disk_scan_and_add(gInitRefNum);     /* AddDrive HFS partitions */
+    /* ★★★ v74 — THE TRUE refNum. The v73 driver log's one line ended "refNum=0": the USL passes NO
+     * refNum in DriverInitInfo at kInitialize (it registers the unit entry only AFTER init returns --
+     * USB2 h88), so the stash held 0 and AddDrive bound the drive to refNum 0, invisible to the app's
+     * dQRefNum==claimed filter and useless to the File Manager. The authoritative source is the OPEN
+     * COMMAND'S OWN PARAM BLOCK: the Device Manager fills ioParam.ioRefNum with the refNum being
+     * opened. (Verified against my own OpenInstalledDriver disassembly: the PB sits at r1+0x3C and the
+     * refNum is stored at r1+0x54 = PB+0x18 = ioParam.ioRefNum.) Fall back to the node's 'driver-ref'
+     * property, then the stash; a driver refNum is ALWAYS negative, so >=0 = implausible. */
+    if (openPB) { short pr = ((ParmBlkPtr)openPB)->ioParam.ioRefNum; if (pr < 0) ref = pr; }
+    if (ref >= 0 && gInitNodeOK) {
+        short drf = 0; RegPropertyValueSize sz = (RegPropertyValueSize)sizeof(short);
+        if (RegistryPropertyGet(&gInitNode, "driver-ref", &drf, &sz) == noErr && drf < 0) ref = drf;
+    }
+    if (ref >= 0 && gInitRefNum < 0) ref = gInitRefNum;
+    if (ref >= 0) { sil_open_beacon(8, ref); return paramErr; }   /* no plausible refNum anywhere */
+
+    err = sil_disk_scan_and_add(ref);             /* AddDrive HFS partitions */
     if (err != noErr) { sil_open_beacon(7, err); return err; }
     gBroughtUp = 1;
-    sil_open_beacon(9, 0);                        /* fully brought up + AddDrive'd */
+    sil_open_beacon(9, sil_disk_drive_count());   /* fully up; err field = DRIVES ADDED */
     return noErr;
 }
 

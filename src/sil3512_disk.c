@@ -81,6 +81,8 @@ static void DWrite(const unsigned char *pstr)
 }
 static void PApp(Str255 d, const char *s) { short l=d[0]; while(*s&&l<255)d[++l]=(unsigned char)*s++; d[0]=(unsigned char)l; }
 static void PAppN(Str255 d, long v) { Str255 n; short i; NumToString(v,n); for(i=1;i<=n[0]&&d[0]<255;i++)d[++d[0]]=n[i]; }
+static void PAppHex(Str255 d, unsigned long v){ static const char h[]="0123456789ABCDEF"; int i;
+    for(i=28;i>=0;i-=4) if(d[0]<255) d[++d[0]]=(unsigned char)h[(v>>i)&0xF]; }
 
 /* ---- v58 DIAGNOSTIC: probe the BAR's CPU page mapping via GetPageInformation --------------
  * The exhaustive ROM RE concluded the mount-read bus-error is our unclaimed card's BAR logical
@@ -98,8 +100,6 @@ static void PAppN(Str255 d, long v) { Str255 n; short i; NumToString(v,n); for(i
 #define SIL_DIAG_PAGEPROBE 0
 #endif
 #if SIL_DIAG_PAGEPROBE
-static void PAppHex(Str255 d, unsigned long v){ static const char h[]="0123456789ABCDEF"; int i;
-    for(i=28;i>=0;i-=4) if(d[0]<255) d[++d[0]]=(unsigned char)h[(v>>i)&0xF]; }
 static short gPLog=0, gPVol=0;
 static void PLog(Str255 s){ long n, one=1, d; char cr='\r'; FSSpec sp;
     if(!gPLog){ if(FindFolder(kOnSystemDisk,kSystemFolderType,kDontCreateFolder,&gPVol,&d)!=noErr)return;
@@ -165,6 +165,21 @@ static void DN(const char *s, long v) { Str255 L; L[0]=0; PApp(L,s); PAppN(L,v);
  * class that grows to cover the log is just the gate removed, with extra steps. */
 static void DBanner(const char *s, long v)
 { Str255 L; L[0]=0; PApp(L,s); PAppN(L,v); DWriteRaw(L); }
+/* ★ v74: the LEVEL-1 scan narrative. The v73 run reached beacon step 9 and the Driver Log held ONE
+ * line -- the whole port/APM/AddDrive story was on the level-2 channel, so "no drives in the queue"
+ * was indistinguishable between "no port present" and "AddDrive'd under the wrong refNum". These few
+ * lines run ONCE, at kOpen (app-triggered task level, File Manager up), bounded by ports+partitions.
+ * They also cover the previously-invisible case: a port with NO device now logs its SStatus. */
+#if SIL_LOG_LEVEL >= 1
+static void D1S(const char *str)         { Str255 L; L[0]=0; PApp(L,str); DWriteRaw(L); }
+static void D1N(const char *str, long v) { Str255 L; L[0]=0; PApp(L,str); PAppN(L,v); DWriteRaw(L); }
+static void D1X(const char *str, unsigned long v)
+{ Str255 L; L[0]=0; PApp(L,str); PAppHex(L,v); DWriteRaw(L); }
+#else
+static void D1S(const char *str)         { (void)str; }
+static void D1N(const char *str, long v) { (void)str; (void)v; }
+static void D1X(const char *str, unsigned long v) { (void)str; (void)v; }
+#endif
 /* hex + ascii dump of n bytes (n<=64) after a label — for on-disk signatures */
 static void DHex(const char *label, const UInt8 *b, int n)
 {
@@ -419,6 +434,8 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
  * 'ER' DDR; 'PM' entries; type "Apple_HFS" covers HFS + HFS+) and AddDrive the HFS partition; PBMountVol
  * then reaches the built-in mounter via the bounced read path. SSD must be Mac-formatted (Mac OS
  * Extended, Apple Partition Map scheme). */
+long sil_disk_drive_count(void) { return (long)gNDrives; }
+
 OSStatus sil_disk_scan_and_add(short refNum)
 {
     int port; static UInt8 blk[512];
@@ -432,7 +449,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
     (void)NewGestaltValue('SiPg', (long)&gPageRec);
     DN("=== SiI3512 driver v61 DIAGNOSTIC: page/SCR-link probe (verdict -> Gestalt 'SiPg'), refNum=", refNum);
 #else
-    DBanner("=== SiI3512 driver v71 ROM-CLAIM (DCE dispatch fix; bring-up in kOpen; node SunrichSATA3512, expert-control 0x05), refNum=", refNum);
+    DBanner("=== SiI3512 driver " SIL_DRIVER_VER " ROM-CLAIM (kOpen bring-up; node SunrichSATA3512), refNum=", refNum);
 #endif
     DHex("  bar5(logical)", (const UInt8 *)&gSil.bar5, 4);
     DHex("  bar5cfg(0x24) ", (const UInt8 *)&gSil.bar5cfg, 4);
@@ -441,8 +458,12 @@ OSStatus sil_disk_scan_and_add(short refNum)
       DHex("  snap@ (dm this)", (const UInt8 *)&sp, 4); }
     for (port = 0; port < SIL3512_N_PORTS; port++) {
         UInt32 mapCnt, e;
-        if (!gSil.port[port].present) continue;
-        DN("port present: ", port);
+        /* v74: log EVERY port's link state at level 1 -- an absent drive used to produce NO line at
+         * all. SStatus DET (low nibble) = 3 means device present + PHY up. */
+        D1N("port ", port);
+        D1X("  SStatus=0x", sil_scr_read(&gSil, port, 0));
+        if (!gSil.port[port].present) { D1S("  -> no device (skip)"); continue; }
+        D1S("  -> device PRESENT");
         if (!disk_rw(port, 0, 1, blk, 0)) { DS("  block0 read FAILED"); continue; }
         if (!(blk[0] == 0x45 && blk[1] == 0x52)) { DS("  no 'ER' DDR - not APM, skip"); DHex("  blk0", blk, 8); continue; }
         if (!disk_rw(port, 1, 1, blk, 0) || !(blk[0]==0x50 && blk[1]==0x4D)) { DS("  no 'PM' map - skip"); continue; }
@@ -472,6 +493,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 dq->dQDrvSz  = (unsigned short)(pcount & 0xFFFF);
                 dq->dQDrvSz2 = (unsigned short)(pcount >> 16);
                 AddDrive(refNum, dnum, dq);
+                D1N("  AddDrive drive#=", dnum); D1N("    with refNum=", refNum);
                 gDrives[gNDrives].inUse = 1; gDrives[gNDrives].port = (UInt8)port;
                 gDrives[gNDrives].driveNum = dnum; gDrives[gNDrives].partStart = pstart;
                 gDrives[gNDrives].partCount = pcount; gNDrives++;
@@ -480,6 +502,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
         }
     }
     DN("disk init done, drives added=", gNDrives);
+    D1N("scan complete: drives added=", gNDrives);
 
     /* v50 diagnostic (crash-free, pre-mount): dump the HFS Master Directory Block (partition block 2)
      * of the first added partition, to confirm it's an HFS/HFS+ volume that reads clean through our

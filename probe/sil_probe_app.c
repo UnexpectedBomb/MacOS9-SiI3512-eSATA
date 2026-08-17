@@ -43,7 +43,7 @@
 /* ★ v73: ONE definition of the version, used by the window title, the banner and the log. The v72
  * run printed "v71" in its banner while the vers resource said 72.0 -- the run was genuinely v72,
  * but a log that misnames its own build breaks the "confirm the expected app" rule outright. */
-#define SIL_PROBE_VER "v73"
+#define SIL_PROBE_VER "v74"
 
 static void PCat(Str255 d, const char *s){ short l=d[0]; while(*s&&l<255)d[++l]=(unsigned char)*s++; d[0]=(unsigned char)l; }
 static void PCatP(Str255 d, const unsigned char *ps){ short l=d[0],i,n=ps[0]; for(i=1;i<=n&&l<255;i++)d[++l]=ps[i]; d[0]=(unsigned char)l; }
@@ -154,16 +154,16 @@ int main(void)
     LogOpen();
 
     bounds.left=12; bounds.top=40; bounds.right=12+620; bounds.bottom=40+460;
-    win=NewWindow(NULL,&bounds,"\pSiI3512 " SIL_PROBE_VER " - node fix: RegistryEntryIDCopy + fresh-find fallback",true,documentProc,(WindowPtr)-1L,false,0);
+    win=NewWindow(NULL,&bounds,"\pSiI3512 " SIL_PROBE_VER " - true refNum from the open PB; full drive-queue dump",true,documentProc,(WindowPtr)-1L,false,0);
     if(win){ SetPort((GrafPtr)win); TextFont(kFontIDMonaco); TextSize(9);
       MoveTo(8,20); DrawString("\pSiI3512 v71: the driver plants its own DoDriverIO UPP at DCE+0x1E, so the claimed driver becomes OPENABLE.");
       MoveTo(8,36); DrawString("\pStep 2 shows whether the fix landed; step 3 is the OPEN that crashed at v69 (PC=0x9141003C).");
       MoveTo(8,52); DrawString("\pRequires the MASS-STORAGE ROM. Reboot before EACH run (the driver is resident and brings up once)."); }
 
     Say("=== SiI3512 " SIL_PROBE_VER " : plant -> OPEN -> bring-up -> AddDrive -> mount ===");
-    Say("  v72 got INTO our kOpen (first time ever) and returned -2538 = nrInvalidNodeErr:");
-    Say("  the stashed RegEntryID was a bitwise struct copy, not RegistryEntryIDCopy. Fixed,");
-    Say("  plus a fresh sil_find_node fallback. Watch [4] for the kOpen progress beacon.");
+    Say("  v73 OPENED THE CLAIMED DRIVER (beacon step 9) -- the v64/v69 wall is DOWN. But AddDrive");
+    Say("  ran with refNum=0 (the USL passes none at kInitialize), so [4] found nothing. v74 takes");
+    Say("  the TRUE refNum from the open PB's ioRefNum and dumps the WHOLE drive queue.");
     Say("");
 
     if (sil_find_node(&card)!=noErr){ Say("card NOT FOUND"); goto finish; }
@@ -276,19 +276,22 @@ int main(void)
     Say("");
 
     /* [4] the claimed driver's kOpen should have brought the card up and AddDrive'd its partitions. */
-    Say("[4] our drive(s) in the drive queue (dQRefNum == the CLAIMED refNum) ...");
-    { QHdrPtr q = GetDrvQHdr(); DrvQElPtr el = q ? (DrvQElPtr)q->qHead : 0;
-      while (el) {
-        if (el->dQRefNum == claimedRef) {
-          UInt32 sz = ((UInt32)el->dQDrvSz2<<16)|el->dQDrvSz;
-          Str255 L; L[0]=0; PCat(L,"    our drive#="); PCatDec(L,(long)el->dQDrive);
-          PCat(L," size(blks)="); PCatDec(L,(long)sz); Out(L);
-          if (nmine<8) mine[nmine++]=el->dQDrive;
-        }
+    Say("[4] the ENTIRE drive queue (v73's filter hid a refNum-0 entry from us) ...");
+    { QHdrPtr q = GetDrvQHdr(); DrvQElPtr el = q ? (DrvQElPtr)q->qHead : 0; int zeroRef = 0, total = 0;
+      while (el && total < 24) {
+        UInt32 sz = ((UInt32)el->dQDrvSz2<<16)|el->dQDrvSz;
+        Str255 L; L[0]=0; PCat(L,"    drive#="); PCatDec(L,(long)el->dQDrive);
+        PCat(L," dQRefNum="); PCatDec(L,(long)el->dQRefNum);
+        PCat(L," size(blks)="); PCatDec(L,(long)sz);
+        if (el->dQRefNum == claimedRef) { PCat(L,"  <-- OURS"); if (nmine<8) mine[nmine++]=el->dQDrive; }
+        else if (el->dQRefNum == 0)     { PCat(L,"  <-- refNum 0!"); zeroRef++; }
+        Out(L); total++;
         el = (DrvQElPtr)el->qLink;
       }
+      if (nmine==0 && zeroRef>0)
+        Say("    DIAGNOSIS: drive(s) exist bound to refNum 0 -- the kOpen refNum fix did not take");
     }
-    if (nmine==0) { Say("    no drives added -- the bring-up or the APM scan failed; see the Driver Log"); goto finish; }
+    if (nmine==0) { Say("    none of OUR drives in the queue -- see the beacon + Driver Log"); goto finish; }
     Say("");
 
     /* [5] the read that has never once succeeded through the CLAIMED driver: the File-Manager mount.
