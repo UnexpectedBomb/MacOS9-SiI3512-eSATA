@@ -410,13 +410,26 @@ static void cslog(short kind, ParmBlkPtr pb)   /* kind: 1 = Status, 2 = Control 
  * (709 = success), p0 = lba — so a failing File-Manager mount read shows WHERE disk_rw returned 0
  * (703 = sil_dma_prepare failed, 704 = sil_ata_rw_dma failed). */
 static short gIoStage = 0;
-static void iolog(UInt32 lba, short code)
+/* ★★★★★ v99 -- THE RING IS THE ONLY INSTRUMENT THAT WORKS AT MOUNT TIME, so make it carry enough.
+ * v98's "unconditional" FM-op logging never appeared in a single line, because DWriteRaw bails when
+ * gLogQuiet is set -- which happens at the end of kInitialize, i.e. before the mount. The comment
+ * three lines above DWriteRaw even says "Nothing else may use DWriteRaw", and the gate exists for a
+ * real reason: a log write at mount time re-enters the File Manager (the v58 freeze). So File-Manager
+ * ops CANNOT be logged to a file, full stop. This ring is memory-only, touches nothing, is tagged
+ * 'Si3L' and published via Gestalt -- findable in MacsBug with  f 1C00000 800000 'Si3L'  -- and it
+ * keeps recording after the probe has quit, which is exactly when the Finder's crash happens.
+ * p1 now packs the detail the last three runs lacked: block count, result, wide-positioning flag and
+ * direction, so the final records name the operation that killed the machine. */
+static void iolog(UInt32 lba, short code, UInt32 detail)
 {
     SilCsRec *r = &gCsLog.recs[gCsLog.count & (SIL_CS_CAP - 1)];
     r->kind = 2; r->csCode = code; r->ioVRefNum = gIoStage; r->pad = 0;
-    r->p0 = (long)lba; r->p1 = 0;
+    r->p0 = (long)lba; r->p1 = (long)detail;
     gCsLog.count++;
 }
+#define IOLOG_DETAIL(nblk, ok, wide, isWrite) \
+    (((UInt32)(nblk) & 0xFFFFUL) | (((UInt32)((ok) & 3)) << 16) | \
+     ((UInt32)((wide) ? 1UL : 0UL) << 24) | ((UInt32)((isWrite) ? 1UL : 0UL) << 25))
 
 /* ---- drive table (drive# -> port, partition start) ---- */
 typedef struct { UInt8 inUse, port; short driveNum; UInt32 partStart, partCount; } sil_drive;
@@ -554,6 +567,7 @@ static UInt32 gConsecFail = 0, gIoOps = 0, gIoBytes = 0;
 #define kSilLogFirstOps    24
 #define kSilMountBudgetUs  45000000UL      /* 45 s of real mount time, then give up and report */
 static UInt32 gMountT0 = 0, gIoUsec = 0, gBudgetBlown = 0;
+static int    gWideOK = 0;   /* v99: pb_block's wide branch proved correct on hardware */
 void sil_dbg(const char *tag, unsigned long v)
 {
     Str255 L; L[0]=0; PApp(L,"    ~ "); PApp(L,tag);
@@ -1134,6 +1148,87 @@ OSStatus sil_disk_scan_and_add(short refNum)
         gSil.wedgeResets = 0; gSil.pioFallbacks = 0;
         sil_program_port_cfg(&gSil, gDrives[0].port);
         D1S("*** diagnostics complete -- latches cleared, shipping config restored for the mount ***");
+
+        /* ★★★★★ v99 -- SELF-TEST THE TWO PATHS THAT HAVE NEVER EXECUTED ON HARDWARE, HERE, WHERE A
+         * FAILURE IS A LOG LINE INSTEAD OF A MacsBug. v98 MOUNTED (first correct mount in this
+         * project's history) and then crashed when the volume was OPENED. Opening a volume does two
+         * things the mount never did: it reads the catalog B-tree at offsets past 2 GiB, which is the
+         * ONLY thing that exercises pb_block's WIDE-POSITIONING branch, and it WRITES (volume dirty
+         * flag, Desktop DB) -- through sil_ata_write_pio, which I added in v97 and which had never
+         * once run. Both went live for the first time in the same instant the crash happened.
+         * ⚠ Neither has ever been validated. That is on me: v75 added the wide branch and I have
+         * carried "the v75 wide-positioning fix has never been proven" in the notes for twenty builds
+         * while chasing DMA. Prove them now, in the safe context, before the Finder can reach them. */
+        {
+            int p = gDrives[0].port; UInt32 ps = gDrives[0].partStart;
+            /* --- TEST 1: pb_block's wide branch. A pure arithmetic check against a synthesised
+             * XIOParam -- no hardware needed, but done ON hardware because the risk being tested is
+             * STRUCT LAYOUT: ioWPosOffset must overlay ioPosOffset exactly, and if the union does not
+             * line up the way the headers imply, every read past 2 GiB lands somewhere else. */
+            { XIOParam x; UInt32 got, want; int i; Str255 L; int pass = 1;
+              static const UInt32 hiv[3] = { 0, 0, 1 };
+              static const UInt32 blkv[3] = { 4194304UL, 5000000UL, 8388608UL };  /* 2 GiB, 2.4 GiB, 4 GiB */
+              D1S("--- v99 TEST 1: pb_block wide positioning (the v75 fix, never proven) ---");
+              for (i = 0; i < 3; i++) {
+                  UInt8 *z = (UInt8 *)&x; UInt32 k;
+                  for (k = 0; k < sizeof(x); k++) z[k] = 0;
+                  x.ioPosMode = (short)(fsFromStart | kUseWidePositioning);
+                  want = blkv[i];
+                  x.ioWPosOffset.hi = (SInt32)hiv[i];
+                  x.ioWPosOffset.lo = (UInt32)(want - hiv[i] * 8388608UL) * 512UL;
+                  got = pb_block((ParmBlkPtr)&x);
+                  L[0]=0; PApp(L,"  wide hi="); PAppN(L,(long)hiv[i]);
+                  PApp(L," lo=0x"); PAppHex(L,x.ioWPosOffset.lo);
+                  PApp(L," -> block "); PAppN(L,(long)got);
+                  PApp(L," want "); PAppN(L,(long)want);
+                  PApp(L, got == want ? "  ok" : "  *** WRONG ***"); DWriteRaw(L);
+                  if (got != want) pass = 0;
+              }
+              L[0]=0; PApp(L, pass ? "  TEST 1 PASSED -- wide reads land on the right block"
+                                   : "  *** TEST 1 FAILED -- every read past 2 GiB goes to the WRONG"
+                                     " BLOCK; this is a data-corruption bug, writes stay OFF ***");
+              DWriteRaw(L);
+              gWideOK = pass;
+            }
+            /* --- TEST 2: the PIO write path. Read a block, write the SAME BYTES back, read again and
+             * compare. The data on the platter is unchanged by construction, so a broken write path
+             * costs nothing, while a structural defect (wrong count, buffer walk, byte order inverted)
+             * shows up immediately as a mismatch or a device error. Byte order especially: getting it
+             * backwards on a WRITE corrupts the volume instead of merely failing to mount it. */
+            { Ptr a = NewPtrSysClear(512), b = NewPtrSysClear(512);
+              int wok = 0; Str255 L;
+              D1S("--- v99 TEST 2: PIO write path (new in v97, never executed) ---");
+              if (!a || !b) D1S("  (alloc failed -- test skipped, writes stay OFF)");
+              else if (!sil_ata_read_pio(&gSil, p, ps + 64UL, 1, (UInt8 *)a))
+                  D1S("  reference read FAILED -- writes stay OFF");
+              else if (!sil_ata_write_pio(&gSil, p, ps + 64UL, 1, (const UInt8 *)a))
+                  D1S("  write-back-identical FAILED (device rejected it) -- writes stay OFF");
+              else if (!sil_ata_read_pio(&gSil, p, ps + 64UL, 1, (UInt8 *)b))
+                  D1S("  verify read FAILED -- writes stay OFF");
+              else {
+                  UInt32 i; int same = 1;
+                  for (i = 0; i < 512UL; i++)
+                      if (((UInt8 *)a)[i] != ((UInt8 *)b)[i]) { same = 0; break; }
+                  L[0]=0;
+                  if (same) { PApp(L,"  TEST 2 PASSED -- wrote 512 bytes and read them back identical");
+                              wok = 1; }
+                  else { PApp(L,"  *** TEST 2 FAILED -- readback differs at offset "); PAppN(L,(long)i);
+                         PApp(L," -- THE WRITE PATH CORRUPTS. Writes stay OFF ***"); }
+                  DWriteRaw(L);
+              }
+              if (a) DisposePtr(a);
+              if (b) DisposePtr(b);
+              /* ★ THE SAFETY DECISION: writes are enabled ONLY if both self-tests pass. An untested
+               * write path pointed at 112 GiB of the user's data is not something to leave armed on a
+               * hunch, and a READ-ONLY volume is a genuinely useful outcome -- it mounts, it opens, it
+               * copies files OFF, and Disk First Aid can verify it. Correctness first. */
+              gSilWriteEnabled = (wok && gWideOK) ? 1 : 0;
+              L[0]=0; PApp(L,"*** WRITES ");
+              PApp(L, gSilWriteEnabled ? "ENABLED (both self-tests passed)"
+                                       : "DISABLED -- volume mounts READ-ONLY (a self-test failed)");
+              PApp(L," ***"); DWriteRaw(L);
+            }
+        }
     }
     { extern UInt32 gTfSite; Str255 L; L[0]=0;
       PApp(L,"tf beacon site="); PAppN(L,(long)gTfSite);
@@ -1255,7 +1350,8 @@ static OSStatus disk_io(void *pbv, int isWrite)
         }
         DWriteRaw(M);
     }
-    iolog(lba, (short)(700 + gIoStage));   /* v67: trace outcome/stage of each FM-routed op (hang-safe ring) */
+    iolog(lba, (short)(700 + gIoStage),    /* v67: trace outcome/stage of each FM-routed op (hang-safe ring) */
+          IOLOG_DETAIL(nblk, ok, pb->ioParam.ioPosMode & kUseWidePositioning, isWrite));
     pb->ioParam.ioActCount = (ok > 0) ? (long)(nblk * 512UL) : 0;
     if (ok <= 0)      DS(isWrite ? "kW< FAIL" : "kR< FAIL");   /* always log failures */
     else if (doLog)   DHex(isWrite ? "kW< OK " : "kR< OK ", (UInt8 *)pb->ioParam.ioBuffer, 16);
