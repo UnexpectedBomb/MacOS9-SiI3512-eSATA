@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "100.0", "100.0 SiI3512: write self-test at production sizes + 2nd launch dumps the I/O ring"
+    "101.0", "101.0 SiI3512: absence is a QUESTION not a latch -- the -65 fix; no PIO->DMA escalation"
 };

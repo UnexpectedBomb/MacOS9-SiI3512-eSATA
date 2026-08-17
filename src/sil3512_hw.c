@@ -148,6 +148,35 @@ static void sil_mask_irq(sil_softc *sc, int port)
     sil_w32(sc->bar5, SIL_SYSCFG, cfg);
 }
 
+/* ★★★★★ v101 -- ASK THE HARDWARE, DO NOT TRUST A LATCHED FLAG. THE HARDWARE IS THE AUTHORITY.
+ * The v100 ring proved that every one of 473 File-Manager operations SUCCEEDED -- reads and writes, at
+ * 1, 16, 32, 33 and even 1024 blocks, wide and non-wide, all stage 9 / ret 1. Writes work. So the -65
+ * the user saw on every file copy did NOT come from a failed transfer; it came from the ONE offLinErr
+ * path that returns before disk_io records anything:
+ *     if (!gSil.inited || !gSil.port[d->port].present) return offLinErr;
+ * and `present` is a CACHED FLAG that three different recovery paths overwrite with the result of a
+ * COMRESET -- sil_ata_rw_dma's wedge handler (twice) and sil_hc_init via sil_remount_recover. One
+ * COMRESET that comes back slow, and `present` latches 0: the medium is declared permanently ABSENT,
+ * every subsequent op returns -65 with NO ring record, and the volume is dead for the rest of the
+ * session with no way back. It also explains the crash when the user tried to copy files in that same
+ * session afterwards, on a port that had been torn down under them.
+ * ⚠ This is the same disease already recorded in this project's notes as "recovery paths must fail
+ * open": a recovery path that can permanently disable the device is worse than no recovery at all.
+ * So absence becomes a QUESTION asked of SStatus, not a flag anyone can poison -- and asking repairs
+ * the cache as a side effect, so a stale 0 can never strand the volume. SStatus lives in the SCR
+ * block, which has never faulted in any run of this project, so this is free and safe. */
+int sil_port_ready(sil_softc *sc, int port)
+{
+    UInt32 ss;
+    if (sc->bar5 == 0) return 0;
+    ss = sil_scr_read(sc, port, SIL_SCR_STATUS);
+    if ((ss & SIL_SSTS_DET_MASK) == SIL_SSTS_DET_READY) {
+        sc->port[port].present = 1;          /* self-healing: the link is up, so say so */
+        return 1;
+    }
+    return 0;
+}
+
 OSStatus sil_hc_init(sil_softc *sc)
 {
     int port;

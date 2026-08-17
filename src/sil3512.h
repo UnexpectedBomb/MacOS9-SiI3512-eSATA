@@ -104,7 +104,7 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v100"
+#define SIL_DRIVER_VER    "v101"
 typedef struct { UInt32 cfgReg, space, phys, logical; } SilBarInfo;   /* v79 */
 long     sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut);  /* v79: all BARs' pairings */
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
@@ -162,6 +162,10 @@ void     sil_program_port_cfg(sil_softc *sc, int port);
  * disk_rw's existing chunk loop stitch large File Manager requests together. */
 extern UInt32 gSilMaxSect;
 int      sil_port_linkup(sil_softc *sc, int port);   /* COMRESET + wait DET==3    */
+/* ★ v101: is the medium THERE, right now, per SStatus? Use this instead of softc.port[].present for
+ * any absence decision -- the cached flag can be zeroed by a transfer-level COMRESET, which stranded
+ * the whole volume at offLinErr in v100. Asking also repairs the cache, so a stale 0 cannot persist. */
+int      sil_port_ready(sil_softc *sc, int port);
 UInt32   sil_scr_read(sil_softc *sc, int port, UInt32 scrOff);
 void     sil_scr_write(sil_softc *sc, int port, UInt32 scrOff, UInt32 val);
 

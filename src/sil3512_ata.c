@@ -201,7 +201,11 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
          * session ever was on the EMPTY volume). Do NOT touch the taskfile again: COMRESET the port
          * (SCR block -- always accessible) to forcibly clear the device's command state, then fail
          * this op softly. The FM gets an error and retries/aborts; the machine does not MacsBug. */
-        sc->port[port].present = (UInt8)sil_port_linkup(sc, port);
+        /* ★★★★★ v101: same rule as the wedge handler below -- RECOVER THE LINK, NEVER DECLARE THE
+         * MEDIUM ABSENT. A device that is busy past our patience is not a device that is GONE, and
+         * latching present = 0 here strands the entire volume at offLinErr (-65) for the rest of the
+         * session, before disk_io records so much as a ring entry. Only ever set the flag. */
+        if (sil_port_linkup(sc, port)) sc->port[port].present = 1;
         sc->wedgeResets++;
         return 0;
     }
@@ -356,7 +360,12 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
              * died). Engines off, COMRESET to clear the device state, fail soft, NO taskfile. */
             sil_w8(sc->bar5, bm2, 0);
             sil_w8(sc->bar5, bm + SIL_BMDMA_CMD, 0);
-            sc->port[port].present = (UInt8)sil_port_linkup(sc, port);
+            /* ★★★★★ v101: RECOVER THE LINK, BUT NEVER DECLARE THE MEDIUM ABSENT FROM HERE. This
+             * assignment is what killed every file copy in v100: a slow COMRESET latched
+             * present = 0, and disk_io then returned offLinErr (-65) forever, before recording a
+             * single ring entry. A failed transfer is not a missing disk. Only ever SET the flag;
+             * absence is decided by sil_port_ready() reading SStatus at the time of the question. */
+            if (sil_port_linkup(sc, port)) sc->port[port].present = 1;
             sc->wedgeResets++;
             sc->dmaShorts++;
             /* v94: a COMRESET may drop the FIFO threshold and the transfer mode. Re-apply both, or

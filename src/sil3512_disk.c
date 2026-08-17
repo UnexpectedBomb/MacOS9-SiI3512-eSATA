@@ -668,7 +668,22 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
                 lba += n; buf += bytes; nblocks -= n;
                 continue;
             }
-            /* PIO failed -- fall through and let DMA have its try after all. */
+            /* ★★★ v101 -- IN PIO MODE, DO NOT ESCALATE TO DMA. This fall-through was a self-inflicted
+             * trap: a single PIO hiccup handed the same request to a DMA engine that is KNOWN to
+             * short-transfer above 12 sectors (v98 Phase B: 0/6 at 16 and 24 sectors), and the DMA
+             * failure path then runs a COMRESET -- which is what poisoned `present` and stranded the
+             * volume at -65. Retrying the transfer that WORKS is strictly better than escalating to
+             * the one that does not. One retry, then an honest error. */
+            if (isWrite) pok = sil_ata_write_pio(&gSil, port, lba, (UInt16)n, gStageP);
+            else         pok = sil_ata_read_pio (&gSil, port, lba, (UInt16)n, gStageP);
+            if (pok) {
+                gSil.pioFallbacks++;
+                sil_dma_complete(ck, bytes);
+                if (!isWrite) BlockMoveData(gStageP, buf, (long)bytes);
+                lba += n; buf += bytes; nblocks -= n;
+                continue;
+            }
+            if (gSilUsePio) { sil_dma_complete(ck, bytes); return 0; }   /* never escalate to DMA */
         }
         if (!sil_ata_rw_dma(&gSil, port, lba, (UInt16)n, prd, isWrite)) {
             if (!isWrite && !gPioNoFallback
@@ -1322,7 +1337,10 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * the disk is DAMAGED, which is what produces the "there may be a problem with the disk" alert
      * on a drive that is merely unplugged. Report absence honestly BEFORE touching any MMIO -- this
      * also keeps a departed device off the taskfile entirely. */
-    if (!gSil.inited || !gSil.port[d->port].present) { DS("  MEDIA ABSENT -> offLinErr"); return offLinErr; }
+    /* ★ v101: ask SStatus, do not trust the cached flag -- see sil_port_ready(). A latched 0 from a
+     * transfer-level COMRESET is what made every v100 file copy fail with -65 while the ring showed
+     * 473 consecutive SUCCESSES. */
+    if (!gSil.inited || !sil_port_ready(&gSil, d->port)) { DS("  MEDIA ABSENT -> offLinErr"); return offLinErr; }
     /* ★ v85: RE-ENTRANCY COUNTER. This driver is not re-entrant: if the File Manager ever has two
      * requests in flight, the second would arm a DMA while the first is mid-transfer -- taskfile
      * access during DMA, the exact erratum. gInIo>1 at any point proves it; 1 throughout exonerates

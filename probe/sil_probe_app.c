@@ -279,22 +279,43 @@ int main(void)
           PCat(L,"  cap="); PCatDec(L,(long)R->cap); Out(L);
           if (R->magic != 0x5369334cUL) { Say("    magic is wrong -- refusing to walk it."); goto finish; }
           n = R->count; first = (n > R->cap) ? (n - R->cap) : 0;
+          /* ⚠ v101: THE RING HAS TWO WRITERS AND THEY MUST BE TOLD APART. iolog() records File-Manager
+           * I/O with csCode = 700 + gIoStage; cslog() records Status/Control calls with the REAL
+           * csCode (small numbers). v100's dumper printed every record as an I/O op, so Status rows
+           * showed up as "stage -657, lba 1718383987, nblk 18944" -- 700-43 and 0x66726565 = 'free',
+           * i.e. a Status call's csParam read as a block address. Fifty rows of pure noise in the one
+           * report that was supposed to end the guessing. Split them by csCode. */
+          Say("    -- File Manager I/O (csCode 700..709) --");
           Say("    idx  stage  lba          nblk  ret  dir    wide");
           for (i = first; i < n; i++) {
             const SilRingRec *r = &R->recs[i % R->cap];
             unsigned long det = (unsigned long)r->p1;
+            long ret;
+            if (r->csCode < 700 || r->csCode > 709) continue;
+            ret = (long)((det >> 16) & 3UL);
             L[0]=0; PCat(L,"    "); PCatDec(L,(long)i);
             PCat(L,"    "); PCatDec(L,(long)(r->csCode - 700));   /* gIoStage: 9 = completed OK */
             PCat(L,"     "); PCatDec(L,(long)r->p0);
             PCat(L,"   "); PCatDec(L,(long)(det & 0xFFFFUL));
-            PCat(L,"    "); PCatDec(L,(long)((det >> 16) & 3UL));
+            PCat(L,"    "); PCatDec(L, ret == 3 ? -1 : ret);      /* 3 packs a -1 = link-down */
             PCat(L,"   "); PCat(L, (det & (1UL<<25)) ? "WRITE" : "read ");
             PCat(L,"  "); PCat(L, (det & (1UL<<24)) ? "WIDE" : "-");
             Out(L);
           }
+          Say("    -- Status / Control calls --");
+          for (i = first; i < n; i++) {
+            const SilRingRec *r = &R->recs[i % R->cap];
+            if (r->csCode >= 700 && r->csCode <= 709) continue;
+            L[0]=0; PCat(L,"    "); PCatDec(L,(long)i);
+            PCat(L, (r->kind == 1) ? "  Status  cs=" : "  Control cs=");
+            PCatDec(L,(long)r->csCode);
+            PCat(L,"  p0=0x"); PCatHex(L,(unsigned long)r->p0,8);
+            PCat(L,"  p1=0x"); PCatHex(L,(unsigned long)r->p1,8); Out(L);
+          }
           Say("");
           Say("    stage 9 = disk_rw completed; 1/2/3/4 = where it stopped (see gIoStage).");
-          Say("    ret 1 = ok, 0 = failed. The LAST failing WRITE row is the one that matters.");
+          Say("    ret 1 = ok, 0 = transfer failed, -1 = link reported down.");
+          Say("    ⚠ NOTE: an offLinErr rejected at disk_io's entry leaves NO row here at all.");
         }
         goto finish;
     }
