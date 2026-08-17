@@ -241,6 +241,27 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
             if ((st & SIL_BMDMA_IRQ) && !(st & SIL_BMDMA_ACTIVE)) break;    /* TRUE completion */
             sil_delay_ms(1);
         }
+        /* ★★★★ v92 -- CAPTURE THE STALL. v91 proved the FIFO was unprogrammed (real bug, now fixed)
+         * but not the cause: an 8-block read still stalls. The global dump decodes the stall exactly --
+         * bar5+0x20 = the engine's current DMA address, bar5+0x24 = bytes remaining (bit31 = the PRD's
+         * EOT). v91: 0x02038AB8 with 0x548 left, i.e. 2744 of 4096 bytes moved and then STOPPED. The
+         * DMA starts fine and dies mid-flow, which points at the one place never yet examined: the SATA
+         * link's own error state. SError latches CRC / disparity / internal errors, and a Gen3-capable
+         * modern SSD on a Gen1-only 2003 controller is precisely the pairing the community documented as
+         * marginal. So before we COMRESET the evidence away, log everything: taskfile status AND error
+         * (safe now -- the engine is stopped), the SCR block, and the engine's position. */
+        if (gDmaVerbose) {
+            sil_w8(sc->bar5, bm2, 0);
+            sil_w8(sc->bar5, bm + SIL_BMDMA_CMD, 0);      /* engines off first, then it is safe */
+            sil_dbg("STALL bmdma-st",  (unsigned long)st);
+            sil_dbg("STALL dma-addr",  sil_r32(sc->bar5, 0x20UL));
+            sil_dbg("STALL dma-remain",sil_r32(sc->bar5, 0x24UL));
+            sil_dbg("STALL tf-status", (unsigned long)tf_r8(sc, port, SIL_TF_STATUS));
+            sil_dbg("STALL tf-error",  (unsigned long)tf_r8(sc, port, SIL_TF_ERROR));
+            sil_dbg("STALL SStatus",   sil_scr_read(sc, port, SIL_SCR_STATUS));
+            sil_dbg("STALL SError",    sil_scr_read(sc, port, SIL_SCR_ERROR));
+            sil_dbg("STALL SControl",  sil_scr_read(sc, port, SIL_SCR_CONTROL));
+        }
         if (!(st & SIL_BMDMA_ERR) && !((st & SIL_BMDMA_IRQ) && !(st & SIL_BMDMA_ACTIVE))) {
             /* ★ v82 -- DMA never completed: the device is stalled mid-command. Stopping the HOST
              * engine does not abort the command the DEVICE is still executing (that was the old

@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x91, 0x00, development, 0x91, verUS,
-    "91.0", "91.0 SiI3512 FIFO NEVER PROGRAMMED -- a big-endian aliasing bug made cacheline read 0 since M2"
+    0x92, 0x00, development, 0x92, verUS,
+    "92.0", "92.0 SiI3512 STALL CAPTURE: tf status+error, SStatus/SError/SControl, DMA position at the stall"
 };
