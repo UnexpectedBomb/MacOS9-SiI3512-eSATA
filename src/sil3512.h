@@ -56,6 +56,21 @@ OSStatus sil_os_open_bringup(void);           /* v69: kOpen -- deferred bring-up
  * unit entry only AFTER kInitialize returns). See the long note in sil3512_os.c. */
 void     sil_os_fix_native_dce(void);
 void     sil_dce_arm_retry(void);
+/* v72: the shared unit-table repair. v71 proved the in-driver call can never fire (the Device
+ * Manager dispatches every command through the very fragMain that is broken), so the walk now takes
+ * its TARGET as a parameter and the HOST APP drives it with the healthy fragMain that
+ * GetDriverForDevice hands back. Compiled into both the driver and the app -- one implementation. */
+typedef struct {
+    long          found;    /* unit entries whose driver name is ours            */
+    long          planted;  /* entries actually patched                          */
+    unsigned long dce;      /* first matching DCE                                */
+    unsigned long before;   /* its dCtlWindow before the plant (the broken vector)*/
+    unsigned long after;    /* its dCtlWindow after  (our RoutineDescriptor)     */
+} sil_dce_result;
+int      sil_dce_plant(void *tvector, sil_dce_result *out);
+/* v72: 'Si3I' Gestalt, published by kInitialize. Its PRESENCE is the only direct evidence that the
+ * driver's code ever ran; v71 had to infer that from openCount and missing logs. */
+#define kSilInitGestalt   'Si3I'
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
 OSStatus sil_find_node(void *outRegEntryID);  /* find node by vendor/device ID; RegEntryIDPtr */
 OSStatus sil_os_open(void);

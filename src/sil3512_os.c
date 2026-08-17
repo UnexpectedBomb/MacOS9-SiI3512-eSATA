@@ -25,6 +25,7 @@
 #include <Script.h>           /* smSystemScript (v71 DCE log)                   */
 #include <MixedMode.h>        /* v71: NewRoutineDescriptor for the DCE dispatch UPP */
 #include <Notification.h>     /* v71: NMInstall retry trampoline                */
+#include <Gestalt.h>       /* v72: the kInitialize-ran marker                */
 
 #include "sil3512.h"
 
@@ -479,6 +480,88 @@ OSStatus sil_os_initialize(void *initInfo)
  * RoutineDescriptor that points into an application heap is the exact dangling-UPP hazard the system-zone
  * allocation below exists to avoid. So in host-app builds these become no-ops and sil_os_init_stash's
  * calls harmlessly do nothing. */
+/* ═══ v72 — THE REPAIR MOVES OUT OF THE DRIVER ═══════════════════════════════════════════════
+ * v71 ran on hardware and proved the fix was CORRECT BUT UNREACHABLE. The probe log showed two
+ * different bindings for the same driver:
+ *   · the NODE's binding (GetDriverForDevice) is HEALTHY -- fragMain 0x01CE87D0 -> {code 0x001246DC,
+ *     TOC 0x01CE880C}, and 0x1246DC lies inside our PEF (loaded at driver-ptr 0x00124660).
+ *   · the UNIT-TABLE entry (refNum -52, name 'SiI3512SATA', openCount 0) has fragMain 0x00211340 ->
+ *     {code 0x00000080, TOC 0x00211390}, which points into property-name STRING data, not code.
+ *     Branching through it gives PC=0x80 / TOC=0x00211390 -- exactly the v71 crash, both registers.
+ * Because the Device Manager dispatches EVERY command through that broken fragMain, our kInitialize
+ * is never delivered, so the in-driver repair never executes and the chain it exists to repair stays
+ * broken. A perfect circle (and USB2's n0 finding -- "total commands 0, every boot ever" -- on our
+ * hardware; USB2 escaped only because the USB Expert calls its exported dispatch table directly,
+ * which a plain 'ndrv' does not have).
+ * ⇒ SO THE WALK IS NOW SHARED AND TAKES ITS TARGET AS A PARAMETER. The driver passes its own
+ * DoDriverIO (self-healing, if anything ever does dispatch to us); the APP passes the HEALTHY
+ * fragMain it just got from GetDriverForDevice -- and the app's code definitely runs, which is what
+ * breaks the circle. ════════════════════════════════════════════════════════════════════════ */
+
+/* Plausibility gate for every pointer we chase. Deliberately narrow: RAM only. A wild value
+ * (0, 0xFFFFFFFF, unaligned, MMIO/ROM space) must never be dereferenced -- we are repairing a
+ * crash, not reproducing it. */
+static int sil_dce_ptr_ok(UInt32 a) { return a >= 0x1000UL && a < 0x60000000UL && (a & 1) == 0; }
+
+/* Walk the unit table, find EVERY entry whose driver name is ours, and point its dCtlWindow at a
+ * RoutineDescriptor wrapping `tvector`. Returns the number of entries patched; fills *out if given.
+ * Compiled into BOTH the driver and the host app -- one implementation, so the two can never drift. */
+int sil_dce_plant(void *tvector, sil_dce_result *out)
+{
+    void **utab; int n, i, found = 0, planted = 0;
+    UInt32 firstDce = 0, before = 0, after = 0;
+
+    if (out) { out->found = 0; out->planted = 0; out->dce = 0; out->before = 0; out->after = 0; }
+    if (!sil_dce_ptr_ok((UInt32)tvector)) return 0;      /* refuse to plant a bad target */
+
+    utab = *(void ** volatile *)0x011CUL;                /* UTableBase  */
+    n    = (int)*(volatile short *)0x01D2UL;             /* UnitNtryCnt */
+    if (!sil_dce_ptr_ok((UInt32)utab) || n <= 0 || n > 1024) return 0;
+
+    for (i = 0; i < n; i++) {
+        void *dceh, *dce; unsigned char *drvr, *p; UInt32 v;
+
+        dceh = utab[i];
+        if (!sil_dce_ptr_ok((UInt32)dceh)) continue;
+        dce = *(void * volatile *)dceh;                  /* the unit table holds DCtlHandles */
+        if (!sil_dce_ptr_ok((UInt32)dce)) continue;
+        drvr = *(unsigned char * volatile *)dce;         /* dCtlDriver +0x00 -> DRVR header */
+        if (!sil_dce_ptr_ok((UInt32)drvr)) continue;
+
+        /* Pascal driver name at header+0x12. The v71 log confirmed this on hardware: dCtlDriver+0x12
+         * read 0x0B followed by "SiI3512SATA" -- exactly these bytes. */
+        if (drvr[0x12] != 11 ||
+            drvr[0x13] != 'S' || drvr[0x14] != 'i' || drvr[0x15] != 'I' || drvr[0x16] != '3' ||
+            drvr[0x17] != '5' || drvr[0x18] != '1' || drvr[0x19] != '2' || drvr[0x1A] != 'S' ||
+            drvr[0x1B] != 'A' || drvr[0x1C] != 'T' || drvr[0x1D] != 'A') continue;
+        found++;
+
+        p = (unsigned char *)dce + 0x1E;                 /* dCtlWindow -- the open path's UPP slot */
+        v = ((UInt32)p[0] << 24) | ((UInt32)p[1] << 16) | ((UInt32)p[2] << 8) | (UInt32)p[3];
+        if (!firstDce) { firstDce = (UInt32)dce; before = v; }
+
+        {   THz oldZone = GetZone();
+            UniversalProcPtr upp;
+            /* SYSTEM ZONE is mandatory. When the APP plants this, the app then QUITS -- an RD in an
+             * application heap would dangle the instant it does, and the driver stays installed. */
+            SetZone(SystemZone());
+            upp = NewRoutineDescriptor((ProcPtr)tvector, 0x0000FFF1UL, kPowerPCISA);
+            SetZone(oldZone);
+            if (!upp) continue;
+            v = (UInt32)upp;
+            /* Byte math, not a struct store: Toolbox structures are mac68k-aligned. */
+            p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16);
+            p[2] = (unsigned char)(v >> 8);  p[3] = (unsigned char)v;
+            planted++;
+            if (!after) after = v;
+        }
+        /* No break: patch EVERY matching entry, not just the first. */
+    }
+    if (out) { out->found = found; out->planted = planted;
+               out->dce = firstDce; out->before = before; out->after = after; }
+    return planted;
+}
+
 #ifdef SIL_HOST_APP
 void sil_os_fix_native_dce(void) { }
 void sil_dce_arm_retry(void)     { }
@@ -538,88 +621,30 @@ static void XWriteX(const char *label, unsigned long v)
     b[i] = 0; XWrite(b);
 }
 
-/* Plausibility gate for every pointer we chase. Deliberately narrow: RAM only. A wild value
- * (0, 0xFFFFFFFF, unaligned, MMIO/ROM space) must never be dereferenced -- we are repairing a
- * crash, not reproducing it. */
-static int sil_dce_ptr_ok(UInt32 a) { return a >= 0x1000UL && a < 0x60000000UL && (a & 1) == 0; }
-
 static int gDceDone = 0;   /* latches only on a successful plant, so a miss stays re-callable */
 
+/* Driver-side wrapper: plant OUR OWN DoDriverIO. v71 proved this can only ever fire if something
+ * has already dispatched a command to us -- which, with the unit entry broken, nothing can. It is
+ * kept because it costs nothing and becomes a self-healing path the moment that changes (e.g. once
+ * the app or an INIT has repaired the entry, a later reload fixes itself). The APP is now the
+ * primary vehicle; see sil_dce_plant. */
 void sil_os_fix_native_dce(void)
 {
-    void **utab; int n, i, found = 0, planted = 0;
-
+    sil_dce_result r;
     if (gDceDone) return;
-    utab = *(void ** volatile *)0x011CUL;          /* UTableBase  */
-    n    = (int)*(volatile short *)0x01D2UL;       /* UnitNtryCnt */
-    if (!sil_dce_ptr_ok((UInt32)utab) || n <= 0 || n > 1024) {
-        XWriteX("!! DCE unit table unavailable (retry will run post-boot); UTableBase", (UInt32)utab);
+    if (!sil_dce_plant((void *)DoDriverIO, &r)) {
+        if (r.found == 0)
+            XWrite("!! DCE pass found no SiI3512SATA unit entry yet -- expected at kInitialize; "
+                   "the post-boot retry must catch it");
+        else
+            XWrite("!! DCE entry found but NewRoutineDescriptor failed -- entry left as found");
         return;
     }
-
-    for (i = 0; i < n; i++) {
-        void *dceh, *dce; unsigned char *drvr, *p; UInt32 v;
-
-        dceh = utab[i];
-        if (!sil_dce_ptr_ok((UInt32)dceh)) continue;
-        dce = *(void * volatile *)dceh;                    /* the unit table holds DCtlHandles */
-        if (!sil_dce_ptr_ok((UInt32)dce)) continue;
-        drvr = *(unsigned char * volatile *)dce;           /* dCtlDriver +0x00 -> DRVR header */
-        if (!sil_dce_ptr_ok((UInt32)drvr)) continue;
-
-        /* Match on the Pascal driver name at header+0x12 -- the field MacsBug displays, and the
-         * one USB2 confirmed on hardware (an open PB's ioNamePtr == DCE+0x38+0x12). Ours is
-         * TheDriverDescription.driverName = {11, "SiI3512SATA"}. */
-        if (drvr[0x12] != 11 ||
-            drvr[0x13] != 'S' || drvr[0x14] != 'i' || drvr[0x15] != 'I' || drvr[0x16] != '3' ||
-            drvr[0x17] != '5' || drvr[0x18] != '1' || drvr[0x19] != '2' || drvr[0x1A] != 'S' ||
-            drvr[0x1B] != 'A' || drvr[0x1C] != 'T' || drvr[0x1D] != 'A') continue;
-        found++;
-
-        p = (unsigned char *)dce + 0x1E;                   /* dCtlWindow -- the open path's UPP slot */
-        v = ((UInt32)p[0] << 24) | ((UInt32)p[1] << 16) | ((UInt32)p[2] << 8) | (UInt32)p[3];
-        XWriteX("!! DCE found our unit entry; slot<<16|refNum",
-                ((UInt32)i << 16) | (UInt32)(UInt16)*(volatile short *)((char *)dce + 0x18));
-        XWriteX("!!   dCtlWindow (+0x1E) BEFORE -- the vector the open dies through", v);
-
-        /* Record the old chain for the log BEFORE replacing it: this is the evidence that our
-         * crash and USB2's are the same bug, and it costs nothing. Read-only, fully guarded. */
-        if (sil_dce_ptr_ok(v) && *(volatile UInt16 *)v == 0xAAFEu) {
-            UInt32 tgt = *(volatile UInt32 *)(v + 0x14);   /* RD+0x14 = procDescriptor */
-            XWriteX("!!   old RD magic OK; procDescriptor (RD+0x14)", tgt);
-            if (sil_dce_ptr_ok(tgt))
-                XWriteX("!!   old TVector code word -- the value that became PC on the v69 crash",
-                        *(volatile UInt32 *)tgt);
-        } else {
-            XWrite("!!   old slot is not even a valid RoutineDescriptor (v69 read it as 0xFFFFFFFF)");
-        }
-
-        {   THz oldZone = GetZone();
-            UniversalProcPtr upp;
-            /* SYSTEM ZONE is mandatory: this runs in whatever process hosts boot, and an RD in an
-             * application heap dangles the moment that application quits. */
-            SetZone(SystemZone());
-            upp = NewRoutineDescriptor((ProcPtr)DoDriverIO, 0x0000FFF1UL, kPowerPCISA);
-            SetZone(oldZone);
-            if (!upp) { XWrite("!! NewRoutineDescriptor FAILED -- entry left as found"); continue; }
-            v = (UInt32)upp;
-            /* Byte math, not a struct store: Toolbox structures are mac68k-aligned and a
-             * PPC-aligned hand-laid struct is exactly what silently broke USB2's h82 alert. */
-            p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16);
-            p[2] = (unsigned char)(v >> 8);  p[3] = (unsigned char)v;
-            planted++;
-            XWriteX("!!   dCtlWindow AFTER -- DoDriverIO UPP planted (procInfo 0xFFF1, PowerPC)", v);
-        }
-        /* No break: patch EVERY matching entry, not just the first. */
-    }
-
-    if (found && planted) {
-        gDceDone = 1;
-        XWrite("!! DCE fix LANDED -- the claimed driver should now be openable (and ASP-safe)");
-    } else if (!found) {
-        XWrite("!! DCE pass found no SiI3512SATA unit entry yet -- expected at kInitialize; "
-               "the post-boot retry must catch it");
-    }
+    XWriteX("!! DCE found our unit entry; DCE", r.dce);
+    XWriteX("!!   dCtlWindow (+0x1E) BEFORE -- the vector the open dies through", r.before);
+    XWriteX("!!   dCtlWindow AFTER  -- DoDriverIO UPP planted (procInfo 0xFFF1, PowerPC)", r.after);
+    gDceDone = 1;
+    XWrite("!! DCE fix LANDED -- the claimed driver should now be openable (and ASP-safe)");
 }
 
 /* THE RETRY. USB2 h88 proved the kInitialize-time pass usually finds NOTHING, because the USL
@@ -689,6 +714,14 @@ OSStatus sil_os_init_stash(void *initInfo)
      * kInitialize returns and this early call therefore usually finds nothing (USB2 h87/h88). */
     sil_os_fix_native_dce();
     sil_dce_arm_retry();
+    /* v72: publish a marker so "did kInitialize ever run?" is DIRECTLY observable. v71 had to infer
+     * it from openCount=0 plus the absence of two log files, which left the answer ambiguous for a
+     * whole hardware cycle. Gestalt is memory-only -- no File Manager, no hardware, no Delay -- so it
+     * does not breach the boot-safe kInitialize invariant, and a failure here cannot propagate.
+     * The VALUE is a running count, so a second load is visible as well as a first. */
+    { long v = 0;
+      if (Gestalt(kSilInitGestalt, &v) == noErr) (void)ReplaceGestaltValue(kSilInitGestalt, v + 1);
+      else                                       (void)NewGestaltValue(kSilInitGestalt, 1); }
     return noErr;
 }
 OSStatus sil_os_open_bringup(void)

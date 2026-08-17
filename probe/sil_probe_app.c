@@ -84,6 +84,8 @@ static void DumpNodeProps(RegEntryID *e)
 /* MemTop low-mem global (0x0108) bounds our guarded reads so a garbage pointer
  * (0xFFFFFFFF, 0, unaligned) is never dereferenced into a bus error. */
 #define kMemTop (*(volatile unsigned long*)0x0108L)
+/* v72: the same narrow RAM-only gate sil_dce_plant uses, for the app's own dumps. */
+int sil_dce_ptr_ok_app(unsigned long a){ return a>=0x1000UL && a<0x60000000UL && (a&1)==0; }
 static int PlausibleRead(unsigned long p, long n){
   unsigned long top = kMemTop; if(top<0x00100000UL||top>0x80000000UL) top=0x80000000UL;
   if(!p || (p&3)) return 0;
@@ -140,6 +142,7 @@ int main(void)
     DriverRefNum claimedRef=0, instRef=0;
     Handle pefH; long pefLen;
     short mine[8]; int nmine=0; int vcbBase=0, vcbNow=0;
+    DriverEntryPointPtr goodMain=0;
 
     InitGraf(&qd.thePort); InitFonts(); InitWindows(); InitMenus();
     TEInit(); InitDialogs(NULL); InitCursor();
@@ -163,15 +166,31 @@ int main(void)
     DumpNodeProps(&card);
     Say("");
 
-    /* [1] the node's bound driver = what the ROM family-expert claim created */
-    Say("[1] GetDriverForDevice(node) -- the ROM-claimed binding ON the node:");
-    { CFragConnectionID cid=0; DriverEntryPointPtr fmain=0; DriverDescriptionPtr dsc=0;
-      OSErr e = GetDriverForDevice(&card,&cid,&fmain,&dsc);
+    /* [1] the node's bound driver. ★ v72: this is not just a dump any more -- the v71 run proved
+     * THIS fragMain is the HEALTHY one (its TVector's code word lies inside our loaded PEF), while
+     * the unit-table entry's is garbage. So this is the REPAIR TARGET we hand to sil_dce_plant. */
+    Say("[1] GetDriverForDevice(node) -- the HEALTHY binding; its fragMain is the repair target:");
+    { CFragConnectionID cid=0; DriverDescriptionPtr dsc=0;
+      OSErr e = GetDriverForDevice(&card,&cid,&goodMain,&dsc);
       Str255 L; L[0]=0; PCat(L,"    err="); PCatDec(L,(long)e);
       PCat(L,"  connID=0x"); PCatHex(L,(unsigned long)cid,8);
-      PCat(L,"  fragMain=0x"); PCatHex(L,(unsigned long)fmain,8);
+      PCat(L,"  fragMain=0x"); PCatHex(L,(unsigned long)goodMain,8);
       PCat(L,"  desc=0x"); PCatHex(L,(unsigned long)dsc,8); Out(L);
-      DumpWordsG("    fragMain",(unsigned long)fmain,4); }
+      DumpWordsG("    fragMain",(unsigned long)goodMain,4);
+      Say("    (word 0 = code, word 1 = TOC. v71: code 0x001246DC lay inside our PEF at 0x00124660,");
+      Say("     while the UNIT-TABLE fragMain's code word was 0x00000080 -- the v71 crash PC.)");
+      if (e != noErr) goodMain = 0; }
+    Say("");
+
+    /* [1b] did the driver's own code EVER run? v71 could only infer this from openCount and two
+     * missing log files. The driver now publishes 'Si3I' from kInitialize -- memory only, no File
+     * Manager -- so its ABSENCE is direct proof that nothing was ever dispatched to us. */
+    Say("[1b] Gestalt('Si3I') -- has the driver's kInitialize EVER run?");
+    { long v=0; Str255 L; L[0]=0;
+      if (Gestalt(kSilInitGestalt,&v)==noErr) { PCat(L,"    YES -- kInitialize ran, count="); PCatDec(L,v); }
+      else PCat(L,"    NO -- 'Si3I' absent: NOTHING has ever been dispatched to our driver "
+                   "(the broken unit-entry fragMain, exactly as v71 concluded)");
+      Out(L); }
     Say("");
 
     /* [2] CLAIMED driver-ref -> full binding dump (read-only) */
@@ -195,6 +214,29 @@ int main(void)
 
     if (claimedRef == 0) { Say("no claimed refNum -- cannot open. Is the MASS-STORAGE ROM installed?"); goto finish; }
     vcbBase = VcbCount();
+
+    /* ★★★ [2c] v72 THE REPAIR, DONE FROM HERE. The driver cannot repair itself: the Device Manager
+     * dispatches every command through the very fragMain that is broken, so its kInitialize is never
+     * delivered and its copy of this code never executes (v71 proved exactly that). The app's code
+     * DOES run -- so we walk the unit table, find our entry by the 'SiI3512SATA' name at
+     * dCtlDriver+0x12, and point dCtlWindow at a RoutineDescriptor wrapping the HEALTHY fragMain
+     * from [1]. The RD is allocated in the SYSTEM zone: this app quits, the driver does not. */
+    Say("[2c] PLANT the dispatch UPP over the healthy fragMain (system zone) ...");
+    if (goodMain == 0) { Say("    no healthy fragMain from [1] -- cannot repair; ABORTING before the open"); goto finish; }
+    { sil_dce_result r; int n = sil_dce_plant((void *)goodMain, &r);
+      Str255 L; L[0]=0;
+      PCat(L,"    entries found="); PCatDec(L,r.found);
+      PCat(L," planted=");          PCatDec(L,r.planted); Out(L);
+      L[0]=0; PCat(L,"    DCE=0x");     PCatHex(L,r.dce,8);
+      PCat(L,"  dCtlWindow BEFORE=0x"); PCatHex(L,r.before,8);
+      PCat(L,"  AFTER=0x");             PCatHex(L,r.after,8); Out(L);
+      if (r.found && sil_dce_ptr_ok_app(r.before)) {
+        /* Record what the OS had left there -- this is the v71 crash captured as data. */
+        DumpWordsG("    old vector (RD?)", r.before, 8);
+      }
+      if (n <= 0) { Say("    PLANT FAILED -- not opening (that would just reproduce the v71 crash)"); goto finish; }
+      Say("    >>> dCtlWindow now points at OUR RoutineDescriptor <<<"); }
+    Say("");
 
     /* [3] THE MOMENT OF TRUTH. v64 (expert auto-open) and v69 (this call) both died here, in the OS's
      * own open dispatch, branching through the unfinished DCE chain. If the driver's DCE fix landed,
