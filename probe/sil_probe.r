@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x80, 0x00, development, 0x80, verUS,
-    "80.0", "80.0 SiI3512 I/O probe ARMED: cmd bit0 (I/O decode) enabled at bring-up + readback-gated reads, rows-first"
+    0x81, 0x00, development, 0x81, verUS,
+    "81.0", "81.0 SiI3512 TASKFILE REBASE onto the I/O window (BAR0/BAR2) -- the gate has never touched it"
 };

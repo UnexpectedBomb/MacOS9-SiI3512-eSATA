@@ -289,6 +289,23 @@ OSStatus sil_bringup(void *nodeArg)
     err = map_bar5(&gSil, node);
     if (err != noErr) return err;
 
+    /* ★ v81: resolve the per-port I/O-space taskfile bases (BAR0 = port0 cmd block, BAR2 = port1),
+     * page-checked once here. Nonzero ioTF flips tf_r8/tf_w8 onto the I/O window; zero falls back
+     * to the BAR5 memory window. bring-up sets command bit 0, so the window is armed. */
+    gSil.ioTF[0] = gSil.ioTF[1] = 0;
+    {   SilBarInfo bars[8]; long nb = sil_bar_table((void *)node, bars, 8); long bi;
+        for (bi = 0; bi < nb; bi++) {
+            if (bars[bi].space == 1 && bars[bi].logical != 0 &&
+                (bars[bi].cfgReg == 0x10 || bars[bi].cfgReg == 0x18)) {
+                UInt8 pibuf[64]; PageInformation *pi = (PageInformation *)pibuf; long j;
+                for (j = 0; j < (long)sizeof(pibuf); j++) pibuf[j] = 0;
+                if (GetPageInformation(kCurrentAddressSpaceID, (ConstLogicalAddress)bars[bi].logical,
+                                       0x10UL, kPageInformationVersion, pi) == 0 && pi->count >= 1)
+                    gSil.ioTF[bars[bi].cfgReg == 0x10 ? 0 : 1] = bars[bi].logical;
+            }
+        }
+    }
+
     /* v53: stash the OF-programmed BAR5 config value (config 0x24) so sil_pci_reassert
      * can rewrite it if the card is reset post-mount. A PCI reset zeroes the BARs (not
      * just the Command register), which is why v52's command-only re-assert wasn't

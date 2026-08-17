@@ -41,6 +41,12 @@ typedef struct {
     UInt8            opened;
     UInt8            nPorts;            /* SIL3512_N_PORTS                        */
     sil_port_state   port[SIL3512_N_PORTS];
+    /* ★ v81: per-port I/O-space taskfile base (BAR0/BAR2 logicals, e.g. 0xF2000440/0xF2000420).
+     * Nonzero => tf_r8/tf_w8 use the I/O window; zero => legacy BAR5 memory window. The v80 probe
+     * read ATA status 0x50 through BAR0+7 from the driver -- the I/O path is proven live. The gate
+     * has only ever been observed killing the BAR5 taskfile window; rebasing onto the I/O window is
+     * the fix-by-construction candidate, and the run itself answers gate-survival. */
+    UInt32           ioTF[SIL3512_N_PORTS];
 } sil_softc;
 
 /* single controller instance (one card); generalise to a list if needed later */
@@ -80,7 +86,7 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v80"
+#define SIL_DRIVER_VER    "v81"
 typedef struct { UInt32 cfgReg, space, phys, logical; } SilBarInfo;   /* v79 */
 long     sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut);  /* v79: all BARs' pairings */
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */

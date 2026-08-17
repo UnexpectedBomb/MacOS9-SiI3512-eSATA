@@ -670,7 +670,10 @@ OSStatus sil_disk_scan_and_add(short refNum)
         D1S("  I/O decode refused (bit0 will not stick) -- no I/O path on this card; NOT reading");
       } else {
         for (bi = 0; bi < nb; bi++) {
-          if (bars[bi].space == 1 && bars[bi].logical != 0) {
+          /* v81: +7 is only valid inside the 8-byte COMMAND blocks (cfg 0x10/0x18). v80 read +7 on
+           * the 4-byte CONTROL BAR (cfg 0x14) -- past its decode = master abort = v80's own crash. */
+          if (bars[bi].space == 1 && bars[bi].logical != 0 &&
+              (bars[bi].cfgReg == 0x10 || bars[bi].cfgReg == 0x18)) {
             UInt8 pibuf[64]; PageInformation *pi = (PageInformation *)pibuf; OSStatus pst; long j;
             Str255 L;
             for (j = 0; j < (long)sizeof(pibuf); j++) pibuf[j] = 0;
@@ -688,6 +691,9 @@ OSStatus sil_disk_scan_and_add(short refNum)
         }
       }
     }
+    { Str255 L; L[0]=0; PApp(L,"taskfile bases: port0=0x"); PAppHex(L, gSil.ioTF[0]);
+      PApp(L," port1=0x"); PAppHex(L, gSil.ioTF[1]);
+      PApp(L," (0 = BAR5 memory window fallback)"); DWriteRaw(L); }
     D1Global("global block BASELINE (healthy, scan end):");
     { Str255 L; UInt32 off;   /* v77: SATA block baseline (SControl..SIEN..sfis) */
       for (off = 0x100; off < 0x160; off += 0x10) {

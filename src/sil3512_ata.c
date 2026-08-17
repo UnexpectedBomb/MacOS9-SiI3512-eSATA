@@ -16,13 +16,23 @@
  */
 #include "sil3512.h"
 
-/* taskfile byte access relative to a port's tf base */
+/* taskfile byte access relative to a port's tf base.
+ * ★ v81: prefer the I/O-space window (BAR0/BAR2, sc->ioTF) over the BAR5 memory window. Every
+ * taskfile fault this project has ever taken -- v50-era, v74-boot2 through v80 -- was a READ of the
+ * BAR5 taskfile block; the SCR/BMDMA/global blocks in the same BAR never faulted once, and the v80
+ * probe read ATA status 0x50 through the I/O window from this driver. Same sil_r8/sil_w8 accessors
+ * (byte access needs no swap; keeps the eieio discipline), different base. Falls back to BAR5 if
+ * the I/O base is unavailable (unmapped aperture / bit0 refused). */
 static UInt8 tf_r8(sil_softc *sc, int port, UInt32 reg)
 {
+    if (sc->ioTF[port])
+        return sil_r8((volatile void *)sc->ioTF[port], reg);
     return sil_r8(sc->bar5, kSilPort[port].tf + reg);
 }
 static void tf_w8(sil_softc *sc, int port, UInt32 reg, UInt8 v)
 {
+    if (sc->ioTF[port])
+        { sil_w8((volatile void *)sc->ioTF[port], reg, v); return; }
     sil_w8(sc->bar5, kSilPort[port].tf + reg, v);
 }
 
