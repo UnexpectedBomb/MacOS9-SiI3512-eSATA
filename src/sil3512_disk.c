@@ -343,16 +343,72 @@ static UInt32 gWrLogCtr = 0;   /* v28: throttle bulk-write logging (DIZero) */
  * nothing, and the defect being fixed here is a caller rendering GARBAGE from an unfilled csParam --
  * not a missing picture. Drawing real art is a cosmetic follow-up, and inventing 256 bytes of icon by
  * hand is exactly the kind of unverifiable change that has no place in a boot-path driver. */
+/* ★ v75: the user's hand-made eSATA disk icon (ICN# -16455 from the "eSATA disk" custom-icon file
+ * on the Pi share, extracted from its resource fork). 32x32 1-bit icon then its mask -- exactly the
+ * 256 bytes the kDriveIcon/kMediaIcon response wants. Replaces the deliberately-blank v71 icon now
+ * that a real, user-authored one exists. */
+static const UInt8 gESataIcn[256] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x70, 0x47, 0xC4, 0x00, 0x88, 0xA1, 0x0A,
+    0x38, 0x80, 0xA2, 0x0A, 0x64, 0x61, 0x22, 0x12,
+    0x7C, 0x13, 0xE2, 0x3E, 0x41, 0x12, 0x24, 0x22,
+    0x38, 0xE4, 0x24, 0x42, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x07, 0xFF, 0xFF, 0x00,
+    0x0C, 0x00, 0x01, 0x80, 0x18, 0x00, 0x00, 0xC0,
+    0x30, 0x00, 0x00, 0x60, 0x60, 0x00, 0x00, 0x30,
+    0xC0, 0x00, 0x00, 0x18, 0x80, 0x00, 0x00, 0x08,
+    0x80, 0x00, 0x00, 0x08, 0x95, 0x7F, 0xFF, 0xF8,
+    0x80, 0x00, 0x00, 0x0C, 0x80, 0x00, 0x00, 0x0E,
+    0x8C, 0x00, 0x00, 0x0F, 0x8C, 0x00, 0x00, 0x0F,
+    0x80, 0x00, 0x00, 0x0F, 0x80, 0x00, 0x00, 0x0F,
+    0xFF, 0xFF, 0xFF, 0xFF, 0x3F, 0xFF, 0xFF, 0xFE,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x07, 0xFF, 0xFF, 0x00,
+    0x0F, 0xFF, 0xFF, 0x80, 0x1F, 0xFF, 0xFF, 0xC0,
+    0x3F, 0xFF, 0xFF, 0xE0, 0x7F, 0xFF, 0xFF, 0xF0,
+    0xFF, 0xFF, 0xFF, 0xF8, 0xFF, 0xFF, 0xFF, 0xF8,
+    0xFF, 0xFF, 0xFF, 0xF8, 0xFF, 0xFF, 0xFF, 0xF8,
+    0xFF, 0xFF, 0xFF, 0xFC, 0xFF, 0xFF, 0xFF, 0xFE,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0x3F, 0xFF, 0xFF, 0xFE,
+};
 static struct { UInt8 icon[256]; UInt8 where[32]; } gIconWhere[SIL3512_N_PORTS * 2];
 static void icon_where_fill(int dv)
 {
     UInt8 *w = gIconWhere[dv].where;
     int n = 0;
     const char *s = "SATA bus, drive ";
-    /* icon[] stays zeroed (static storage) -- a valid, blank ICN# + mask. */
+    { int k; for (k = 0; k < 256; k++) gIconWhere[dv].icon[k] = gESataIcn[k]; }  /* v75: the real icon */
     while (s[n] && n < 24) { w[1 + n] = (UInt8)s[n]; n++; }
     w[1 + n] = (UInt8)('1' + (dv & 7)); n++;      /* per-drive, so two drives never look like one */
     w[0] = (UInt8)n;                              /* Pascal length byte */
+}
+
+/* ★★★ v75 -- THE WIDE-POSITIONING FIX (data integrity; ported verbatim from usb_disk.c pb_block).
+ * Our partition is ~112 GiB but ioPosOffset is a SIGNED 32-bit byte offset: beyond 2 GiB the File
+ * Manager sets kUseWidePositioning and puts the true 64-bit offset in XIOParam.ioWPosOffset -- at
+ * the same struct offset, whose HIGH word overlays ioPosOffset. v74 ignored wide mode entirely, so
+ * a wide access read ioWPosOffset.hi (= 0 below 4 GiB) and landed on partition block 0. That is
+ * exactly why Disk First Aid said "this is not an HFS disk": its Verify reads the ALTERNATE volume
+ * header near the END of the volume (wide), and we handed it the boot block instead. A wide WRITE
+ * would have smashed the volume header -- the copies survived only because a fresh volume allocates
+ * low, below 2 GiB, in plain mode. The (UInt32) cast also fixes the 2-4 GiB sign-wrap in plain mode. */
+static UInt32 pb_block(ParmBlkPtr pb)
+{
+    if (pb->ioParam.ioPosMode & kUseWidePositioning) {
+        XIOParam *x = (XIOParam *)pb;
+        return ((UInt32)x->ioWPosOffset.lo >> 9) | ((UInt32)x->ioWPosOffset.hi << 23);
+    }
+    return ((UInt32)pb->ioParam.ioPosOffset) / 512UL;
 }
 
 static sil_drive *find_drive(short driveNum)
@@ -403,6 +459,35 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     (void)sil_diag_page(gLogQuiet, port, lba);
     if (gLogQuiet) return 0;
 #endif
+    /* ★★ v75 -- GUARD THE ISSUE SITE (USB2 rule: only the issue site knows the truth when it
+     * matters). The v74 boot-2 crash was an access exception at bar5+0x87 seconds after the desktop
+     * appeared: the CPU-side mapping/decode was dead when the first MMIO of the op touched it, and
+     * the config-only reassert below cannot restore a torn PAGE MAPPING. Both checks here are
+     * FAULT-FREE (GetPageInformation queries the page tables; sil_pci_snapshot is pure config
+     * cycles). If either fails: one full sil_remount_recover (wake D0 + decode + BAR + RE-MAP +
+     * re-init -- the v57 machinery), re-check, and if still dead return -1 so the File Manager gets
+     * offLinErr instead of the machine getting MacsBug. This NARROWS the window rather than closing
+     * it -- a teardown DURING the transfer can still fault -- but the op-start read at bar5+0x87 is
+     * where the v74 crash actually lived. */
+    {   UInt8 pibuf[64]; PageInformation *pi = (PageInformation *)pibuf; OSStatus pst; long j;
+        int healthy;
+        for (j = 0; j < (long)sizeof(pibuf); j++) pibuf[j] = 0;
+        pst = GetPageInformation(kCurrentAddressSpaceID, (ConstLogicalAddress)gSil.bar5, 0x88UL,
+                                 kPageInformationVersion, pi);
+        sil_pci_snapshot();
+        healthy = (pst == 0 && pi->count >= 1) &&
+                  ((gSil.snapCmd & 0x0006UL) == 0x0006UL) && (gSil.snapBar == gSil.bar5cfg);
+        if (!healthy) {
+            (void)sil_remount_recover();
+            for (j = 0; j < (long)sizeof(pibuf); j++) pibuf[j] = 0;
+            pst = GetPageInformation(kCurrentAddressSpaceID, (ConstLogicalAddress)gSil.bar5, 0x88UL,
+                                     kPageInformationVersion, pi);
+            sil_pci_snapshot();
+            healthy = (pst == 0 && pi->count >= 1) &&
+                      ((gSil.snapCmd & 0x0006UL) == 0x0006UL) && (gSil.snapBar == gSil.bar5cfg);
+            if (!healthy) { DS("  decode/mapping DEAD after full recovery -> offLinErr"); return -1; }
+        }
+    }
     (void)sil_pci_reassert();   /* v55: wake to D0 + (on the wake transition) re-init the controller before MMIO.
                                  * ROOT CAUSE (v54): Audio CD Access power-downs our card to D3 (pmCap@0x60),
                                  * which kills decode (v51-v53 bus-errored) AND resets the SATA controller.
@@ -461,7 +546,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
         /* v74: log EVERY port's link state at level 1 -- an absent drive used to produce NO line at
          * all. SStatus DET (low nibble) = 3 means device present + PHY up. */
         D1N("port ", port);
-        D1X("  SStatus=0x", sil_scr_read(&gSil, port, 0));
+        D1X("  SStatus=0x", sil_scr_read(&gSil, port, SIL_SCR_STATUS));  /* v75: was reading SControl (0x300) */
         if (!gSil.port[port].present) { D1S("  -> no device (skip)"); continue; }
         D1S("  -> device PRESENT");
         if (!disk_rw(port, 0, 1, blk, 0)) { DS("  block0 read FAILED"); continue; }
@@ -554,7 +639,7 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * on a drive that is merely unplugged. Report absence honestly BEFORE touching any MMIO -- this
      * also keeps a departed device off the taskfile entirely. */
     if (!gSil.inited || !gSil.port[d->port].present) { DS("  MEDIA ABSENT -> offLinErr"); return offLinErr; }
-    lba  = d->partStart + (UInt32)(pb->ioParam.ioPosOffset / 512);
+    lba  = d->partStart + pb_block(pb);          /* v75: wide-aware (see pb_block) */
     nblk = (UInt32)(pb->ioParam.ioReqCount / 512);
     if (nblk == 0) { pb->ioParam.ioActCount = 0; return noErr; }
     if (isWrite && !gSilWriteEnabled) { DS("kW write-protected"); return wPrErr; }
@@ -575,10 +660,11 @@ static OSStatus disk_io(void *pbv, int isWrite)
     }
     ok = disk_rw(d->port, lba, nblk, (UInt8 *)pb->ioParam.ioBuffer, isWrite);
     iolog(lba, (short)(700 + gIoStage));   /* v67: trace outcome/stage of each FM-routed op (hang-safe ring) */
-    pb->ioParam.ioActCount = ok ? (long)(nblk * 512UL) : 0;
-    if (!ok)          DS(isWrite ? "kW< FAIL" : "kR< FAIL");   /* always log failures */
+    pb->ioParam.ioActCount = (ok > 0) ? (long)(nblk * 512UL) : 0;
+    if (ok <= 0)      DS(isWrite ? "kW< FAIL" : "kR< FAIL");   /* always log failures */
     else if (doLog)   DHex(isWrite ? "kW< OK " : "kR< OK ", (UInt8 *)pb->ioParam.ioBuffer, 16);
-    return ok ? noErr : ioErr;
+    if (ok < 0) return offLinErr;          /* v75: device unreachable = ABSENT, not damaged (USB2 n25) */
+    return (ok > 0) ? noErr : ioErr;
 }
 OSStatus sil_disk_read(void *pb)  { return disk_io(pb, 0); }
 OSStatus sil_disk_write(void *pb) { return disk_io(pb, 1); }

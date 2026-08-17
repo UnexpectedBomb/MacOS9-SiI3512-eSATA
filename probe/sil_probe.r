@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x74, 0x00, development, 0x74, verUS,
-    "74.0", "74.0 SiI3512 true refNum from the open PB + level-1 scan narrative + full drive-queue dump"
+    0x75, 0x00, development, 0x75, verUS,
+    "75.0", "75.0 SiI3512 wide-positioning fix + issue-site guard + custom icon + SStatus instrument fix"
 };
