@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x72, 0x00, development, 0x72, verUS,
-    "72.0", "72.0 SiI3512 APP-side DCE repair (plant over the healthy fragMain) -> OPEN -> bring-up -> mount"
+    0x73, 0x00, development, 0x73, verUS,
+    "73.0", "73.0 SiI3512 node fix (RegistryEntryIDCopy + fresh-find fallback) + kOpen progress beacon"
 };

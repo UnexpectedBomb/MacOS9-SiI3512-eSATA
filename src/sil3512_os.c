@@ -698,13 +698,22 @@ void sil_dce_arm_retry(void)
  * the real bring-up + AddDrive runs in kOpen (sil_os_open_bringup), which fires POST-boot when an
  * app OpenInstalledDriver's the claimed driver -- a settled, timers-up, DMA-up context. */
 static RegEntryID gInitNode;
+static int        gInitNodeOK = 0;   /* v73: the stashed node is a real RegistryEntryIDCopy */
 static short      gInitRefNum = 0;
 static int        gBroughtUp  = 0;
 OSStatus sil_os_init_stash(void *initInfo)
 {
     DriverInitInfoPtr info = (DriverInitInfoPtr)initInfo;
     if (info == NULL) return paramErr;
-    gInitNode   = info->deviceEntry;
+    /* ★★★ v73 — THE v72 FAILURE, FIXED. v72 got all the way into our kOpen (first time ever) and
+     * returned -2538 = nrInvalidNodeErr from sil_bringup's very first ExpMgrConfigReadWord. Cause:
+     * this line used to be `gInitNode = info->deviceEntry;` -- a BITWISE STRUCT COPY of a RegEntryID.
+     * A RegEntryID is an opaque handle, not a value: Apple's own OHCI UIM does RegistryEntryIDCopy
+     * into its soft state (our M2-GLUE-SPEC RE recorded exactly that and we did not follow it), and a
+     * raw copy does not stay valid between kInitialize and a later kOpen.
+     * gInitNodeOK gates the stashed copy so kOpen can tell "never stashed" from "stashed and stale". */
+    RegistryEntryIDInit(&gInitNode);
+    gInitNodeOK = (RegistryEntryIDCopy(&info->deviceEntry, &gInitNode) == noErr);
     gInitRefNum = info->refNum;
     gBroughtUp  = 0;
     /* v71: finish our unit-table entry's dispatch chain so the driver can be OPENED at all
@@ -724,17 +733,53 @@ OSStatus sil_os_init_stash(void *initInfo)
       else                                       (void)NewGestaltValue(kSilInitGestalt, 1); }
     return noErr;
 }
+/* v73: a memory-only progress beacon for kOpen. v72's bring-up failed at its FIRST call and produced
+ * NO log at all (the driver log is opened later, inside sil_disk_scan_and_add), so the only evidence
+ * was OpenInstalledDriver's return code. Gestalt costs nothing, needs no File Manager, and survives a
+ * failure that writes nothing: value = (step << 16) | (err & 0xFFFF). */
+static void sil_open_beacon(long step, OSStatus err)
+{
+    long v = (step << 16) | ((long)err & 0xFFFFL), cur = 0;
+    if (Gestalt(kSilOpenGestalt, &cur) == noErr) (void)ReplaceGestaltValue(kSilOpenGestalt, v);
+    else                                         (void)NewGestaltValue(kSilOpenGestalt, v);
+}
+
 OSStatus sil_os_open_bringup(void)
 {
     OSStatus err;
     if (gBroughtUp) return noErr;                 /* bring up + AddDrive exactly once */
-    err = sil_bringup(&gInitNode);                /* enable + map + PRD pool */
-    if (err != noErr) return err;
+    sil_open_beacon(1, 0);                        /* kOpen entered */
+
+    err = gInitNodeOK ? sil_bringup(&gInitNode) : nrInvalidNodeErr;
+    if (err != noErr) {
+        /* ★ v73 FALLBACK. If the stashed node is unusable for ANY reason, re-find the card from
+         * scratch. sil_find_node is the most-exercised routine in this project -- the probe app calls
+         * it on every single run -- so it is a far safer source of truth than a node handle carried
+         * across the gap between kInitialize and a later kOpen. Cheap, and it makes the driver
+         * independent of how well the stash survived. */
+        RegEntryID fresh;
+        sil_open_beacon(2, err);                  /* stashed node rejected; trying a fresh find */
+        RegistryEntryIDInit(&fresh);
+        if (sil_find_node(&fresh) == noErr) {
+            err = sil_bringup(&fresh);
+            if (err == noErr) {                   /* keep the good one for later re-asserts */
+                RegistryEntryIDInit(&gInitNode);
+                gInitNodeOK = (RegistryEntryIDCopy(&fresh, &gInitNode) == noErr);
+            }
+        }
+        if (err != noErr) { sil_open_beacon(3, err); return err; }
+    }
+    sil_open_beacon(4, 0);                        /* PCI enabled + BAR5 mapped */
+
     err = sil_hc_init(&gSil);                     /* reset + SATA link-up    */
-    if (err != noErr) return err;
+    if (err != noErr) { sil_open_beacon(5, err); return err; }
+    sil_open_beacon(6, 0);                        /* controller up, link established */
+
     err = sil_disk_scan_and_add(gInitRefNum);     /* AddDrive HFS partitions */
-    if (err == noErr) gBroughtUp = 1;
-    return err;
+    if (err != noErr) { sil_open_beacon(7, err); return err; }
+    gBroughtUp = 1;
+    sil_open_beacon(9, 0);                        /* fully brought up + AddDrive'd */
+    return noErr;
 }
 
 /* ---- M6.2a: boot-time self-install (no app) ---------------------------------------- *

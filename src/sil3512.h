@@ -71,6 +71,11 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 /* v72: 'Si3I' Gestalt, published by kInitialize. Its PRESENCE is the only direct evidence that the
  * driver's code ever ran; v71 had to infer that from openCount and missing logs. */
 #define kSilInitGestalt   'Si3I'
+/* v73: kOpen progress beacon, (step<<16)|err. Exists because v72's bring-up died at its FIRST call
+ * and wrote no log at all -- the driver log is only opened later, inside sil_disk_scan_and_add.
+ * steps: 1 entered, 2 stashed node rejected (trying fresh find), 3 bring-up failed, 4 PCI+BAR5 ok,
+ *        5 hc_init failed, 6 controller+link up, 7 scan/AddDrive failed, 9 fully up. */
+#define kSilOpenGestalt   'Si3O'
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
 OSStatus sil_find_node(void *outRegEntryID);  /* find node by vendor/device ID; RegEntryIDPtr */
 OSStatus sil_os_open(void);
