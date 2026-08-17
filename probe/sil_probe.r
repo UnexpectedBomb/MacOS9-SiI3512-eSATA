@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x93, 0x00, development, 0x93, verUS,
-    "93.0", "93.0 SiI3512 CRASH-PROOF: no taskfile access while DMA ACTIVE + PIO discriminator"
+    0x94, 0x00, development, 0x94, verUS,
+    "94.0", "94.0 SiI3512: xfer_mode x FIFO 2x2 matrix + PIO read fallback"
 };

@@ -61,8 +61,15 @@ static void sil_apply_rerr_quirk(sil_softc *sc, int port)
         sil_w32(sc->bar5, kSilPort[port].sfis_cfg, tmp & ~0x3UL);
 }
 
-/* Program per-port FIFO arbitration from the PCI cache-line size register
- * (sata_sil.c: raw = PCI_CACHE_LINE_SIZE reg; cls = (raw>>3)+1; writew((cls<<8)|cls)). */
+/* ★ v94: the two experiment knobs. Defaults are the ANSWER CANDIDATES, not the old behaviour:
+ * xfer_mode = 3 (UDMA) because the register was never programmed at all, and FIFO = 0x0202 because
+ * v93 measured the PCI cache-line register at 1 dword -- a nonsense 4-byte line for a G4 -- which
+ * drove the FIFO threshold to its 0x0101 minimum. Both are swept by the disk.c matrix. */
+UInt32 gSilXferMode = 3;          /* 3 = UDMA; 0xFF = leave as found */
+UInt32 gSilFifoCfg  = 0x0202;     /* 0 = derive from the PCI cache-line register */
+
+/* Program per-port FIFO arbitration. gSilFifoCfg wins when nonzero; otherwise derive it the way
+ * sata_sil.c does (raw = PCI_CACHE_LINE_SIZE reg; cls = (raw>>3)+1; writew((cls<<8)|cls)). */
 static void sil_program_fifo(sil_softc *sc, int port)
 {
     UInt8  clsRaw = sil_pci_cacheline();     /* raw register, in 32-bit dwords */
@@ -75,9 +82,45 @@ static void sil_program_fifo(sil_softc *sc, int port)
     if (clsRaw == 0) clsRaw = 8;             /* 8 dwords = 32-byte cache line */
     cls = (UInt32)(clsRaw >> 3) + 1;
     if (cls > 0x1F) cls = 0x1F;              /* the field is 5 bits per half */
-    sil_w16(sc->bar5, kSilPort[port].fifo_cfg, (UInt16)((cls << 8) | cls));
+    if (gSilFifoCfg) {                       /* v94: explicit override (the swept value) */
+        sil_w16(sc->bar5, kSilPort[port].fifo_cfg, (UInt16)gSilFifoCfg);
+        cls = (gSilFifoCfg & 0xFF);
+    } else {
+        sil_w16(sc->bar5, kSilPort[port].fifo_cfg, (UInt16)((cls << 8) | cls));
+    }
     sc->fifoCls = (UInt8)cls;
     sc->fifoRaw = clsRaw;
+}
+
+/* ★★★★★ v94 -- THE TRANSFER MODE, PROGRAMMED FOR THE FIRST TIME.
+ * sata_sil.c, sil_set_mode(): read the per-port xfer_mode register, clear bits 5,4,1,0, then set
+ * bits[1:0] to device 0's mode and bits[5:4] to device 1's. 0 = PIO0/1/2, 1 = PIO3/4, 2 = MDMA,
+ * 3 = UDMA. A SATA port has exactly one device, so device 1's field stays 0.
+ * This driver has never touched this register. If the FCode left the port in a PIO mode, arming the
+ * bus-master engine against a PIO-mode port is precisely the v92/v93 fault: partial data, truncation
+ * at a non-deterministic offset, IRQ asserted with ACTIVE still set and bytes remaining -- and one
+ * 512-byte sector (a single DRQ block) squeezing through while 8 never do. The as-found value is
+ * captured BEFORE the write, so the log answers the question whether or not the fix works. */
+static void sil_program_xfer_mode(sil_softc *sc, int port)
+{
+    UInt32 tmp = sil_r32(sc->bar5, kSilPort[port].xfer_mode);
+    if (port == 0) sc->xferAsFound = (UInt8)(tmp & 0x3F);
+    if (gSilXferMode <= 3) {
+        tmp &= ~((1UL << 5) | (1UL << 4) | (1UL << 1) | (1UL << 0));
+        tmp |= (gSilXferMode & 0x3UL);                   /* device 0 */
+        sil_w32(sc->bar5, kSilPort[port].xfer_mode, tmp);
+        (void)sil_r32(sc->bar5, kSilPort[port].xfer_mode);   /* flush */
+    }
+    if (port == 0)
+        sc->xferNow = (UInt8)(sil_r32(sc->bar5, kSilPort[port].xfer_mode) & 0x3F);
+}
+
+/* v94: re-apply both knobs. A COMRESET may clear them, so the matrix calls this immediately before
+ * every attempt rather than trusting that hc_init's values survived the previous cell's recovery. */
+void sil_program_port_cfg(sil_softc *sc, int port)
+{
+    sil_program_fifo(sc, port);
+    sil_program_xfer_mode(sc, port);
 }
 
 /* ★★★ v76 — MASK the IDE interrupts. INVERTED from every version before it, which UNMASKED them
@@ -105,6 +148,9 @@ OSStatus sil_hc_init(sil_softc *sc)
         sil_program_fifo(sc, port);
         sil_apply_rerr_quirk(sc, port);
         sc->port[port].present = (UInt8)sil_port_linkup(sc, port);
+        /* v94: AFTER link-up -- the mode register is meaningless (and possibly reset) until the PHY
+         * is up and the device is addressable, and hc_init's own COMRESET happens right above. */
+        sil_program_xfer_mode(sc, port);
         sil_mask_irq(sc, port);          /* v76: BOTH ports, present or not -- polled driver */
         /* ★ v77: also zero SIEN, the SATA-side interrupt enables (0x148/0x1C8) -- the second
          * interrupt door, which nothing ever programmed: it sat at whatever OF's FCode left.

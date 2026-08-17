@@ -50,6 +50,21 @@ typedef struct {
     UInt8            fifoCls, fifoRaw;   /* v91: FIFO cls actually programmed + the raw cache-line reg */
     UInt32           tfRefused;          /* v93: taskfile accesses refused because ACTIVE was set */
     UInt32           wedgeResets;        /* v82: engine-wedge COMRESETs (timeout path) -- the GC-stall count */
+    /* ★★★★★ v94 -- THE TRANSFER MODE. kSilPort[].xfer_mode (0xB4/0xF4) has been in the register table
+     * since M2 and was NEVER READ OR WRITTEN in 93 builds. sata_sil.c's sil_set_mode programs it per
+     * port: bits[1:0] = device 0's mode, bits[5:4] = device 1's, where 0 = PIO0/1/2, 1 = PIO3/4,
+     * 2 = MDMA, 3 = UDMA. Left as the card's FCode set it, the port can be in a PIO mode while we arm
+     * the bus-master engine -- which delivers SOME data, truncates at a non-deterministic point, and
+     * reports IRQ|ACTIVE with bytes remaining. That is the v92/v93 signature exactly, and it is why
+     * 1 sector (one DRQ block) always worked while 8 never did, and why PIO of the SAME 8 sectors
+     * succeeded: PIO is the mode the port was actually in. */
+    UInt8            xferAsFound;        /* xfer_mode as the FCode left it (the smoking gun, logged)  */
+    UInt8            xferNow;            /* what we programmed it to                                  */
+    UInt32           lastBmSt;           /* last DMA's final BMDMA status                             */
+    UInt32           lastDmaAddr;        /* last DMA's engine address (bar5+0x20)                     */
+    UInt32           lastDmaRemain;      /* last DMA's bytes-remaining (bar5+0x24, bit31 = EOT)       */
+    UInt32           dmaShorts;          /* short-transfer failures                                   */
+    UInt32           pioFallbacks;       /* reads served by the PIO fallback instead of DMA            */
 } sil_softc;
 
 /* single controller instance (one card); generalise to a list if needed later */
@@ -89,7 +104,7 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v93"
+#define SIL_DRIVER_VER    "v94"
 typedef struct { UInt32 cfgReg, space, phys, logical; } SilBarInfo;   /* v79 */
 long     sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut);  /* v79: all BARs' pairings */
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
@@ -103,6 +118,7 @@ void     sil_pci_snapshot(void);              /* v57: pure config-space capture 
 UInt32   sil_remount_recover(void);           /* v57: one-shot pre-mount full recovery (wake/decode/BAR/re-map/re-init); returns findings mask */
 UInt16   sil_pci_cmd_read(void);              /* v80: config cmd reg (I/O-probe arm check)  */
 UInt8    sil_pci_cacheline(void);             /* raw PCI cache-line reg (dwords)  */
+UInt8    sil_pci_set_cacheline(UInt8 dwords); /* v94: write PCI cfg 0x0C; returns the READBACK */
 /* wire a client buffer + build the PRD table; pair with sil_dma_complete */
 int      sil_dma_prepare(void *buf, UInt32 len, int isWrite,
                          UInt32 *prdPhysOut, void **cookieOut);
@@ -120,6 +136,13 @@ UInt32   sil_dma_max_sectors(void);           /* max sectors one PRD table cover
 extern int gDmaVerbose;
 void     sil_dbg(const char *tag, unsigned long v);
 OSStatus sil_hc_init(sil_softc *sc);          /* per-port FIFO/quirk/link-up      */
+/* ★ v94: the two knobs the 2x2 matrix sweeps. gSilXferMode 0..3 = program that mode (3 = UDMA),
+ * 0xFF = leave the register exactly as found. gSilFifoCfg nonzero = write it verbatim, 0 = derive
+ * from the PCI cache-line register (the v91 behaviour, which yielded 0x0101 from a raw CLS of 1).
+ * sil_program_port_cfg re-applies BOTH -- call it after any COMRESET, which may clear them. */
+extern UInt32 gSilXferMode;
+extern UInt32 gSilFifoCfg;
+void     sil_program_port_cfg(sil_softc *sc, int port);
 int      sil_port_linkup(sil_softc *sc, int port);   /* COMRESET + wait DET==3    */
 UInt32   sil_scr_read(sil_softc *sc, int port, UInt32 scrOff);
 void     sil_scr_write(sil_softc *sc, int port, UInt32 scrOff, UInt32 val);

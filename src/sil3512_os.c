@@ -113,6 +113,23 @@ UInt8 sil_pci_cacheline(void)
     return v;
 }
 
+/* ★ v94: WRITE the PCI cache-line-size register, then read it back and return what stuck.
+ * v93 measured this register at 1 -- one dword, a 4-byte "cache line", which is nonsense on a G4
+ * (32-byte lines) and is what drove the FIFO threshold to its 0x0101 floor. The register is
+ * read/write per the PCI spec (devices that do not implement Memory-Write-and-Invalidate may
+ * hardwire it to 0), so the readback is the only honest report: it says whether the card accepted
+ * the value or ignored us. Config space is the racy CONFIG_ADDR/CONFIG_DATA pair on this bridge
+ * (see the v78 note), so this is called ONCE at bring-up, never in the hot path. */
+UInt8 sil_pci_set_cacheline(UInt8 dwords)
+{
+    UInt8 v = 0;
+    (void)ExpMgrConfigWriteByte((RegEntryIDPtr)&gSil.node,
+                                (LogicalAddress)kPCICacheLineReg, dwords);
+    (void)ExpMgrConfigReadByte((RegEntryIDPtr)&gSil.node,
+                               (LogicalAddress)kPCICacheLineReg, &v);
+    return v;
+}
+
 /* Read a Name Registry property into a pool buffer (freed by caller). */
 static OSStatus get_prop(RegEntryIDPtr node, const char *name,
                          void **outBuf, ByteCount *outSize)

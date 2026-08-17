@@ -518,6 +518,7 @@ static short pick_drive_num(void)
  * single-entry PRD. gStageP is resolved at scan time; the old static array could never be either
  * aligned or contiguous, which is what the v87 ladder exposed at the 1-page boundary. */
 int gDmaVerbose = 0;                    /* v89: set only around the size-ladder reads */
+int gDmaBroken  = 0;                    /* v94: latched after 3 short transfers -> reads go PIO */
 void sil_dbg(const char *tag, unsigned long v)
 {
     Str255 L; L[0]=0; PApp(L,"    ~ "); PApp(L,tag);
@@ -582,7 +583,37 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
         gIoStage = 3;            /* v67: about to sil_dma_prepare */
         if (!sil_dma_prepare(gStageP, bytes, isWrite, &prd, &ck)) return 0;
         gIoStage = 4;            /* v67: about to sil_ata_rw_dma */
+        /* ★★★★ v94 -- THE PIO FALLBACK. v93 proved on hardware that the SAME sectors that a
+         * multi-sector DMA truncates are delivered perfectly by READ SECTORS EXT in pure PIO. So a
+         * short-transfer no longer has to mean a failed File Manager request: serve it in PIO and the
+         * volume is CORRECT, just slow (~2 MB/s -- fine for mounting, Disk First Aid, and hardening).
+         * Correctness first, speed later. After gDmaBroken latches we stop paying the DMA attempt's
+         * ~50 ms + COMRESET on every request, which is what made v93's mount look like a hang.
+         * Reads only: there is no PIO write path, and inventing one on the same build that changes the
+         * transfer mode would put two untested mechanisms in the same run. A failed write returns an
+         * honest error -- it never writes partial data. */
+        if (!isWrite && gDmaBroken) {
+            if (sil_ata_read_pio(&gSil, port, lba, (UInt16)n, gStageP)) {
+                gSil.pioFallbacks++;
+                sil_dma_complete(ck, bytes);
+                BlockMoveData(gStageP, buf, (long)bytes);
+                lba += n; buf += bytes; nblocks -= n;
+                continue;
+            }
+            /* PIO failed too -- fall through and let DMA have its try after all. */
+        }
         if (!sil_ata_rw_dma(&gSil, port, lba, (UInt16)n, prd, isWrite)) {
+            if (!isWrite && sil_ata_read_pio(&gSil, port, lba, (UInt16)n, gStageP)) {
+                gSil.pioFallbacks++;
+                if (gSil.dmaShorts >= 3 && !gDmaBroken) {
+                    gDmaBroken = 1;      /* three strikes: stop attempting DMA reads this session */
+                    D1S("*** DMA reads latched OFF -- serving reads in PIO (slow but correct) ***");
+                }
+                sil_dma_complete(ck, bytes);
+                BlockMoveData(gStageP, buf, (long)bytes);
+                lba += n; buf += bytes; nblocks -= n;
+                continue;
+            }
             /* ★ v90: FAIL CLEANLY -- no heavyweight recovery, no immediate re-arm. The v89 trace showed
              * the v78 retry path was what actually crashed the machine: a failed op triggered
              * sil_remount_recover() (wake + decode + BAR re-map + COMRESET) and then instantly re-armed
@@ -786,6 +817,70 @@ OSStatus sil_disk_scan_and_add(short refNum)
       PApp(L," segs="); PAppN(L,(long)sil_stage_segs());
       PApp(L, sil_stage_segs()==1 ? "  (CONTIGUOUS -> 1-entry PRD)" : "  *** NOT CONTIGUOUS ***");
       DWriteRaw(L); }
+    /* ★ v94: the transfer-mode register, reported before anything else can muddy it. 0/1 = a PIO
+     * mode, 2 = MDMA, 3 = UDMA (bits[1:0]). If as-found is 0 or 1, the answer is on this line. */
+    { Str255 L; L[0]=0;
+      PApp(L,"xfer_mode(0xB4): as-found=0x"); PAppHex(L,(unsigned long)gSil.xferAsFound);
+      PApp(L,"  dev0-mode="); PAppN(L,(long)(gSil.xferAsFound & 3));
+      PApp(L, (gSil.xferAsFound & 3) == 3 ? " (UDMA)" :
+              (gSil.xferAsFound & 3) == 2 ? " (MDMA)" : " *** PIO -- never programmed ***");
+      PApp(L,"  now=0x"); PAppHex(L,(unsigned long)gSil.xferNow); DWriteRaw(L); }
+    { Str255 L; L[0]=0;
+      PApp(L,"PCI cache-line: write 8 -> readback="); PAppN(L,(long)sil_pci_set_cacheline(8));
+      PApp(L," dwords"); DWriteRaw(L); }
+    /* ★★★★★ v94 -- THE 2x2 MATRIX. v93 settled that the command path is sound (PIO reads the same 8
+     * sectors perfectly) and the PRD is right (0xEFC moved + 0x104 remaining = exactly the 0x1000 we
+     * programmed). What is left is how the controller was CONFIGURED, and there are exactly two
+     * never-programmed knobs: the per-port transfer mode (untouched in 93 builds) and the FIFO
+     * threshold (driven to its 0x0101 floor by a PCI cache-line register that reads 1). Rather than
+     * bet a hardware run on one of them, test all four combinations of the 8-block read -- the
+     * smallest known-failing size -- and report bytes-moved for each. Four cells, one run, and no
+     * reading required: the table says which factor matters, or whether it needs both, or neither. */
+    if (big) {
+        static const UInt32 mxFifo[4] = { 0x0101, 0x0101, 0x0202, 0x0202 };
+        int m, firstGood = -1;
+        int port = gDrives[0].port;
+        D1S("--- v94 2x2 MATRIX: xfer_mode x FIFO cfg, 8-block read ---");
+        for (m = 0; m < 4; m++) {
+            int ok; Str255 L;
+            /* cells 0,2 = the as-found mode (the control); cells 1,3 = UDMA */
+            gSilXferMode = (m & 1) ? 3UL : (UInt32)(gSil.xferAsFound & 3);
+            gSilFifoCfg  = mxFifo[m];
+            sil_program_port_cfg(&gSil, port);
+            L[0]=0; PApp(L,"  cell "); PAppN(L,(long)m);
+            PApp(L,": xfer-mode="); PAppN(L,(long)gSilXferMode);
+            PApp(L, gSilXferMode == 3 ? " (UDMA)" : " (as-found)");
+            PApp(L,"  fifo=0x"); PAppHex(L,gSilFifoCfg);
+            PApp(L,"  readback mode=0x"); PAppHex(L,(unsigned long)gSil.xferNow);
+            PApp(L," fifo=0x"); PAppHex(L, sil_r32(gSil.bar5, 0x40UL)); DWriteRaw(L);
+            ok = disk_rw(port, base + 64UL, 8, (UInt8 *)big, 0);
+            L[0]=0; PApp(L,"    -> ");
+            if (ok) PApp(L,"*** 8 BLOCKS OK ***");
+            else {
+                UInt32 moved = gSil.lastDmaAddr - sil_stage_phys();
+                PApp(L,"FAILED  bmdma-st=0x"); PAppHex(L,gSil.lastBmSt);
+                PApp(L,"  moved="); PAppN(L,(long)moved);
+                PApp(L," of 4096  remain="); PAppN(L,(long)(gSil.lastDmaRemain & 0xFFFFUL));
+            }
+            DWriteRaw(L);
+            if (ok && firstGood < 0) firstGood = m;
+            sil_delay_ms(200);
+        }
+        /* Leave the winning configuration programmed for the ladder below; if nothing worked, take
+         * the best-informed guess (UDMA + the correct 32-byte FIFO) so the ladder is still a real
+         * test rather than a repeat of the v93 baseline. */
+        gSilXferMode = (firstGood >= 0 && !(firstGood & 1))
+                     ? (UInt32)(gSil.xferAsFound & 3) : 3UL;
+        gSilFifoCfg  = mxFifo[firstGood >= 0 ? firstGood : 3];
+        sil_program_port_cfg(&gSil, port);
+        gDmaBroken = 0;                 /* the matrix's failures must not latch PIO for the ladder */
+        gSil.dmaShorts = 0;
+        { Str255 L; L[0]=0; PApp(L,"  MATRIX RESULT: ");
+          if (firstGood < 0) PApp(L,"no cell passed -- neither knob is the cause");
+          else { PApp(L,"cell "); PAppN(L,(long)firstGood); PApp(L," passed -> ");
+                 PApp(L, (firstGood & 1) ? "THE TRANSFER MODE" : "THE FIFO THRESHOLD"); }
+          DWriteRaw(L); }
+    }
     D1S("--- v87 SIZE LADDER (multi-chunk discriminator; bounce=32 blk) ---");
         if (!big) D1S("  (scratch alloc failed -- ladder skipped)");
         else {
@@ -821,7 +916,10 @@ OSStatus sil_disk_scan_and_add(short refNum)
     }
     { extern UInt32 gTfSite; Str255 L; L[0]=0;
       PApp(L,"tf beacon site="); PAppN(L,(long)gTfSite);
-      PApp(L,"  wedgeResets="); PAppN(L,(long)gSil.wedgeResets); DWriteRaw(L); }
+      PApp(L,"  wedgeResets="); PAppN(L,(long)gSil.wedgeResets);
+      PApp(L,"  dmaShorts="); PAppN(L,(long)gSil.dmaShorts);
+      PApp(L,"  pioFallbacks="); PAppN(L,(long)gSil.pioFallbacks);
+      PApp(L,"  dmaBroken="); PAppN(L,(long)gDmaBroken); DWriteRaw(L); }
     D1Global("global block BASELINE (healthy, scan end):");
     { Str255 L; UInt32 off;   /* v77: SATA block baseline (SControl..SIEN..sfis) */
       for (off = 0x100; off < 0x160; off += 0x10) {

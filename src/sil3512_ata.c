@@ -253,12 +253,28 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
          * exactly the "probabilistic, size-correlated" behaviour that made this so hard to pin down.
          * The SFF-8038i completion condition is BOTH: interrupt asserted AND the engine no longer
          * active. ERR is the only early exit. */
+        UInt32 stableFor = 0, prevRem = 0xFFFFFFFFUL;
         for (i = 0; i < 1200; i++) {
             st = sil_r8(sc->bar5, bm + SIL_BMDMA_STATUS);
             if (st & SIL_BMDMA_ERR) break;                                  /* hard error */
             if ((st & SIL_BMDMA_IRQ) && !(st & SIL_BMDMA_ACTIVE)) break;    /* TRUE completion */
+            /* ★ v94 -- BAIL OUT OF A CONFIRMED SHORT TRANSFER IN ~50 ms, not 1200. IRQ set with
+             * ACTIVE still set means the device has finished and the engine is still owed data. If
+             * that were a mid-drain race it would resolve in microseconds; persisting for 50 ms is
+             * the terminal short-transfer state, full stop. Burning the whole 1200 ms budget on each
+             * one is what turned v93's mount into an indefinite hang -- every File Manager read cost
+             * 1.2 s plus a COMRESET, and a mount issues dozens. Reads only safe registers. */
+            if ((st & SIL_BMDMA_IRQ) && (st & SIL_BMDMA_ACTIVE)) {
+                UInt32 rem = sil_r32(sc->bar5, bm + 0x24UL);
+                if (rem == prevRem) { if (++stableFor >= 50) break; }
+                else { prevRem = rem; stableFor = 0; }
+            }
             sil_delay_ms(1);
         }
+        /* v94: record the outcome for the caller's report, before any recovery erases it. */
+        sc->lastBmSt      = (UInt32)st;
+        sc->lastDmaAddr   = sil_r32(sc->bar5, bm + 0x20UL);
+        sc->lastDmaRemain = sil_r32(sc->bar5, bm + 0x24UL);
         /* ★★★★ v92 -- CAPTURE THE STALL. v91 proved the FIFO was unprogrammed (real bug, now fixed)
          * but not the cause: an 8-block read still stalls. The global dump decodes the stall exactly --
          * bar5+0x20 = the engine's current DMA address, bar5+0x24 = bytes remaining (bit31 = the PRD's
@@ -275,8 +291,8 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
             sil_w8(sc->bar5, bm2, 0);
             sil_w8(sc->bar5, bm + SIL_BMDMA_CMD, 0);
             sil_dbg("STALL bmdma-st",   (unsigned long)st);
-            sil_dbg("STALL dma-addr",   sil_r32(sc->bar5, 0x20UL));
-            sil_dbg("STALL dma-remain", sil_r32(sc->bar5, 0x24UL));
+            sil_dbg("STALL dma-addr",   sc->lastDmaAddr);
+            sil_dbg("STALL dma-remain", sc->lastDmaRemain);
             sil_dbg("STALL SStatus",    sil_scr_read(sc, port, SIL_SCR_STATUS));
             sil_dbg("STALL SError",     sil_scr_read(sc, port, SIL_SCR_ERROR));
             sil_dbg("STALL SControl",   sil_scr_read(sc, port, SIL_SCR_CONTROL));
@@ -292,6 +308,11 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
             sil_w8(sc->bar5, bm + SIL_BMDMA_CMD, 0);
             sc->port[port].present = (UInt8)sil_port_linkup(sc, port);
             sc->wedgeResets++;
+            sc->dmaShorts++;
+            /* v94: a COMRESET may drop the FIFO threshold and the transfer mode. Re-apply both, or
+             * every attempt after the first silently runs a DIFFERENT configuration than the one the
+             * matrix says it is testing -- which would make the experiment unreadable. */
+            sil_program_port_cfg(sc, port);
             if (gDmaVerbose) {
                 sil_dbg("after-COMRESET bmdma-st",
                         (unsigned long)sil_r8(sc->bar5, bm + SIL_BMDMA_STATUS));
