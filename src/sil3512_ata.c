@@ -66,7 +66,9 @@ int sil_ata_identify(sil_softc *sc, int port, UInt16 *id256)
     int i;
 
     tf_w8(sc, port, SIL_TF_DEVICE, SIL_DEV_LBA);      /* select drive 0, LBA   */
-    if (!wait_not_busy(sc, port, 500)) return 0;
+    if (!wait_not_busy(sc, port, 20000)) return 0;    /* v82: longer patience (GC stalls); the full
+                                                       * erratum treatment lives in sil_ata_rw_dma --
+                                                       * this PIO path has no DMA engine in flight */
     tf_w8(sc, port, SIL_TF_COMMAND, SIL_CMD_IDENTIFY);
     if (!wait_drq(sc, port, 1000)) return 0;          /* spin-up can be slow   */
 
@@ -132,7 +134,24 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
     UInt8  dir = (UInt8)(isWrite ? 0 : SIL_BMDMA_DIR_TOMEM);   /* read => write memory */
     UInt8  st;
 
-    if (!wait_not_busy(sc, port, 500)) return 0;
+    /* ★★★ v82 -- THE sata_sil ERRATUM, verbatim from the prior art: "The controller will not give
+     * us access to the taskfile registers while a DMA is in progress". Linux's sil_freeze therefore
+     * forces the DMA engine OFF before any taskfile touch. Every crash this project has taken is a
+     * taskfile read refused by a port engine still mid-command -- so, before the entry status read,
+     * force both engine controls off (global-block writes: always safe, never gated). */
+    sil_w8(sc->bar5, bm2, 0);
+    sil_w8(sc->bar5, bm + SIL_BMDMA_CMD, 0);
+
+    if (!wait_not_busy(sc, port, 20000)) {
+        /* ★ v82 -- device still busy at op entry (DRAM-less-SSD GC stalls run for seconds; the TEAM
+         * drive only started stalling once its FTL had real state -- which is why the only clean
+         * session ever was on the EMPTY volume). Do NOT touch the taskfile again: COMRESET the port
+         * (SCR block -- always accessible) to forcibly clear the device's command state, then fail
+         * this op softly. The FM gets an error and retries/aborts; the machine does not MacsBug. */
+        sc->port[port].present = (UInt8)sil_port_linkup(sc, port);
+        sc->wedgeResets++;
+        return 0;
+    }
 
     /* PRD table pointer at bmdma+4 (SFF), written NATIVE — sil_w32 already
      * byte-reverses to little-endian, so do NOT pre-swap. Then set direction in
@@ -168,13 +187,27 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
      * register (not the standard command byte) or large-block transfers fail. */
     sil_w8(sc->bar5, bm2, (UInt8)(dir | SIL_BMDMA_START));
 
-    /* poll for completion (interrupt-driven path is a later refinement) */
+    /* poll for completion (interrupt-driven path is a later refinement).
+     * v82: patience raised ~7s -> ~20s (a GC-stalled DRAM-less SSD can exceed the old cap; a frozen
+     * cursor for seconds is miserable but a MacsBug is worse), and the timeout path below NEVER
+     * touches the taskfile. */
     {
         UInt32 i;
-        for (i = 0; i < 400; i++) {                    /* ~7s cap (Delay=16.7ms/tick) */
+        for (i = 0; i < 1200; i++) {
             st = sil_r8(sc->bar5, bm + SIL_BMDMA_STATUS);
             if (!(st & SIL_BMDMA_ACTIVE)) break;
             sil_delay_ms(1);
+        }
+        if (st & SIL_BMDMA_ACTIVE) {
+            /* ★ v82 -- DMA never completed: the device is stalled mid-command. Stopping the HOST
+             * engine does not abort the command the DEVICE is still executing (that was the old
+             * code's fatal assumption -- its post-stop taskfile status read is where the machine
+             * died). Engines off, COMRESET to clear the device state, fail soft, NO taskfile. */
+            sil_w8(sc->bar5, bm2, 0);
+            sil_w8(sc->bar5, bm + SIL_BMDMA_CMD, 0);
+            sc->port[port].present = (UInt8)sil_port_linkup(sc, port);
+            sc->wedgeResets++;
+            return 0;
         }
     }
 

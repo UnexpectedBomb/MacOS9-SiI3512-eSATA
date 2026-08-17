@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x81, 0x00, development, 0x81, verUS,
-    "81.0", "81.0 SiI3512 TASKFILE REBASE onto the I/O window (BAR0/BAR2) -- the gate has never touched it"
+    0x82, 0x00, development, 0x82, verUS,
+    "82.0", "82.0 SiI3512 sata_sil erratum discipline: engines-off before taskfile, timeout -> COMRESET, never tf-on-timeout"
 };
