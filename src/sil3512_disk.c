@@ -563,10 +563,14 @@ static UInt32 gConsecFail = 0, gIoOps = 0, gIoBytes = 0;
  * have been estimating instead of measuring. ~190 ms per line is a real cost inside a File Manager
  * mount, so only the first few ops pay it; after that we keep counting in memory only.
  * A wall-clock budget then converts "grinds forever" into a bounded, diagnosed failure: if the mount
- * cannot finish in kSilMountBudgetUs, say so with the throughput measured and let PBMountVol return. */
+ * cannot finish, say so with the throughput measured. ⚠ v102: this comment used to describe a
+ * wall-clock budget that FAILED THE DEVICE when it expired. That was the -65. Measurement only now --
+ * an instrument must never be a control input. */
 #define kSilLogFirstOps    24
-#define kSilMountBudgetUs  45000000UL      /* 45 s of real mount time, then give up and report */
-static UInt32 gMountT0 = 0, gIoUsec = 0, gBudgetBlown = 0;
+/* ⚠ v102: kSilMountBudgetUs / gBudgetBlown are GONE. A cumulative-since-first-op deadline that latched
+ * and then returned offLinErr on every subsequent request was the -65 that broke file copies for three
+ * builds. gMountT0/gIoUsec survive as pure MEASUREMENT (never a control input). */
+static UInt32 gMountT0 = 0, gIoUsec = 0;
 static int    gWideOK = 0;   /* v99: pb_block's wide branch proved correct on hardware */
 void sil_dbg(const char *tag, unsigned long v)
 {
@@ -1407,23 +1411,26 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * let PBMountVol return. A failed mount with counters in the log is a diagnosis; a hang is not.
      * ⚠ This deliberately fails OPEN in the sense that matters here -- it never turns a working volume
      * off (any success resets the counter), it only refuses to spin forever on a broken one. */
-    /* ★ v98: the wall-clock budget. A mount that cannot finish in 45 s of real time is not going to,
-     * and grinding on in silence is exactly what has burned the last three runs. Report the measured
-     * throughput -- the datum that has been missing all along -- then fail ABSENT so PBMountVol
-     * returns and the log becomes readable. */
-    if (!gBudgetBlown && gMountT0 != 0
-        && (UInt32)(sil_usec_now() - gMountT0) > kSilMountBudgetUs) {
-        UInt32 el = (UInt32)(sil_usec_now() - gMountT0);
-        Str255 M; M[0]=0;
-        PApp(M,"*** MOUNT BUDGET BLOWN after "); PAppN(M,(long)(el / 1000000UL));
-        PApp(M," s: ops="); PAppN(M,(long)gIoOps);
-        PApp(M," blocks="); PAppN(M,(long)gIoBytes);
-        PApp(M," avg KB/s="); PAppN(M,(long)(el ? (gIoBytes * 512UL) / (el / 1000UL ? el / 1000UL : 1) : 0));
-        PApp(M,"  lastLba="); PAppN(M,(long)lba);
-        PApp(M," -> reporting ABSENT so PBMountVol returns"); DWriteRaw(M);
-        gBudgetBlown = 1;
-    }
-    if (gBudgetBlown) { gInIo = gInIo; return offLinErr; }
+    /* ★★★★★ v102 -- THE "MOUNT BUDGET" IS DELETED. IT WAS THE -65. It was mine, added in v98, and it
+     * is the entire reason file copies failed in v99, v100 and v101.
+     * What it actually did: gMountT0 was stamped on the FIRST File-Manager operation EVER and never
+     * reset, so `elapsed > 45 s` became true 45 seconds after the volume mounted -- and gBudgetBlown
+     * LATCHED FOREVER. From then on every single operation ran to completion successfully and then
+     * returned offLinErr anyway, because the check sits AFTER the transfer and after iolog(). That is
+     * not a mount budget; it is a 45-second self-destruct on the whole volume.
+     * ⇒ AND IT EXPLAINS THE ONE THING THAT MADE NO SENSE: the v100 ring showing 473 consecutive
+     * successes while every copy failed with -65. Both were true. disk_rw succeeded and logged ret=1,
+     * then this line threw the result away. I read that contradiction as "the failure must be upstream
+     * of the logging point", concluded `present` was being poisoned, and shipped v101 against a
+     * mechanism that was real but not what was firing. The evidence was pointing at code I had written
+     * two builds earlier and had stopped thinking of as suspect.
+     * ⚠ RULE: a guard that LATCHES and DOWNGRADES the device must be treated as a prime suspect for
+     * exactly the symptom it produces. Cumulative-since-boot deadlines have no place in a per-request
+     * path -- if a bound is wanted it must be PER REQUEST and must never persist past that request.
+     * The hang this was written to catch was Delay(1)'s 16.7 ms granularity, fixed properly in v98's
+     * other half; this guard has been pure liability ever since. The per-request PIO waits are already
+     * bounded on a real microsecond clock (tf_wait), the circuit breaker still catches genuine
+     * sustained failure, and both of those reset on success. Nothing needs a global latch. */
     if (ok > 0) { gConsecFail = 0; gIoOps++; gIoBytes += nblk; }
     else {
         gIoOps++;
@@ -1436,6 +1443,10 @@ static OSStatus disk_io(void *pbv, int isWrite)
             PApp(M," lastLba="); PAppN(M,(long)lba);
             PApp(M," n="); PAppN(M,(long)nblk); DWriteRaw(M);
         }
+        /* ⚠ v102: the breaker reports ABSENT only while failures are still consecutive, and ANY
+         * success resets gConsecFail to 0 -- so unlike the deleted mount budget it can never strand a
+         * working volume. That property is the whole difference between a circuit breaker and a
+         * self-destruct, and it is why this one stays. */
         if (gConsecFail >= kSilMaxConsecFail) return offLinErr;
     }
     if (ok < 0) return offLinErr;          /* v75: device unreachable = ABSENT, not damaged (USB2 n25) */

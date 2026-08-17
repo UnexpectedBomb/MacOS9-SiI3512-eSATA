@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "101.0", "101.0 SiI3512: absence is a QUESTION not a latch -- the -65 fix; no PIO->DMA escalation"
+    "102.0", "102.0 SiI3512: the -65 was MY 45s mount budget latching -- deleted"
 };
