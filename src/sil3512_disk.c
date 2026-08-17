@@ -392,8 +392,14 @@ static void arm_mount_nm(short refNum)
  * csCodes the foreign-FS plugins issue — this is how the sibling USB2 project found the
  * CD-ROM Controls (104/125) behind the "audio CD" misID. ---- */
 #define SIL_CS_CAP 64                       /* power of two */
-typedef struct { short kind, csCode, ioVRefNum, pad; long p0, p1; } SilCsRec;   /* 16 B */
+/* ★ v103: +usec per record, so ANY run yields real throughput instead of an estimate. Timing is the
+ * one number this driver has never measured -- the File-Manager op log that was supposed to carry it
+ * goes through DWriteRaw, which gLogQuiet suppresses, so every throughput figure so far has been my
+ * arithmetic rather than the machine's. ⚠ The magic is bumped to 'Si3M' because the record grew: an
+ * older dumper now REFUSES the ring instead of silently misreading it by 4 bytes per row. */
+typedef struct { short kind, csCode, ioVRefNum, pad; long p0, p1, usec; } SilCsRec;   /* 20 B */
 typedef struct { UInt32 magic, count, cap; SilCsRec recs[SIL_CS_CAP]; } SilCsLog;
+#define SIL_RING_MAGIC 0x5369334dUL   /* 'Si3M' */
 static SilCsLog gCsLog;
 static void cslog(short kind, ParmBlkPtr pb)   /* kind: 1 = Status, 2 = Control */
 {
@@ -401,6 +407,7 @@ static void cslog(short kind, ParmBlkPtr pb)   /* kind: 1 = Status, 2 = Control 
     r->kind = kind; r->csCode = pb->cntrlParam.csCode; r->ioVRefNum = pb->cntrlParam.ioVRefNum; r->pad = 0;
     r->p0 = ((long)(unsigned short)pb->cntrlParam.csParam[0] << 16) | (unsigned short)pb->cntrlParam.csParam[1];
     r->p1 = ((long)(unsigned short)pb->cntrlParam.csParam[2] << 16) | (unsigned short)pb->cntrlParam.csParam[3];
+    r->usec = 0;                          /* v103: Status/Control calls are not timed */
     gCsLog.count++;
 }
 
@@ -420,11 +427,11 @@ static short gIoStage = 0;
  * keeps recording after the probe has quit, which is exactly when the Finder's crash happens.
  * p1 now packs the detail the last three runs lacked: block count, result, wide-positioning flag and
  * direction, so the final records name the operation that killed the machine. */
-static void iolog(UInt32 lba, short code, UInt32 detail)
+static void iolog(UInt32 lba, short code, UInt32 detail, UInt32 usec)
 {
     SilCsRec *r = &gCsLog.recs[gCsLog.count & (SIL_CS_CAP - 1)];
     r->kind = 2; r->csCode = code; r->ioVRefNum = gIoStage; r->pad = 0;
-    r->p0 = (long)lba; r->p1 = (long)detail;
+    r->p0 = (long)lba; r->p1 = (long)detail; r->usec = (long)usec;
     gCsLog.count++;
 }
 #define IOLOG_DETAIL(nblk, ok, wide, isWrite) \
@@ -736,8 +743,9 @@ OSStatus sil_disk_scan_and_add(short refNum)
 
     DLogOpen();
     /* v44: pure-memory Control/Status probe ring, published via Gestalt for the app to dump. */
-    gCsLog.magic = 0x5369334cUL /* 'Si3L' */; gCsLog.count = 0; gCsLog.cap = SIL_CS_CAP;
-    (void)NewGestaltValue('Si3L', (long)&gCsLog);
+    gCsLog.magic = SIL_RING_MAGIC /* v103: 'Si3M' -- the record grew, so old dumpers must refuse */;
+    gCsLog.count = 0; gCsLog.cap = SIL_CS_CAP;
+    (void)NewGestaltValue('Si3L', (long)&gCsLog);   /* selector unchanged: it names the ring, not its layout */
 #if SIL_DIAG_PAGEPROBE
     gPageRec.magic = 0x53695067UL /* 'SiPg' */; gPageRec.seq = 0;   /* mount-verdict stash */
     (void)NewGestaltValue('SiPg', (long)&gPageRec);
@@ -1397,7 +1405,7 @@ static OSStatus disk_io(void *pbv, int isWrite)
         DWriteRaw(M);
     }
     iolog(lba, (short)(700 + gIoStage),    /* v67: trace outcome/stage of each FM-routed op (hang-safe ring) */
-          IOLOG_DETAIL(nblk, ok, pb->ioParam.ioPosMode & kUseWidePositioning, isWrite));
+          IOLOG_DETAIL(nblk, ok, pb->ioParam.ioPosMode & kUseWidePositioning, isWrite), gIoUsec);
     pb->ioParam.ioActCount = (ok > 0) ? (long)(nblk * 512UL) : 0;
     if (ok <= 0)      DS(isWrite ? "kW< FAIL" : "kR< FAIL");   /* always log failures */
     else if (doLog)   DHex(isWrite ? "kW< OK " : "kR< OK ", (UInt8 *)pb->ioParam.ioBuffer, 16);

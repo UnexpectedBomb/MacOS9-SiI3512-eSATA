@@ -44,8 +44,9 @@
  * magic 'Si3L', address published via NewGestaltValue). The driver keeps these types private, so this
  * is a deliberate duplicate -- ⚠ KEEP THE LAYOUT IN SYNC WITH sil3512_disk.c. The magic word is
  * checked before walking, so a mismatch shows up as a refusal rather than as garbage rows. */
-typedef struct { short kind, csCode, ioVRefNum, pad; long p0, p1; } SilRingRec;   /* 16 B */
+typedef struct { short kind, csCode, ioVRefNum, pad; long p0, p1, usec; } SilRingRec;   /* v103: 20 B */
 typedef struct { UInt32 magic, count, cap; SilRingRec recs[64]; } SilRing;
+#define SIL_RING_MAGIC_EXPECTED 0x5369334dUL   /* 'Si3M' -- v103 layout, with per-op usec */
 
 /* ★ v90: THE VERSION NOW COMES FROM ONE PLACE FOR THE WHOLE PROJECT -- SIL_DRIVER_VER in
  * sil3512.h, which this file already includes. A separate SIL_PROBE_VER drifted THREE TIMES
@@ -277,7 +278,10 @@ int main(void)
           PCat(L,"  magic=0x"); PCatHex(L,R->magic,8);
           PCat(L,"  total ops="); PCatDec(L,(long)R->count);
           PCat(L,"  cap="); PCatDec(L,(long)R->cap); Out(L);
-          if (R->magic != 0x5369334cUL) { Say("    magic is wrong -- refusing to walk it."); goto finish; }
+          if (R->magic != SIL_RING_MAGIC_EXPECTED) {
+              Say("    magic does not match this build's ring layout -- refusing to walk it.");
+              Say("    (a mismatched dumper misreads every row; v100's did exactly that)");
+              goto finish; }
           n = R->count; first = (n > R->cap) ? (n - R->cap) : 0;
           /* ⚠ v101: THE RING HAS TWO WRITERS AND THEY MUST BE TOLD APART. iolog() records File-Manager
            * I/O with csCode = 700 + gIoStage; cslog() records Status/Control calls with the REAL
@@ -286,21 +290,41 @@ int main(void)
            * i.e. a Status call's csParam read as a block address. Fifty rows of pure noise in the one
            * report that was supposed to end the guessing. Split them by csCode. */
           Say("    -- File Manager I/O (csCode 700..709) --");
-          Say("    idx  stage  lba          nblk  ret  dir    wide");
+          Say("    idx  stage  lba          nblk  ret  dir    wide   usec    KB/s");
+          { unsigned long rdBlk=0, rdUs=0, wrBlk=0, wrUs=0;
           for (i = first; i < n; i++) {
             const SilRingRec *r = &R->recs[i % R->cap];
-            unsigned long det = (unsigned long)r->p1;
+            unsigned long det = (unsigned long)r->p1, us = (unsigned long)r->usec;
+            unsigned long nb = det & 0xFFFFUL;
             long ret;
             if (r->csCode < 700 || r->csCode > 709) continue;
             ret = (long)((det >> 16) & 3UL);
             L[0]=0; PCat(L,"    "); PCatDec(L,(long)i);
             PCat(L,"    "); PCatDec(L,(long)(r->csCode - 700));   /* gIoStage: 9 = completed OK */
             PCat(L,"     "); PCatDec(L,(long)r->p0);
-            PCat(L,"   "); PCatDec(L,(long)(det & 0xFFFFUL));
+            PCat(L,"   "); PCatDec(L,(long)nb);
             PCat(L,"    "); PCatDec(L, ret == 3 ? -1 : ret);      /* 3 packs a -1 = link-down */
             PCat(L,"   "); PCat(L, (det & (1UL<<25)) ? "WRITE" : "read ");
             PCat(L,"  "); PCat(L, (det & (1UL<<24)) ? "WIDE" : "-");
+            PCat(L,"   "); PCatDec(L,(long)us);
+            if (us) { PCat(L,"   "); PCatDec(L,(long)((nb * 512UL * 1000UL) / us)); }
             Out(L);
+            if (ret == 1 && us) {
+                if (det & (1UL<<25)) { wrBlk += nb; wrUs += us; }
+                else                 { rdBlk += nb; rdUs += us; }
+            }
+          }
+          /* ★ v103: the aggregate is the number that matters for the speed work -- per-op figures are
+           * noisy, and this driver has never once MEASURED its own throughput. */
+          Say("");
+          if (rdUs) { L[0]=0; PCat(L,"    READS : "); PCatDec(L,(long)rdBlk);
+                      PCat(L," blocks in "); PCatDec(L,(long)(rdUs/1000UL));
+                      PCat(L," ms = "); PCatDec(L,(long)((rdBlk*512UL*1000UL)/rdUs));
+                      PCat(L," KB/s"); Out(L); }
+          if (wrUs) { L[0]=0; PCat(L,"    WRITES: "); PCatDec(L,(long)wrBlk);
+                      PCat(L," blocks in "); PCatDec(L,(long)(wrUs/1000UL));
+                      PCat(L," ms = "); PCatDec(L,(long)((wrBlk*512UL*1000UL)/wrUs));
+                      PCat(L," KB/s"); Out(L); }
           }
           Say("    -- Status / Control calls --");
           for (i = first; i < n; i++) {

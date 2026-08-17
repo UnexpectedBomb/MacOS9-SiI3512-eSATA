@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "102.0", "102.0 SiI3512: the -65 was MY 45s mount budget latching -- deleted"
+    "103.0", "103.0 SiI3512: per-op microsecond timing in the ring -- measure throughput at last"
 };
