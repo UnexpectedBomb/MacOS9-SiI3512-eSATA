@@ -192,6 +192,7 @@ typedef struct {
     UInt32 sata0[24];      /* bar5+0x100..0x15C (SControl,SStatus,SError,...,SIEN@0x48,sfis@0x4C) */
     UInt32 sata1_sstatus;  /* bar5+0x184 */
     UInt32 cfgCmd, cfgBar, pmcsr, reinit;
+    UInt32 wedges;         /* v83: wedgeResets at stash time (COMRESET-on-timeout count) */
 } SilPreOpStash;
 static SilPreOpStash gPreOp;
 static void preop_stash(void)
@@ -200,8 +201,20 @@ static void preop_stash(void)
     gPreOp.magic = 0x53693353UL;  /* 'Si3S' */
     gPreOp.seq++;
     for (i = 0; i < 24; i++) gPreOp.glob[i]  = sil_r32(gSil.bar5, (UInt32)(i * 4));
-    for (i = 0; i < 24; i++) gPreOp.sata0[i] = sil_r32(gSil.bar5, 0x100UL + (UInt32)(i * 4));
-    gPreOp.sata1_sstatus = sil_r32(gSil.bar5, 0x184UL);
+    /* ★★★ v83 -- DOCUMENTED REGISTERS ONLY. The stash used to read 0x10C..0x15C: undocumented
+     * SATA-block territory (FIS-receive/FIFO state) where read-sensitive registers live on silicon
+     * of this era. It ran on EVERY FM op and ZERO scan ops -- and the scan path has never faulted
+     * once while the FM path dies every time. In fact every gated build carried some unique-to-FM
+     * disturbance (v74: 64 spurious COMRESETs from the per-op reassert; v75/76: per-op page+config
+     * queries; v77+: these reads). v83 makes the FM op's MMIO behavior IDENTICAL to the proven scan
+     * path: SControl/SStatus/SError only; the rest of the array stays zero (layout preserved for
+     * the F-search decode). */
+    gPreOp.sata0[0] = sil_r32(gSil.bar5, 0x100UL);   /* SControl */
+    gPreOp.sata0[1] = sil_r32(gSil.bar5, 0x104UL);   /* SStatus  */
+    gPreOp.sata0[2] = sil_r32(gSil.bar5, 0x108UL);   /* SError   */
+    for (i = 3; i < 24; i++) gPreOp.sata0[i] = 0;
+    gPreOp.sata1_sstatus = sil_r32(gSil.bar5, 0x184UL);   /* port1 SStatus -- same class, safe */
+    gPreOp.wedges = gSil.wedgeResets;                     /* v83: expose the GC-stall counter */
     /* v78: NO config cycles here. The v77 capture showed cfgCmd=0x0000 while the SAME stash's MMIO
      * reads (microseconds earlier) worked -- a config read returning garbage, which is exactly what
      * an unserialized CONFIG_ADDR/CONFIG_DATA race produces. The stash now reports the LAST failure-

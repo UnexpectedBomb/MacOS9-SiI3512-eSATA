@@ -12,6 +12,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Probe") {
-    0x82, 0x00, development, 0x82, verUS,
-    "82.0", "82.0 SiI3512 sata_sil erratum discipline: engines-off before taskfile, timeout -> COMRESET, never tf-on-timeout"
+    0x83, 0x00, development, 0x83, verUS,
+    "83.0", "83.0 SiI3512 FM path made MMIO-identical to the proven scan path (documented-regs-only stash) + DIPM caps logged"
 };
