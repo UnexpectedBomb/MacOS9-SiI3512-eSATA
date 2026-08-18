@@ -57,6 +57,7 @@
 #include <DriverServices.h>   /* IOCommandIsComplete (DriverServicesLib)                          */
 #include <NameRegistry.h>
 #include <Notification.h>
+#include <Gestalt.h>
 #include <Disks.h>
 #include "sil3512.h"          /* sil_dce_plant + sil_dce_result -- the ONE shared implementation   */
 
@@ -66,25 +67,65 @@
  * matters in this project. Deliberately terse: USB2's release notes record that a chatty
  * synchronous boot log was itself the cause of the 30-second boot stalls users reported.
  * --------------------------------------------------------------------------------------------- */
+/* ★★★★★ RUN 1 (2026-08-18) -- TWO COPIES MEAN TWO LOG FILES, AND THE FIRST VERSION OF THIS FUNCTION
+ * WAS BLIND IN THE COPY THAT MATTERS. The v1 extension logged InstallMe perfectly and then went
+ * silent, and it looked exactly like "the Device Manager never called kInitialize". It had: run 1's
+ * InstallDriverFromMemory returned 0, and that call invokes kInitialize SYNCHRONOUSLY and propagates
+ * its result -- the sister project proved that when a block driver's kInitialize returned ioErr and
+ * InstallDriverFromMemory came back -36 (PROJECT-HISTORY r23). So kInitialize ran and succeeded.
+ *
+ * What it could not do was WRITE. InstallMe runs in the TRANSIENT copy and holds the log file open;
+ * kInitialize runs in the INSTALLED copy, whose own `gLog` static is 0, so it re-opened from scratch:
+ * FSpDelete failed fBsyErr (the file is open in the other copy), FSpCreate then failed dupFNErr, and
+ * the open sat INSIDE that failed if -- so gLog stayed 0 and every line vanished. Two independent
+ * globals, one file, and the failure was completely silent.
+ *
+ * ⇒ Each copy now gets its OWN file, chosen by a static that only InstallMe overrides. And the open
+ * no longer trusts delete or create: it creates unconditionally, ignores dupFNErr, opens, and seeks to
+ * EOF so a surviving file is appended to rather than lost. gLog == -1 latches a hard failure so we do
+ * not retry the File Manager on every line. See [[reference_os9_driver_log_two_channels]] -- same
+ * disease as that one (a log that cannot report its own failure), different mechanism. */
 static short gLog = 0;
+static const unsigned char *gLogName = (const unsigned char *)"\pSiI3512 Resident Log";
 
 static void alog(const char *s)
 {
     long n = 0, z = 1;
+    FSSpec sp;
+    if (gLog == -1) return;                       /* already failed once; stop trying */
     if (!gLog) {
-        FSSpec sp;
-        if (FSMakeFSSpec(0, 0, "\pSiI3512 Activate Log", &sp) == noErr || 1) {
-            (void)FSpDelete(&sp);
-            if (FSpCreate(&sp, 'ttxt', 'TEXT', 0) == noErr)
-                (void)FSpOpenDF(&sp, fsRdWrPerm, &gLog);
-        }
+        /* FSMakeFSSpec returns fnfErr for a file that does not exist yet, and STILL fills sp --
+         * which is the normal path here, so its result must not gate anything. */
+        (void)FSMakeFSSpec(0, 0, gLogName, &sp);
+        (void)FSpCreate(&sp, 'ttxt', 'TEXT', 0);  /* dupFNErr is expected and fine */
+        if (FSpOpenDF(&sp, fsRdWrPerm, &gLog) != noErr) { gLog = -1; return; }
+        (void)SetFPos(gLog, fsFromLEOF, 0);       /* append, never truncate someone else's evidence */
     }
-    if (gLog) {
-        while (s[n]) n++;
-        (void)FSWrite(gLog, &n, (Ptr)s);
-        (void)FSWrite(gLog, &z, (Ptr)"\r");
-        (void)FlushVol(0, 0);
-    }
+    while (s[n]) n++;
+    (void)FSWrite(gLog, &n, (Ptr)s);
+    (void)FSWrite(gLog, &z, (Ptr)"\r");
+    (void)FlushVol(0, 0);
+}
+
+/* ★★★ AND A CHANNEL THAT CANNOT GO SILENT. Pure memory, no File Manager, readable from MacsBug or by
+ * the probe -- the same idiom as the driver's 'Si3I'/'Si3O' beacons, which exist because a driver that
+ * dies before it opens its log leaves no other trace. (step << 16) | err. Steps below. */
+#define kSilActGestalt   'Si3N'
+enum {
+    kActInitEntered = 1,   /* DoDriverIO kInitialize ran in the installed copy */
+    kActNmArmed     = 2,   /* NMInstall returned                              */
+    kActNmFired     = 3,   /* the NM response actually ran post-boot           */
+    kActNodeFound   = 4,
+    kActHaveMain    = 5,   /* GetDriverForDevice gave a healthy fragMain        */
+    kActPlanted     = 6,   /* the DCE vector was repaired                       */
+    kActOpened      = 7,   /* OpenInstalledDriver returned noErr                */
+    kActDrives      = 8,   /* our drive-queue entries were found                */
+    kActMounted     = 9    /* PBMountVol succeeded                              */
+};
+static void beacon(long step, long err)
+{
+    long v = (step << 16) | (err & 0xFFFF);
+    if (NewGestaltValue(kSilActGestalt, v) != noErr) (void)SetGestaltValue(kSilActGestalt, v);
 }
 
 static void alogx(const char *label, unsigned long v)
@@ -172,6 +213,7 @@ static void activate_esata(void)
     short mine[8]; int nmine = 0;
     OSErr err;
 
+    beacon(kActNmFired, 0);
     alog("=== SiI3512 activator: NM response, task level, post-boot ===");
 
     if (find_sil_node(&node) != noErr) {
@@ -184,6 +226,7 @@ static void activate_esata(void)
             return;
         }
         claimedRef = (DriverRefNum)drf;
+        beacon(kActNodeFound, (long)claimedRef);
         alogd("claimed refNum", (long)claimedRef);
     }
 
@@ -196,6 +239,7 @@ static void activate_esata(void)
         alogx("  healthy fragMain (the plant target)", (unsigned long)goodMain);
         if (err != noErr || goodMain == 0) {
             alog("no healthy fragMain -- REFUSING to open (that jump is the 00000008 crash)");
+            beacon(kActHaveMain, (long)err);
             return;
         }
     }
@@ -203,6 +247,7 @@ static void activate_esata(void)
     /* [2d] Plant the DCE dispatch vector. The driver cannot do this for itself: every command
      * reaches it through the very vector that is broken, and the post-boot NM its kInitialize tries
      * to arm cannot install that early in boot. That is precisely why this extension exists. */
+    beacon(kActHaveMain, 0);
     res.found = 0; res.planted = 0; res.dce = 0; res.before = 0; res.after = 0;
     (void)sil_dce_plant((void *)goodMain, &res);
     alogd("DCE plant: entries found", res.found);
@@ -211,15 +256,18 @@ static void activate_esata(void)
     alogx("  dCtlWindow after ", res.after);
     if (res.planted == 0) {
         alog("NOTHING PLANTED -- REFUSING to open. A log line beats a MacsBug.");
+        beacon(kActPlanted, -1);
         return;
     }
 
     /* [3] Open. SetZone(SystemZone()) for the same reason the probe does it: anything the open
      * allocates must outlive whatever process happens to be hosting SystemTask right now. */
+    beacon(kActPlanted, res.planted);
     {   THz oldZone = GetZone();
         SetZone(SystemZone());
         err = OpenInstalledDriver(claimedRef, fsRdWrPerm);
         SetZone(oldZone);
+        beacon(kActOpened, (long)err);
         alogd("OpenInstalledDriver result (0=ok)", (long)err);
         if (err != noErr) {
             alog("open failed -- see 'SiI3512 Driver Log'; nothing further attempted");
@@ -240,6 +288,7 @@ static void activate_esata(void)
             total++;
         }
     }
+    beacon(kActDrives, (long)nmine);
     if (nmine == 0) { alog("no drives added -- see 'SiI3512 Driver Log'"); return; }
 
     /* [5] Mount. OS 9's own HFS mounter -- the aperture-at-mount path that claiming keeps alive. */
@@ -249,6 +298,7 @@ static void activate_esata(void)
             for (j = 0; j < (long)sizeof(pb); j++) p[j] = 0;
             pb.volumeParam.ioVRefNum = mine[i];
             err = PBMountVol((ParmBlkPtr)&pb);
+            beacon(kActMounted, (long)err);
             alogd("PBMountVol result (0=ok, -55=already mounted)", (long)err);
             if (err == noErr || err == volOnLinErr) {
                 ParamBlockRec vp; UInt8 *q2 = (UInt8 *)&vp; Str255 vn;
@@ -319,7 +369,9 @@ static void arm_activation_nm(void)
     nm->qType    = nmType;
     nm->nmResp   = upp;
     nm->nmRefCon = 0x53693341UL;   /* 'Si3A' -- ours, distinct from USB2's 'Ersb' */
-    alogd("  NMInstall err (0=ok; fires post-boot at task level)", (long)NMInstall(nm));
+    {   OSErr ne = NMInstall(nm);
+        beacon(kActNmArmed, (long)ne);
+        alogd("  NMInstall err (0=ok; fires post-boot at task level)", (long)ne); }
 }
 
 /* Resident driver entry (main == DoDriverIO via patch-pef-main.py in the PEF rule). */
@@ -330,6 +382,7 @@ OSErr DoDriverIO(AddressSpaceID spaceID, IOCommandID cmdID,
     (void)spaceID; (void)contents;
     switch (code) {
         case kInitializeCommand:
+            beacon(kActInitEntered, 0);
             alog("=== activator DoDriverIO kInitialize: DM-resident, arming the NM ===");
             arm_activation_nm();
             err = noErr; break;
@@ -351,6 +404,9 @@ void InstallMe(void)
 {
     Handle h; Ptr img; Size sz; RegEntryID node; DriverRefNum ref = 0; OSErr err;
 
+    /* This is the TRANSIENT copy -- the only code path that ever runs here. Point its log somewhere
+     * else so it cannot collide with the resident copy's file (run 1's silent-blindness bug). */
+    gLogName = (const unsigned char *)"\pSiI3512 Activate Log";
     alog("=== SiI3512 activator InstallMe (from the 68K INIT, via Mixed Mode) ===");
 
     if (find_sil_node(&node) != noErr) {

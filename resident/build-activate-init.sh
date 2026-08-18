@@ -56,5 +56,34 @@ for name in (b'DoDriverIO', b'TheDriverDescription', b'InstallMe'):
     print('  export %-22s %s' % (name.decode(), 'present' if name in pef else '*** MISSING ***'))
 PY
 echo
-echo "Install: drop '$OUT' into System Folder > Extensions on the OS9 LAB volume, reboot."
-echo "Logs it writes to the System Folder: 'SiI3512 INIT Log', then 'SiI3512 Activate Log'."
+echo "=== 4. dress it: internal name + vers + the eSATA custom icon family ==="
+# The icon the user supplied ("eSATA init" on the Pi share) lives in icon/eSATA_init.appledouble as an
+# AppleDouble sidecar carrying ICN#/icl4/icl8/ics#/ics4/ics8. package-init.py copies the whole family
+# to ID -16455 and sets kHasCustomIcon, so the extension is identifiable at a glance in Extensions.
+# ⚠ It rewrites the resource fork but leaves every existing resource byte-identical -- the INIT code
+# and the PPC fragment are the validated payload and must not change. It also never writes to the
+# input path (CLAUDE.md rule), which is why this is a separate output file.
+#
+# The INTERNAL name stays clean ("MDD G4 eSATA") to match the USB2 convention: version lives in the
+# vers resource (Get Info / Apple System Profiler), not the filename. That also means a new build
+# REPLACES the old one in Extensions instead of sitting beside it as a stale duplicate. The vN suffix
+# belongs only on the STAGED filename while this is still a dev/test build.
+VERS_MAJOR="${VERS_MAJOR:-2}"
+VERS_SHORT="${VERS_SHORT:-2.0}"
+VERS_LONG="${VERS_LONG:-2.0 SiI3512 eSATA activator}"
+ICON="$HERE/icon/eSATA_init.appledouble"
+DRESSED="$BD/MDD_G4_eSATA_Ext.bin"
+if [ -f "$ICON" ]; then
+    python3 "$ROOT/../usb2-ehci/scripts/package-init.py" \
+        "$BD/$OUT.bin" "$DRESSED" "MDD G4 eSATA" \
+        "$VERS_MAJOR" "$VERS_SHORT" "$VERS_LONG" "$ICON"
+    ls -l "$DRESSED"
+else
+    echo "  !! $ICON missing -- shipping undressed (no icon, no vers)"
+fi
+
+echo
+echo "Install: drop 'MDD G4 eSATA' into System Folder > Extensions on the OS9 LAB volume, reboot."
+echo "Logs in the System Folder: 'SiI3512 INIT Log' (68K), 'SiI3512 Activate Log' (InstallMe),"
+echo "                           'SiI3512 Resident Log' (kInitialize + the NM response)."
+echo "Beacon, if the logs are empty: in MacsBug  dm 'Si3N'  -- (step<<16)|err, steps 1..9."
