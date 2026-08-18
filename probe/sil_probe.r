@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "115.0", "115.0 SiI3512: DEFERRED TASK completion -- interrupt-level writes run with interrupts ENABLED"
+    "116.0", "116.0 SiI3512: the driver names its own rejection; health dumped FIRST"
 };

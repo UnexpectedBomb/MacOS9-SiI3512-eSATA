@@ -225,6 +225,12 @@ typedef struct {
      * the grey screen; execLevelMax == 0 exonerates it and sends the hunt elsewhere. */
     UInt32 execLevel, execLevelMax, nonTaskOps;
     UInt32 intTooBig;          /* v114: interrupt-level requests refused for being too large */
+    /* ★ v116: WHICH guard refused the last request, and how many refusals total. disk_io has nine ways
+     * to say no and "a disk error occurred" distinguishes none of them. 1 no-drive, 2 media-absent,
+     * 3 re-entry, 4 int-too-big, 5 sub-block, 6 write-protected, 7 unaligned-write, 8 circuit-breaker,
+     * 9 link-down, 10 the transfer itself failed. */
+    UInt32 rejReason, rejCount, rejLba, rejNblk, rejWasWrite;
+    UInt32 deferQueued, deferBusyDrops;    /* v115 deferred-task outcomes */
 } SilHealth;
 static SilHealth gHealth;
 static UInt32 gReentryRefused = 0;
@@ -672,6 +678,41 @@ int gSilUsePio     = 1;   /* v97: PIO is the DEFAULT path both ways -- see the n
 #define kSilMaxConsecFail 8
 #define kSilIntLevelMaxBlk 8      /* v114: ~2 ms of blocked interrupts at the measured 1.9 MB/s */
 static UInt32 gIntTooBig = 0;
+/* ★★★★★ v116 -- MAKE THE DRIVER NAME ITS OWN REJECTION. Both v115 and v115-nodevt failed a folder copy
+ * identically, which kills the write-behind/'devt' story I built from v113 onward -- and I have been
+ * inferring which guard fired instead of recording it. disk_io has NINE separate ways to refuse a
+ * request and I cannot tell them apart from "a disk error occurred". One number ends that.
+ * ⚠ Also note what the scan self-tests do NOT cover: they call disk_rw DIRECTLY, so pb_block/pb_skew,
+ * the exec-level logic, the guards, ioActCount and the write lock are all untested by them. A folder
+ * copy is the first thing that exercises disk_io's WRITE path hard, and it has never once worked --
+ * the first attempt was v111's grey screen. Single-FILE copies always worked. */
+#define SIL_REJ_NONE        0
+#define SIL_REJ_NODRIVE     1
+#define SIL_REJ_ABSENT      2
+#define SIL_REJ_REENTRY     3
+#define SIL_REJ_INTTOOBIG   4
+#define SIL_REJ_SUBBLOCK    5
+#define SIL_REJ_WRPROT      6
+#define SIL_REJ_UNALIGNED_W 7
+#define SIL_REJ_BREAKER     8
+#define SIL_REJ_LINKDOWN    9
+#define SIL_REJ_RWFAILED   10
+static UInt32 gRejReason = 0, gRejCount = 0, gRejLba = 0, gRejNblk = 0, gRejWasWrite = 0;
+/* ⚠ TWO macros on purpose. REJ() touches only the function parameter isWrite, so it is safe at the
+ * EARLY exits where lba/nblk are not yet assigned; REJOP() also records them and may be used only
+ * AFTER their assignment. Collapsing these into one would re-create the v97 defect, where the pre-op
+ * stash read lba/nblk one line above their own initialisation and recorded stack garbage for ten
+ * builds. The compiler warned every time and I scrolled past it.
+ * ⚠ These write gHealth DIRECTLY, not just the shadow globals. Every rejection path returns EARLY, so
+ * the health-block refresh at the end of a successful op never runs for them -- a reason recorded only
+ * in a global that the block never picks up would be invisible to the dumper, which is precisely the
+ * class of instrument failure that has cost this session three runs already. */
+#define REJ(code)   do { gRejReason = (code); gRejCount++; \
+                         gRejWasWrite = (UInt32)(isWrite ? 1 : 0); \
+                         gHealth.rejReason = gRejReason; gHealth.rejCount = gRejCount; \
+                         gHealth.rejWasWrite = gRejWasWrite; } while (0)
+#define REJOP(code) do { REJ(code); gRejLba = lba; gRejNblk = nblk; \
+                         gHealth.rejLba = gRejLba; gHealth.rejNblk = gRejNblk; } while (0)
 /* v115: set by DoDriverIO before each dispatch so the deferred path knows what to complete. */
 void         *gSilCurCmdID = 0;
 unsigned long gSilCurKind  = 0;
@@ -1530,7 +1571,7 @@ static OSStatus disk_io(void *pbv, int isWrite)
     sil_drive *d = find_drive(pb->ioParam.ioVRefNum);
     UInt32 lba, nblk; int ok, doLog; Str255 L;
     if (d == 0) d = (gNDrives > 0) ? &gDrives[0] : 0;    /* single-drive fallback */
-    if (d == 0) { DS("  NO DRIVE"); return paramErr; }
+    if (d == 0) { DS("  NO DRIVE"); REJ(SIL_REJ_NODRIVE); return paramErr; }
     /* ★ v71 (USB2 n25): the medium being GONE is not the medium being BAD, and the File Manager
      * tells the two apart purely by our error code. offLinErr (-65, "R/W requested for an off-line
      * drive") => the FM treats the medium as ABSENT and stays quiet; ioErr (-36) is its cue that
@@ -1540,7 +1581,8 @@ static OSStatus disk_io(void *pbv, int isWrite)
     /* ★ v101: ask SStatus, do not trust the cached flag -- see sil_port_ready(). A latched 0 from a
      * transfer-level COMRESET is what made every v100 file copy fail with -65 while the ring showed
      * 473 consecutive SUCCESSES. */
-    if (!gSil.inited || !sil_port_ready(&gSil, d->port)) { DS("  MEDIA ABSENT -> offLinErr"); return offLinErr; }
+    if (!gSil.inited || !sil_port_ready(&gSil, d->port)) { DS("  MEDIA ABSENT -> offLinErr");
+        REJ(SIL_REJ_ABSENT); return offLinErr; }
     /* ★ v85: RE-ENTRANCY COUNTER. This driver is not re-entrant: if the File Manager ever has two
      * requests in flight, the second would arm a DMA while the first is mid-transfer -- taskfile
      * access during DMA, the exact erratum. gInIo>1 at any point proves it; 1 throughout exonerates
@@ -1556,7 +1598,7 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * finished by then. Counted, so the dump says whether this ever actually fires -- if
      * reentryRefused stays 0 across a crashing run, concurrency is EXONERATED and the cause is
      * elsewhere. Either way the driver no longer has an interleaving failure mode. */
-    if (gInIo > 1) { gReentryRefused++; gInIo--; return ioErr; }
+    if (gInIo > 1) { gReentryRefused++; REJ(SIL_REJ_REENTRY); gInIo--; return ioErr; }
     /* ★★★★★ v113 -- REFUSE TO RUN BELOW TASK LEVEL. A grey screen with no cursor and NO MacsBug means
      * nothing faulted -- the machine stopped. This driver's tf_wait is a tight poll with a 600 ms
      * budget and no yield: fine at task level, fatal below it, because the cursor is VBL-driven and a
@@ -1618,7 +1660,7 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * 1.9 MB/s, which is affordable. Anything larger is refused and the File Manager can retry it at
      * task level, where the full budget applies. */
     if (gSilIntLevel && nblk > kSilIntLevelMaxBlk) {
-        gIntTooBig++; gSilIntLevel = 0; gInIo--; return ioErr;
+        gIntTooBig++; REJOP(SIL_REJ_INTTOOBIG); gSilIntLevel = 0; gInIo--; return ioErr;
     }
     gOpLba = lba; gOpNblk = nblk;                         /* v87 */
     gOpChunks = (nblk + 31UL) / 32UL;                     /* v87: 32-block bounce = chunk size */
@@ -1644,9 +1686,11 @@ static OSStatus disk_io(void *pbv, int isWrite)
         gInIo--;
         if (pb->ioParam.ioReqCount == 0) return noErr;     /* a genuine no-op */
         gSubBlockReqs++;                                   /* counted in the health block */
+        REJOP(SIL_REJ_SUBBLOCK);
         return paramErr;      /* honest refusal beats a lie the caller cannot detect */
     }
-    if (isWrite && !gSilWriteEnabled) { DS("kW write-protected"); gInIo--; return wPrErr; }
+    if (isWrite && !gSilWriteEnabled) { DS("kW write-protected"); REJOP(SIL_REJ_WRPROT);
+                                        gInIo--; return wPrErr; }
     /* Log EVERY read (few, during mount) but only every 256th write: DIZero does a
      * full-volume zero pass and each DWrite is an FSWrite+FlushVol that would both
      * flood the log and cripple throughput. Failures are always logged. Logging
@@ -1671,6 +1715,7 @@ static OSStatus disk_io(void *pbv, int isWrite)
       UInt32 skew = pb_skew(pb), reqBytes = (UInt32)pb->ioParam.ioReqCount;
       if (skew != 0 || (reqBytes & 511UL) != 0) {
           gUnalignedReqs++;
+          if (isWrite) REJOP(SIL_REJ_UNALIGNED_W);   /* unaligned writes are refused by design */
           ok = disk_rw_unaligned(d->port, lba, skew, reqBytes,
                                  (UInt8 *)pb->ioParam.ioBuffer, isWrite);
           gIoUsec = (UInt32)(sil_usec_now() - opT0);
@@ -1714,6 +1759,9 @@ static OSStatus disk_io(void *pbv, int isWrite)
     gHealth.lastWasWrite = (UInt32)(isWrite ? 1 : 0); gHealth.lastUsec = gIoUsec;
     gHealth.subBlockReqs = gSubBlockReqs;  gHealth.unalignedReqs = gUnalignedReqs;
     gHealth.intTooBig = gIntTooBig;
+    gHealth.rejReason = gRejReason; gHealth.rejCount = gRejCount; gHealth.rejLba = gRejLba;
+    gHealth.rejNblk = gRejNblk;     gHealth.rejWasWrite = gRejWasWrite;
+    gHealth.deferQueued = gSilDeferQueued; gHealth.deferBusyDrops = gSilDeferBusyDrops;
     /* ★★★★★ v97 -- THE CIRCUIT BREAKER. PBMountVol has now hung indefinitely twice (v95, v96) and both
      * times the driver log was COMPLETE through the scan -- so the driver was alive and the mount was
      * spinning. The File Manager retries a failing read, and with a slow enough failure path that is
@@ -1759,9 +1807,10 @@ static OSStatus disk_io(void *pbv, int isWrite)
          * success resets gConsecFail to 0 -- so unlike the deleted mount budget it can never strand a
          * working volume. That property is the whole difference between a circuit breaker and a
          * self-destruct, and it is why this one stays. */
-        if (gConsecFail >= kSilMaxConsecFail) return offLinErr;
+        if (gConsecFail >= kSilMaxConsecFail) { REJOP(SIL_REJ_BREAKER); return offLinErr; }
+        REJOP(SIL_REJ_RWFAILED);   /* the transfer itself failed; disk_rw's stage says where */
     }
-    if (ok < 0) return offLinErr;          /* v75: device unreachable = ABSENT, not damaged (USB2 n25) */
+    if (ok < 0) { REJOP(SIL_REJ_LINKDOWN); return offLinErr; }  /* v75: unreachable = ABSENT, not damaged */
     return (ok > 0) ? noErr : ioErr;
 }
 OSStatus sil_disk_read(void *pb)  { return disk_io(pb, 0); }

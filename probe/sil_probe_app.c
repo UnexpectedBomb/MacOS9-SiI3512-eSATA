@@ -61,7 +61,26 @@ typedef struct {
     UInt32 lastCsP0[8];
     UInt32 execLevel, execLevelMax, nonTaskOps;   /* v113 */
     UInt32 intTooBig;                             /* v114 */
+    UInt32 rejReason, rejCount, rejLba, rejNblk, rejWasWrite;   /* v116 */
+    UInt32 deferQueued, deferBusyDrops;
 } SilHealthMirror;
+static const char *sil_rej_name(unsigned long r)
+{
+    switch (r) {
+      case 0:  return "none";
+      case 1:  return "NO DRIVE";
+      case 2:  return "MEDIA ABSENT (sil_port_ready said no)";
+      case 3:  return "RE-ENTRY refused (a request arrived while one was in flight)";
+      case 4:  return "TOO BIG for interrupt level";
+      case 5:  return "SUB-BLOCK request (< 512 bytes)";
+      case 6:  return "WRITE-PROTECTED (a self-test failed, writes disarmed)";
+      case 7:  return "UNALIGNED WRITE (refused by design -- needs read-modify-write)";
+      case 8:  return "CIRCUIT BREAKER (8 consecutive failures)";
+      case 9:  return "LINK DOWN";
+      case 10: return "THE TRANSFER ITSELF FAILED";
+      default: return "unknown";
+    }
+}
 
 /* ★ v90: THE VERSION NOW COMES FROM ONE PLACE FOR THE WHOLE PROJECT -- SIL_DRIVER_VER in
  * sil3512.h, which this file already includes. A separate SIL_PROBE_VER drifted THREE TIMES
@@ -193,6 +212,43 @@ int main(void)
     Say("  This app installs the driver ITSELF: no ROM, healthy DCE for free, no plant needed.");
     Say("  ** RUN THIS ON A ROM WITHOUT THE eSATA PARCEL (plain USB2_MDD_G4_ROM) -- one instance only. **");
     Say("");
+
+    /* ★★★★★ v116 -- THE HEALTH DUMP RUNS FIRST, BEFORE ANYTHING THAT CAN CRASH.
+     * The v113 second launch crashed before printing anything, taking the diagnostic down with the
+     * subsystem it was meant to diagnose -- most likely v107's re-mount pass calling PBMountVol after a
+     * failed copy had left dirty cached blocks. That is backwards: the health block is memory-only and
+     * costs one Gestalt read, so it must be emitted before the Name Registry walk, before
+     * GetDriverForDevice, before any File Manager call. On a first launch after a reboot the selector
+     * simply does not exist yet and this is silent.
+     * ⇒ RULE, learned the hard way this session: THE INSTRUMENT MUST NOT DEPEND ON THE SUBSYSTEM UNDER
+     * TEST. Everything the ring and the health block record is deliberately reachable with nothing but
+     * a Gestalt read, so MacsBug can get at it when the rest of the machine is gone. */
+    { long hAddr0 = 0;
+      if (Gestalt('Si3H', &hAddr0) == noErr && hAddr0 != 0) {
+          const SilHealthMirror *H0 = (const SilHealthMirror *)hAddr0;
+          if (H0->magic == 0x53693348UL) {
+              Str255 L; Say("[0] RESIDENT DRIVER HEALTH (dumped first, before anything can crash):");
+              L[0]=0; PCat(L,"    driver v"); PCatDec(L,(long)H0->ver);
+              PCat(L,"  ops="); PCatDec(L,(long)H0->ioOps);
+              PCat(L,"  blocks-ok="); PCatDec(L,(long)H0->ioBlocks);
+              PCat(L,"  execLevelMax="); PCatDec(L,(long)H0->execLevelMax);
+              PCat(L,"  nonTaskOps="); PCatDec(L,(long)H0->nonTaskOps); Out(L);
+              if (H0->ver >= 116) {
+                  L[0]=0; PCat(L,"    *** LAST REJECTION: "); PCat(L,sil_rej_name(H0->rejReason));
+                  Out(L);
+                  L[0]=0; PCat(L,"        code="); PCatDec(L,(long)H0->rejReason);
+                  PCat(L,"  refusals="); PCatDec(L,(long)H0->rejCount);
+                  PCat(L,"  lba="); PCatDec(L,(long)H0->rejLba);
+                  PCat(L," nblk="); PCatDec(L,(long)H0->rejNblk);
+                  PCat(L,"  "); PCat(L, H0->rejWasWrite ? "WRITE" : "read"); Out(L);
+                  L[0]=0; PCat(L,"    deferred: queued="); PCatDec(L,(long)H0->deferQueued);
+                  PCat(L," busy-drops="); PCatDec(L,(long)H0->deferBusyDrops);
+                  PCat(L,"  intTooBig="); PCatDec(L,(long)H0->intTooBig);
+                  PCat(L,"  consecFail="); PCatDec(L,(long)H0->consecFail); Out(L);
+              }
+              Say("");
+          }
+      } }
 
     if (sil_find_node(&card)!=noErr){ Say("card NOT FOUND"); goto finish; }
     Say("[*] card node properties (driver-ref / driver-ptr lock the claim):");
@@ -334,6 +390,19 @@ int main(void)
               PCat(L, (H->subBlockReqs || H->unalignedReqs)
                       ? "   *** SOMETHING ASKS FOR PARTIAL BLOCKS -- this was the silent-garbage path ***"
                       : "   (0/0 = nothing ever asked; that defect was never reached)"); Out(L);
+              /* ★★★★★ v116: WHICH GUARD SAID NO. Nine paths in disk_io return an error and "a disk
+               * error occurred" tells them apart from none of them. This line is the answer. */
+              if (H->ver >= 116) {
+                  L[0]=0; PCat(L,"    *** LAST REJECTION: "); PCat(L,sil_rej_name(H->rejReason));
+                  Out(L);
+                  L[0]=0; PCat(L,"        code="); PCatDec(L,(long)H->rejReason);
+                  PCat(L,"  total refusals="); PCatDec(L,(long)H->rejCount);
+                  PCat(L,"  at lba="); PCatDec(L,(long)H->rejLba);
+                  PCat(L," nblk="); PCatDec(L,(long)H->rejNblk);
+                  PCat(L,"  "); PCat(L, H->rejWasWrite ? "WRITE" : "read"); Out(L);
+                  L[0]=0; PCat(L,"    deferred task: queued="); PCatDec(L,(long)H->deferQueued);
+                  PCat(L,"  slot-busy drops="); PCatDec(L,(long)H->deferBusyDrops); Out(L);
+              }
               L[0]=0; PCat(L,"    last op: lba="); PCatDec(L,(long)H->lastLba);
               PCat(L," nblk="); PCatDec(L,(long)H->lastNblk);
               PCat(L,"  "); PCat(L, H->lastWasWrite ? "WRITE" : "read");
