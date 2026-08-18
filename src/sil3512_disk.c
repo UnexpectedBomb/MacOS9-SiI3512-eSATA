@@ -738,7 +738,28 @@ int gDmaBroken  = 0;                    /* v94: latched after 3 short transfers 
  * its own fallback instead of the DMA engine and drew the wrong conclusion from it. A test of
  * mechanism X must not silently route around X. */
 int gPioNoFallback = 0;
-int gSilUsePio     = 1;   /* v97: PIO is the DEFAULT path both ways -- see the note in sil3512.h */
+/* ★★★★★ v129 -- THE HYBRID GATE. DMA IS NOW THE DEFAULT, BUT ONLY WHERE IT IS PROVEN.
+ * v128 swept single-chunk DMA under UDMA against a byte-compare oracle and found a hard, clean edge:
+ *   8/16/24/32/48/64/96 sectors  -> 6/6, content MATCHES PIO, zero wedges, zero fallbacks, ~18 MB/s
+ *   128 sectors (65536 B)        -> 0/6, wedges+1 shorts+1
+ * The 128 failure is the 16-bit PRD length field, not a hardware wall: one entry can express at most
+ * 65535 bytes (0 conventionally meaning 64 KB, which this engine evidently does not honour). We simply
+ * never ask for it.
+ * ⚠ AND MULTI-CHUNK DMA STILL WEDGES. v127 proved that separately: with the cap at 24, a 128-block
+ * request became six back-to-back chunks and wedged at lba 270400 (wedgeResets=1). Single-chunk at 24
+ * is 6/6 clean, so the fault is in the chunk-to-chunk TRANSITION, not in transfer size. Until that is
+ * fixed, a request may use DMA only if it fits ENTIRELY in one chunk.
+ * ⇒ THE RULE: DMA when nblocks <= kSilDmaMaxReq, PIO otherwise. PIO has never truncated at any size
+ * (the v97 ladder passed 1..128 blocks) so the large-request path keeps the fully proven transport,
+ * and the common case -- File Manager requests well under 48 KB -- gets ~9x the throughput.
+ * gSilUsePio remains the master override: set it to 1 and everything goes PIO exactly as v97-v128. */
+int gSilUsePio     = 0;   /* v129: DMA is the default, bounded by the gate below (v97-v128: was 1) */
+#define kSilDmaMaxReq  96UL   /* v128-measured single-chunk ceiling, in 512-byte blocks (48 KB) */
+/* Per-request decision, computed once at the top of disk_rw. The driver is synchronous -- one command
+ * at a time, the invariant the shared staging buffer already relies on -- so a single static is safe
+ * here, and it keeps the gate in ONE place instead of scattered size tests. */
+static int gPioThisReq = 1;
+static UInt32 gDmaReqs = 0, gPioReqs = 0;   /* census, reported at the end of the scan */
 /* v97: circuit-breaker + mount visibility. The mount has hung twice with ZERO instrumentation of its
  * own; these are memory-only counters (no File Manager) so they are safe at any level, and the probe
  * prints them after PBMountVol returns. */
@@ -848,6 +869,10 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     if (!gStageP) { gStageP = sil_stage_buf(); gStageN = sil_stage_bytes() / 512UL; }
     if (!gStageP) return 0;                       /* v88: no staging buffer, no DMA */
     bchunk = gStageN;
+    /* v129: the hybrid gate. Decided per REQUEST, before the chunk loop, because a DMA request that
+     * needs more than one chunk is exactly what v127 proved wedges. */
+    gPioThisReq = (gSilUsePio || nblocks > kSilDmaMaxReq) ? 1 : 0;
+    if (gPioThisReq) gPioReqs++; else gDmaReqs++;
     /* ★★★★★ v96: the measured hardware ceiling. See gSilMaxSect in sil3512.h -- the SATA link
      * outruns this card's drain to a shared 33 MHz PCI bus, so a command longer than the card's
      * bus-hold budget overruns the FIFO and truncates. Capping the COMMAND lets the FIFO drain
@@ -858,7 +883,7 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
      * very path that carries every transfer now. PIO has never truncated at any size: the v97 ladder
      * passed 1, 8, 16, 32, 33, 40, 64 and 128 blocks through it. Let PIO use the whole staging
      * buffer; the cap applies only when DMA is actually doing the transfer. */
-    if (!gSilUsePio && gSilMaxSect && chunk > gSilMaxSect) chunk = gSilMaxSect;
+    if (!gPioThisReq && gSilMaxSect && chunk > gSilMaxSect) chunk = gSilMaxSect;
     gIoStage = 1;                /* v67: entered disk_rw */
 #if SIL_DIAG_PAGEPROBE
     /* DIAGNOSTIC build ONLY: probe the BAR mapping + SCR link, then at mount time (gLogQuiet==1)
@@ -921,7 +946,7 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
          * We always returned an error rather than claiming success, so the File Manager was never lied
          * to, but an inconsistent volume plus an I/O error is not a shipping state, and it is a live
          * candidate for v74's Disk First Aid verdict after the user copied files across. */
-        if ((gSilUsePio || gDmaBroken) && !gPioNoFallback) {
+        if ((gPioThisReq || gDmaBroken) && !gPioNoFallback) {
             int pok;
             if (isWrite) pok = sil_ata_write_pio(&gSil, port, lba, (UInt16)n, gStageP);
             else         pok = sil_ata_read_pio (&gSil, port, lba, (UInt16)n, gStageP);
@@ -947,7 +972,7 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
                 lba += n; buf += bytes; nblocks -= n;
                 continue;
             }
-            if (gSilUsePio) { sil_dma_complete(ck, bytes); return 0; }   /* never escalate to DMA */
+            if (gPioThisReq) { sil_dma_complete(ck, bytes); return 0; }  /* never escalate to DMA */
         }
         if (!sil_ata_rw_dma(&gSil, port, lba, (UInt16)n, prd, isWrite)) {
             if (!isWrite && !gPioNoFallback
@@ -1463,10 +1488,16 @@ OSStatus sil_disk_scan_and_add(short refNum)
      * path -- so it is set for faithfulness and for whenever DMA is re-enabled, not because the
      * mount depends on it today.) */
     if (!SIL_SELFTEST && gNDrives > 0) {
-        gSilMaxSect = 24;
+        /* ★★★★★ v129 -- THE CAP MUST BE >= THE HYBRID GATE, OR THE GATE DEFEATS ITSELF. With DMA now
+         * the default, leaving this at the v96-era 24 would split a 32-sector request into 24+8 --
+         * two chunks -- and multi-chunk DMA is precisely what v127 proved wedges. 96 is the v128
+         * measured single-chunk ceiling, so every request the gate admits (<= 96 blocks) stays ONE
+         * chunk. Change these two numbers together or not at all. */
+        gSilMaxSect = kSilDmaMaxReq;
         (void)sil_pci_set_latency(16);
         sil_program_port_cfg(&gSil, gDrives[0].port);
-        D1S("*** shipping config applied without the sweep: cap=24 sectors, latency=16 ***");
+        D1S("*** shipping config applied without the sweep: cap=96 sectors, latency=16 ***");
+        D1S("*** v129 HYBRID: DMA for requests <= 96 blocks (48 KB), PIO above ***");
     }
     D1S("--- v87 SIZE LADDER (multi-chunk discriminator; bounce=32 blk) ---");
         if (!SIL_SELFTEST) D1S("  (skipped -- shipping build, SIL_SELFTEST=0)");
@@ -1713,8 +1744,8 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 if (dmaB) DisposePtr(dmaB);
                 if (refB) DisposePtr(refB);
                 /* ⚠ restore the shipping path, unconditionally, before anything mounts */
-                gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
-                gSilMaxSect = 24;
+                gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
+                gSilMaxSect = kSilDmaMaxReq;
                 sil_program_port_cfg(&gSil, p);
                 D1S("  (shipping PIO path + cap 24 restored -- this build only measures)");
             }
@@ -1857,6 +1888,12 @@ OSStatus sil_disk_scan_and_add(short refNum)
       PApp(L,"  dmaShorts="); PAppN(L,(long)gSil.dmaShorts);
       PApp(L,"  pioFallbacks="); PAppN(L,(long)gSil.pioFallbacks);
       PApp(L,"  dmaBroken="); PAppN(L,(long)gDmaBroken); DWriteRaw(L); }
+    /* v129: how the hybrid gate actually split the traffic. If dmaReqs is ~0 the gate is admitting
+     * nothing and the speedup is imaginary; if wedgeResets is nonzero it is admitting too much. */
+    { Str255 L; L[0]=0; PApp(L,"v129 hybrid census: dmaReqs="); PAppN(L,(long)gDmaReqs);
+      PApp(L,"  pioReqs="); PAppN(L,(long)gPioReqs);
+      PApp(L,"  gate=<="); PAppN(L,(long)kSilDmaMaxReq); PApp(L," blocks");
+      PApp(L,"  cap="); PAppN(L,(long)gSilMaxSect); DWriteRaw(L); }
     D1Global("global block BASELINE (healthy, scan end):");
     { Str255 L; UInt32 off;   /* v77: SATA block baseline (SControl..SIEN..sfis) */
       for (off = 0x100; off < 0x160; off += 0x10) {
