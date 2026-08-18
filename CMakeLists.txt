@@ -35,6 +35,11 @@ add_compile_definitions(SIL_LOG_LEVEL=${SIL_LOG_LEVEL})
 # grey-screened the machine. A =1 build is the usable-if-DFA-less fallback; everything else is identical.
 set(SIL_NO_DEVT 0 CACHE STRING "1 = do not answer DriverGestalt kdgDeviceType (bisect/fallback build)")
 add_compile_definitions(SIL_NO_DEVT=${SIL_NO_DEVT})
+# v126: 0 = shipping (no boot stall; keeps the TEST 1/TEST 2 write interlock), 1 = full dev suite.
+# The suite cost 25-30 s at every kOpen, which the app-less extension turned into a boot stall.
+set(SIL_SELFTEST 0 CACHE STRING "1 = run the full boot-time diagnostic suite (dev builds only)")
+add_compile_definitions(SIL_SELFTEST=${SIL_SELFTEST})
+message(STATUS "SiI3512: SIL_SELFTEST = ${SIL_SELFTEST}")
 message(STATUS "SiI3512: SIL_LOG_LEVEL = ${SIL_LOG_LEVEL}")
 # NOTE: no PAINT axis yet -- this driver has no framebuffer watchdog. When the USB2 screen painter
 # is ported over (a log cannot be written by the thing whose death it reports), add SIL_PAINT here

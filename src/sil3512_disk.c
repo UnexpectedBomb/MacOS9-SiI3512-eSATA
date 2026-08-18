@@ -62,6 +62,24 @@ static void DLogOpen(void)
  * survive the shipping level-0 configuration ("expected banner, or the run is void"). Everything
  * else routes through the gated wrappers, so at level 0 the FSWrite/FlushVol calls -- the ~190 ms
  * per line that held USB2's Finder thread for 30 seconds -- are simply not in the binary. */
+/* ★★★★★ v126 -- SIL_SELFTEST: THE BOOT-TIME DIAGNOSTIC SUITE IS NOT A SHIPPING FEATURE.
+ * The app-less extension made this visible for the first time. Every kOpen ran the config-discovery
+ * sweep, the size ladder and a 48 MB two-pass soak, and with the extension mounting at BOOT that
+ * became a 25-30 second stall with the Keychain dialog on screen -- measured, from the run 3 log:
+ * pass 1 11968 ms + pass 2 11963 ms = 23.9 s of soak alone. This is precisely the symptom class the
+ * sister project's release notes were written to retire ("could hold the Finder's thread for 30
+ * seconds at a stretch"), and it was ours both times.
+ * ⚠ THE SUITE CANNOT SIMPLY BE DELETED. TEST 1 (wide positioning) and TEST 2 (the PIO write path) are
+ * the INTERLOCK that sets gSilWriteEnabled -- drop them and the volume silently mounts READ-ONLY.
+ * So the split is by PURPOSE, not by cost:
+ *   SIL_SELFTEST=0 (ship)  skip the discovery sweep + size ladder + soak; APPLY the config the sweep
+ *                          would have found (cap 24 / latency 16); KEEP TEST 1 + TEST 2.
+ *   SIL_SELFTEST=1 (dev)   everything, exactly as v98-v125 ran it. Keep this path working: it is how
+ *                          every timing/DMA question in this project has ever been answered. */
+#ifndef SIL_SELFTEST
+#define SIL_SELFTEST 0
+#endif
+
 #ifndef SIL_LOG_LEVEL
 #define SIL_LOG_LEVEL 2
 #endif
@@ -1218,7 +1236,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
      * The oracle: read the volume's MDB (partStart+2) by single-block DMA -- the one path with a
      * clean bill of health at every size -- and check for HFS 'BD'; then read the same block by PIO
      * and compare all 512 bytes. Two independent paths agreeing on a known signature is proof. */
-    if (big) {
+    if (SIL_SELFTEST && big) {
         int port = gDrives[0].port;
         Ptr mdbD = NewPtrSysClear(512), mdbP = NewPtrSysClear(512);
         D1S("--- v95 CONTENT ORACLE (MDB at partStart+2, DMA vs PIO, 512 bytes) ---");
@@ -1373,8 +1391,23 @@ OSStatus sil_disk_scan_and_add(short refNum)
             gPioNoFallback = 0;      /* the mount may use the fallback -- it is correct now */
         }
     }
+    /* ★★★★★ v126 -- WITH THE SWEEP SKIPPED, APPLY ITS ANSWER EXPLICITLY. The sweep did not merely
+     * measure; it SET the shipping configuration on its way out (gSilMaxSect = bestCap and
+     * sil_pci_set_latency(bestLat)). Skipping it without this would leave gSilMaxSect at its static
+     * default of 8 and the latency timer at whatever Open Firmware left. The values are the ones the
+     * v96 sweep converged on across two runs and logged as "SHIPPING CONFIG: cap=24, latency=16".
+     * (The cap is a DMA-only ceiling -- disk_rw applies it under !gSilUsePio, and PIO is the shipping
+     * path -- so it is set for faithfulness and for whenever DMA is re-enabled, not because the
+     * mount depends on it today.) */
+    if (!SIL_SELFTEST && gNDrives > 0) {
+        gSilMaxSect = 24;
+        (void)sil_pci_set_latency(16);
+        sil_program_port_cfg(&gSil, gDrives[0].port);
+        D1S("*** shipping config applied without the sweep: cap=24 sectors, latency=16 ***");
+    }
     D1S("--- v87 SIZE LADDER (multi-chunk discriminator; bounce=32 blk) ---");
-        if (!big) D1S("  (scratch alloc failed -- ladder skipped)");
+        if (!SIL_SELFTEST) D1S("  (skipped -- shipping build, SIL_SELFTEST=0)");
+        else if (!big) D1S("  (scratch alloc failed -- ladder skipped)");
         else {
             for (t = 0; t < (int)(sizeof(ladder)/sizeof(ladder[0])) && okAll; t++) {
                 UInt32 n = ladder[t];
@@ -1554,9 +1587,10 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 const UInt32 kSoakMB = 24UL;
                 UInt32 blocksTotal = kSoakMB * 2048UL;          /* MB -> 512-byte blocks */
                 UInt32 startBlk = ps + 1024UL;
-                Ptr sbuf = NewPtrSysClear(65536UL);
+                Ptr sbuf = SIL_SELFTEST ? NewPtrSysClear(65536UL) : NULL;
                 D1S("--- v105 SUSTAINED-READ SOAK (2 passes, checksum compared) ---");
-                if (!sbuf) D1S("  (alloc failed -- soak skipped)");
+                if (!SIL_SELFTEST) D1S("  (skipped -- shipping build; 24 s of boot stall lived here)");
+                else if (!sbuf) D1S("  (alloc failed -- soak skipped)");
                 else if (startBlk + blocksTotal >= gDrives[0].partCount)
                     D1S("  (partition too small for the soak -- skipped)");
                 else {
