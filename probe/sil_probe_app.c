@@ -233,6 +233,25 @@ int main(void)
               PCat(L,"  blocks-ok="); PCatDec(L,(long)H0->ioBlocks);
               PCat(L,"  execLevelMax="); PCatDec(L,(long)H0->execLevelMax);
               PCat(L,"  nonTaskOps="); PCatDec(L,(long)H0->nonTaskOps); Out(L);
+              /* ★★★★★ v120 -- SHOUT IF THE RESIDENT DRIVER IS NOT THE ONE THIS APP CARRIES.
+               * The v96 stale-instance guard refuses to install over a resident driver, which is right
+               * (two bus masters on one controller hung v95) -- but it means launching a NEW build
+               * without rebooting SILENTLY TESTS THE OLD DRIVER. That just cost a full round: the app
+               * banner said v119, the resident driver was v118, "SECOND LAUNCH DETECTED" fired, v119's
+               * code never ran, and the same rejection was reported as though the fix had failed.
+               * A guard that quietly substitutes a different binary than the one you launched is a trap.
+               * Now it says so, in the first thing printed. */
+              if (H0->ver != (UInt32)SIL_DRIVER_VERNUM) {
+                  Str255 M;
+                  Say("");
+                  Say("    *** VERSION MISMATCH -- YOU ARE NOT TESTING THIS BUILD ***");
+                  M[0]=0; PCat(M,"    the RESIDENT driver is v"); PCatDec(M,(long)H0->ver);
+                  PCat(M," but this app carries v"); PCatDec(M,(long)SIL_DRIVER_VERNUM);
+                  PCat(M,"."); Out(M);
+                  Say("    This app will NOT install over a resident instance, so everything below");
+                  Say("    describes the OLD driver. REBOOT, then run this app ONCE.");
+                  Say("");
+              }
               if (H0->ver >= 116) {
                   L[0]=0; PCat(L,"    *** LAST REJECTION: "); PCat(L,sil_rej_name(H0->rejReason));
                   Out(L);

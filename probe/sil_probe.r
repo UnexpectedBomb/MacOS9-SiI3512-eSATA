@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "119.0", "119.0 SiI3512: the 8-block cap no longer refuses work inside the deferred task"
+    "120.0", "120.0 SiI3512: deferred-task cap fix + loud warning if the resident driver is a different build"
 };
