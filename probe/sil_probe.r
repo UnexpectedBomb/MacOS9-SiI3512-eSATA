@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "111.0", "111.0 SiI3512: answer DriverGestalt devt/intf/wide + refuse the CD-claiming Controls 104/125"
+    "112.0", "112.0 SiI3512: the user colour icon via kdgMediaIconSuite (32-bit icns)"
 };

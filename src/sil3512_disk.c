@@ -26,6 +26,7 @@
 #include <TextUtils.h>      /* NumToString */
 #include <Script.h>         /* smSystemScript */
 #include "sil3512.h"
+#include "sil3512_icns_blob.h"   /* v112: the user's colour icon, returned via kdgMediaIconSuite */
 
 /* v57 (2026-07-09): the mount vehicle is now the faceless Startup-Items app
  * (probe/../startup/sil_startup_app.c), which owns PBMountVol post-settle. The
@@ -1779,6 +1780,21 @@ OSStatus sil_disk_status(void *pbv)
          * without it "the FM uses the 32-bit ioPosOffset, which wraps past 4GB -> writes to wrong
          * blocks -> the silent corruption". A boolean response, fully filled. */
         if (sel == kdgWide)       { dg->driverGestaltResponse = 1;           return noErr; }
+        /* ★★★★ v112 -- THE COLOUR ICON, AT LAST, VIA THE PATH THAT ACTUALLY CARRIES ONE.
+         * The user's own observation ("its icon is the 1-bit version rather than the 32-bit version")
+         * was precisely right, and the cause was structural: v75 wired their artwork into the old
+         * kDriveIcon/kMediaIcon Control (csCode 21/22), whose response is a 256-byte ICN# plus a Pascal
+         * location string -- 1-bit BY DEFINITION, no colour anywhere in it. Modern Mac OS asks through
+         * these two DriverGestalt selectors instead ("formerly csCode 22 / csCode 21") and wants an
+         * IconFamily. We declined, so the Finder fell back to the 1-bit ICN#.
+         * The response is a fully-filled POINTER to static driver data that is resident for the life of
+         * the driver, so it does not hit the "half-filled pointer response = crash" trap that the
+         * device-type gate note above warns about. Control 21/22 stays as the fallback for callers that
+         * still use it (Disk First Aid renders its location line from that one). */
+        if (sel == kdgMediaIconSuite || sel == kdgPhysDriveIconSuite) {
+            dg->driverGestaltResponse = (UInt32)(unsigned long)gESataIcns;
+            return noErr;
+        }
         /* ★★★ v71 (USB2 b14, hardware-validated): ANSWER kdgFlush ('flus') honestly. Disk First Aid
          * asks it up to three times per drive per run BEFORE listing a volume, and a statusErr is why
          * USB2's volumes listed late or not at all. We keep NO software write-cache (our DMA path is
