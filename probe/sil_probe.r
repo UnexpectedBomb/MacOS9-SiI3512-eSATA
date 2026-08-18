@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "114.0", "114.0 SiI3512: interrupt-level requests SERVED with a 10ms budget; no Delay() below task level"
+    "115.0", "115.0 SiI3512: DEFERRED TASK completion -- interrupt-level writes run with interrupts ENABLED"
 };

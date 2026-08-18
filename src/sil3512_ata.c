@@ -45,7 +45,11 @@ UInt32 gTfSite = 0;
  * sooner and returns an honest error. Task level keeps the full 600 ms. */
 #define SIL_TF_WAIT_INT_MS  10UL
 UInt32 gSilIntLevel = 0;           /* set per-op by disk_io from CurrentExecutionLevel() */
-#define TF_WAIT_MS  (gSilIntLevel ? SIL_TF_WAIT_INT_MS : SIL_TF_WAIT_MS)
+/* v115: 0 = task level (600 ms), 1 = hardware interrupt (10 ms -- must not block the VBL),
+ * 2 = DEFERRED TASK, where interrupts are ENABLED, so a real transfer is affordable (100 ms). */
+#define SIL_TF_WAIT_DEF_MS  100UL
+#define TF_WAIT_MS  (gSilIntLevel == 0 ? SIL_TF_WAIT_MS \
+                   : gSilIntLevel == 2 ? SIL_TF_WAIT_DEF_MS : SIL_TF_WAIT_INT_MS)
 
 /* taskfile byte access relative to a port's tf base.
  * ★ v81: prefer the I/O-space window (BAR0/BAR2, sc->ioTF) over the BAR5 memory window. Every

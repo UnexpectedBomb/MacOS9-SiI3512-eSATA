@@ -152,6 +152,11 @@ extern void     sil_disk_logcmd(unsigned long code, unsigned long kind);  /* v31
  * IOCommandID is a pointer, so our opaque void* typedef is ABI-compatible. */
 extern short IOCommandIsComplete(IOCommandID theID, short theResult);
 
+/* v115: the deferred-completion handshake. Defined in sil3512_os.c / sil3512_disk.c. */
+extern unsigned long gSilDeferred;      /* disk_io queued the request; do not complete it here */
+extern void         *gSilCurCmdID;      /* this command's ID, for the deferred task to complete   */
+extern unsigned long gSilCurKind;       /* IOCommandKind: only async may be deferred              */
+
 /*
  * Native-driver dispatch + completion contract.
  *
@@ -178,6 +183,13 @@ OSStatus DoDriverIO(AddressSpaceID spaceID, IOCommandID cmdID,
     OSStatus err;
     (void)spaceID;
     sil_disk_logcmd((unsigned long)code, (unsigned long)kind);   /* v31: trace every command */
+    /* ★ v115: publish this command's identity so disk_io can hand it to the Deferred Task. The
+     * deferred path needs the cmdID to complete with, and the KIND to know whether deferring is even
+     * legal (async only -- a sync caller is blocked waiting on us). Cleared per command; gInIo already
+     * guarantees only one File-Manager request is in flight at a time. */
+    gSilCurCmdID = (void *)cmdID;
+    gSilCurKind  = (unsigned long)kind;
+    gSilDeferred = 0;
     switch (code) {
         case kInitializeCommand: err = sil_os_init_stash((void *)contents); break;  /* v69: stash only (boot-safe) */
         /* v69: kOpen does the deferred bring-up + AddDrive (post-boot, app-triggered via
@@ -198,6 +210,9 @@ OSStatus DoDriverIO(AddressSpaceID spaceID, IOCommandID cmdID,
         default:                 err = paramErr; break;
     }
 
+    /* ★★★★★ v115: if disk_io queued this request to the Deferred Task, the completion belongs to that
+     * task -- calling IOCommandIsComplete here as well would complete the command TWICE. */
+    if (gSilDeferred) { gSilDeferred = 0; return noErr; }
     if (kind & kImmediateIOCommandKind)
         return err;                                  /* immediate: return completes it */
     return (OSStatus)IOCommandIsComplete(cmdID, (short)err);  /* sync/async: signal FM */

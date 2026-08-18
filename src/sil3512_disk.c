@@ -672,6 +672,9 @@ int gSilUsePio     = 1;   /* v97: PIO is the DEFAULT path both ways -- see the n
 #define kSilMaxConsecFail 8
 #define kSilIntLevelMaxBlk 8      /* v114: ~2 ms of blocked interrupts at the measured 1.9 MB/s */
 static UInt32 gIntTooBig = 0;
+/* v115: set by DoDriverIO before each dispatch so the deferred path knows what to complete. */
+void         *gSilCurCmdID = 0;
+unsigned long gSilCurKind  = 0;
 static UInt32 gConsecFail = 0, gIoOps = 0, gIoBytes = 0;
 /* ★★★★★ v98 -- MAKE THE MOUNT OBSERVABLE. Three consecutive runs "hung" at PBMountVol and produced
  * NOT ONE LINE of evidence about it, because disk_io's per-op logging goes through DWrite, which is
@@ -1583,8 +1586,26 @@ static OSStatus disk_io(void *pbv, int isWrite)
       /* ⚠ The SIZE cap lives further down, immediately after nblk is computed. Putting it here would
        * read nblk BEFORE ITS OWN ASSIGNMENT -- which is precisely the v97 defect that made the pre-op
        * crash stash record uninitialised stack for ten builds. Once is enough. */
-      gSilIntLevel = (lvl != 0) ? 1UL : 0UL;
-      if (lvl != 0) gHealth.nonTaskOps++; }
+      if (gSilInDeferred) {
+          /* already running inside the deferred task: serve inline, level 2 budget, no recovery */
+          gSilIntLevel = 2UL;
+      } else if (lvl != 0) {
+          gHealth.nonTaskOps++;
+          /* ★★★★★ v115 -- DEFER IT. Asynchronous requests that arrive below task level go to a
+           * Deferred Task, which runs after interrupt handling WITH INTERRUPTS ENABLED -- the context
+           * a polled PIO transfer actually needs. We return without completing; the task completes via
+           * IOCommandIsComplete. ⚠ SYNC requests must NOT be deferred: the caller is blocked waiting
+           * for us and deferring would deadlock, so those keep v114's bounded-inline treatment. */
+          if ((gSilCurKind & 0x00000002UL) /* kAsynchronousIOCommandKind */
+              && sil_defer_request(pbv, isWrite, gSilCurCmdID)) {
+              gSilDeferred = 1;
+              gInIo--;
+              return noErr;          /* completion comes from the deferred task */
+          }
+          gSilIntLevel = 1UL;        /* sync, or the defer slot was busy: bounded inline */
+      } else {
+          gSilIntLevel = 0UL;
+      } }
     /* ★ v97: compute lba/nblk BEFORE stashing them. They were read one line above their own
      * assignment, so the pre-op stash -- the crash-forensics capture whose whole purpose is to say
      * which operation was in flight -- has been recording UNINITIALISED STACK for ten builds. The
@@ -1824,7 +1845,14 @@ OSStatus sil_disk_status(void *pbv)
          * ⚠ SAFETY RULE, also from that driver: only ever answer selectors we can FULLY fill. Returning
          * noErr for a selector whose response is a POINTER or HANDLE and leaving it unset was the
          * original "DriverGestalt crash". Every response below is a scalar, fully written. */
+        /* ★ v115: SIL_NO_DEVT builds this answer OUT, as a one-variable bisect. Answering 'devt' is what
+         * fixed the Disk First Aid launch crash and stopped the CD plugin claiming us -- but it is also
+         * what made the OS treat this volume as a cached fixed disk, which is where the interrupt-level
+         * writes (and the grey screen) came from. Building it out isolates that single cause and yields a
+         * usable-if-DFA-less fallback. Everything else in the build is identical. */
+#if !SIL_NO_DEVT
         if (sel == kdgDeviceType) { dg->driverGestaltResponse = kdgDiskType; return noErr; }
+#endif
         if (sel == kdgInterface)  { dg->driverGestaltResponse = kdgATAIntf;  return noErr; }
         /* ★ kdgWide: we support 64-bit positioning and it is PROVEN -- v99's self-test checked pb_block
          * at 2 GiB / 2.4 GiB / 4 GiB, and the ring has recorded wide reads AND writes landing correctly

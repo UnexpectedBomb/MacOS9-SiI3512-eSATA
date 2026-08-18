@@ -107,6 +107,64 @@ UInt32 sil_exec_level(void)
     return (UInt32)CurrentExecutionLevel();
 }
 
+/* ★★★★★ v115 -- THE DEFERRED TASK: the documented Mac OS answer to "I was called at interrupt level
+ * and the work I must do cannot be done here."
+ * v113 MEASURED execution level 6 (kHardwareInterruptLevel) on a File Manager write. A polled PIO
+ * driver cannot serve that: PIO needs the CPU to move every word, and doing it with interrupts blocked
+ * stops the VBL, freezes the cursor, faults nothing and never reaches MacsBug -- the grey screen. v113
+ * refused those requests (disk error) and v114 served only tiny ones (still a disk error above 8
+ * blocks). Both were patches on an architectural mismatch.
+ * DTInstall is the fix. A deferred task runs AFTER interrupt handling completes, WITH INTERRUPTS
+ * ENABLED, which is exactly the context a polled transfer needs. So at interrupt level we stash the
+ * request, install the task, and return WITHOUT completing; the task performs the transfer and calls
+ * IOCommandIsComplete(cmdID, result), which sil3512_driver.c's epilogue already implements.
+ * ⚠ ONLY ASYNCHRONOUS COMMANDS MAY BE DEFERRED. A synchronous caller is blocked waiting for us, so
+ * deferring one would deadlock. Sync requests at interrupt level keep v114's bounded-inline treatment.
+ * ⚠ THE UPP IS BUILT AT BRING-UP, NEVER AT INTERRUPT LEVEL -- NewDeferredTaskUPP allocates, and
+ * allocating below task level is its own landmine.
+ * ⚠ Delay() is STILL illegal at deferred-task time, so the recovery paths stay blocked there too
+ * (gSilIntLevel == 2 keeps them off while granting a longer wait budget than interrupt level). */
+static DeferredTask     gDT;
+static DeferredTaskUPP  gDTUPP  = 0;
+static void            *gDTCmdID = 0;
+static void            *gDTPb    = 0;
+static int              gDTIsWrite = 0;
+static UInt8            gDTBusy  = 0;
+UInt32                  gSilInDeferred = 0;   /* 1 while the deferred task is running the transfer */
+UInt32                  gSilDeferred   = 0;   /* set when we queued: suppresses the dispatch epilogue */
+UInt32                  gSilDeferQueued = 0, gSilDeferBusyDrops = 0;   /* counters for the health block */
+
+/* IOCommandIsComplete is already prototyped by <DriverServices.h>; do not redeclare it. */
+
+static pascal void sil_dt_proc(long dtParam)
+{
+    OSStatus err;
+    (void)dtParam;
+    gSilInDeferred = 1;
+    gSilIntLevel   = 2;              /* longer budget than interrupt level, recovery still forbidden */
+    err = gDTIsWrite ? sil_disk_write(gDTPb) : sil_disk_read(gDTPb);
+    gSilIntLevel   = 0;
+    gSilInDeferred = 0;
+    (void)IOCommandIsComplete((IOCommandID)gDTCmdID, (OSErr)err);
+    gDTBusy = 0;
+}
+
+void sil_defer_init(void)
+{
+    if (gDTUPP == 0) gDTUPP = NewDeferredTaskUPP(sil_dt_proc);
+}
+
+int sil_defer_request(void *pb, int isWrite, void *cmdID)
+{
+    if (gDTUPP == 0 || gDTBusy) { gSilDeferBusyDrops++; return 0; }
+    gDTCmdID = cmdID; gDTPb = pb; gDTIsWrite = isWrite; gDTBusy = 1;
+    gDT.qLink = 0; gDT.qType = dtQType; gDT.dtFlags = 0;
+    gDT.dtAddr = gDTUPP; gDT.dtParam = 0; gDT.dtReserved = 0;
+    if (DTInstall(&gDT) != noErr) { gDTBusy = 0; gSilDeferBusyDrops++; return 0; }
+    gSilDeferQueued++;
+    return 1;
+}
+
 UInt32 sil_usec_now(void)
 {
     UnsignedWide t;
@@ -521,6 +579,7 @@ OSStatus sil_bringup(void *nodeArg)
      * captured; a real mode value is always <= 0x3F, and gSil is zero-initialized (0 would have
      * read as a legitimately-captured PIO0 mode and silently lost the baseline). */
     gSil.xferAsFound = 0xFF;
+    sil_defer_init();          /* v115: build the deferred-task UPP HERE, never at interrupt level */
     gSil.inited = 1;
     return noErr;
 }

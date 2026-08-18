@@ -28,6 +28,13 @@ project(SiI3512SATA C)
 # landed, and USB2 lost a run to exactly that being invisible. Release builds pass 0.
 set(SIL_LOG_LEVEL 1 CACHE STRING "0=banner only (ship), 1=!! findings + mount outcomes, 2=full trace")
 add_compile_definitions(SIL_LOG_LEVEL=${SIL_LOG_LEVEL})
+
+# ★ v115: SIL_NO_DEVT=1 builds the DriverGestalt 'devt' (kdgDeviceType) answer OUT. One-variable bisect:
+# answering it fixed the Disk First Aid launch crash and stopped the CD plugin claiming our volume, but it
+# is also what made the OS treat us as a CACHED fixed disk -- the source of the interrupt-level writes that
+# grey-screened the machine. A =1 build is the usable-if-DFA-less fallback; everything else is identical.
+set(SIL_NO_DEVT 0 CACHE STRING "1 = do not answer DriverGestalt kdgDeviceType (bisect/fallback build)")
+add_compile_definitions(SIL_NO_DEVT=${SIL_NO_DEVT})
 message(STATUS "SiI3512: SIL_LOG_LEVEL = ${SIL_LOG_LEVEL}")
 # NOTE: no PAINT axis yet -- this driver has no framebuffer watchdog. When the USB2 screen painter
 # is ported over (a log cannot be written by the thing whose death it reports), add SIL_PAINT here
