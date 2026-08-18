@@ -56,6 +56,9 @@ typedef struct {
     UInt32 ioOps, ioBlocks, writeEnabled, usePio, maxSect;
     UInt32 lastLba, lastNblk, lastWasWrite, lastUsec;
     UInt32 subBlockReqs, unalignedReqs;   /* v106 */
+    UInt32 csCount;                       /* v109 */
+    UInt32 lastCsKind[8];
+    UInt32 lastCsP0[8];
 } SilHealthMirror;
 
 /* ★ v90: THE VERSION NOW COMES FROM ONE PLACE FOR THE WHOLE PROJECT -- SIL_DRIVER_VER in
@@ -315,6 +318,22 @@ int main(void)
               PCat(L," nblk="); PCatDec(L,(long)H->lastNblk);
               PCat(L,"  "); PCat(L, H->lastWasWrite ? "WRITE" : "read");
               PCat(L,"  usec="); PCatDec(L,(long)H->lastUsec); Out(L);
+              /* ★ v109: the last 8 Status/Control calls, newest last. Disk First Aid crashes while
+               * ENUMERATING drives at launch, so whatever csCode sits at the end of this list is what
+               * we answered immediately before it died -- and our Control says noErr to everything. */
+              { unsigned long k, n = H->csCount, first = (n > 8UL) ? (n - 8UL) : 0;
+                Str255 M;
+                M[0]=0; PCat(M,"    last Status/Control calls (total ");
+                PCatDec(M,(long)n); PCat(M,"), oldest first:"); Out(M);
+                for (k = first; k < n; k++) {
+                    unsigned long idx = k & 7UL;
+                    unsigned long kc = H->lastCsKind[idx];
+                    M[0]=0; PCat(M,"      ");
+                    PCat(M, ((kc >> 16) == 1UL) ? "Status " : "Control");
+                    PCat(M,"  csCode="); PCatDec(M,(long)(kc & 0xFFFFUL));
+                    PCat(M,"   csParam[0..1]=0x"); PCatHex(M,H->lastCsP0[idx],8); Out(M);
+                }
+                if (n == 0) Say("      (none)"); }
               Say(""); }
           } else Say("    Gestalt('Si3H') absent (driver older than v104).");
         }

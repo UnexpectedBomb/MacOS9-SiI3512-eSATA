@@ -204,6 +204,22 @@ typedef struct {
     UInt32 ioOps, ioBlocks, writeEnabled, usePio, maxSect;
     UInt32 lastLba, lastNblk, lastWasWrite, lastUsec;
     UInt32 subBlockReqs, unalignedReqs;   /* v106: did anything actually ask for a partial block? */
+    /* ★★★★★ v109 -- THE LAST 8 STATUS/CONTROL CALLS, IN A FIXED-SIZE BLOCK.
+     * Disk First Aid now crashes on LAUNCH, before Verify, before it reads a single byte of our
+     * volume -- so the data path is not involved. What DFA does at launch is enumerate the drive queue
+     * and QUERY EVERY DRIVER: Status and Control calls, including the drive icon and the "where"
+     * string it renders under each volume. And our Control answers noErr to EVERYTHING by default,
+     * which is the same defect as the sub-block read one layer up: we claim to have answered while
+     * leaving csParam untouched, so the caller reads its own uninitialised parameter block as our
+     * reply. The ring already records every csCode -- but digging a 64-entry circular buffer out of
+     * MacsBug needs the count first and then arithmetic, which is two round trips on a machine that
+     * costs a reboot each time. This is a FIXED-SIZE tail at a known offset: one dm gets it.
+     * ⚠ INSTRUMENT ONLY. Control behaviour is deliberately UNCHANGED -- v44/v45 blanket-declined
+     * Controls and BROKE THE MOUNT, so the csCodes the working path needs must be identified before
+     * anything is hardened. Measure first. */
+    UInt32 csCount;
+    UInt32 lastCsKind[8];      /* (kind << 16) | csCode ; kind 1 = Status, 2 = Control */
+    UInt32 lastCsP0[8];        /* csParam[0..1] as the caller passed them in           */
 } SilHealth;
 static SilHealth gHealth;
 static UInt32 gReentryRefused = 0;
@@ -450,6 +466,11 @@ static void cslog(short kind, ParmBlkPtr pb)   /* kind: 1 = Status, 2 = Control 
     r->p1 = ((long)(unsigned short)pb->cntrlParam.csParam[2] << 16) | (unsigned short)pb->cntrlParam.csParam[3];
     r->usec = 0;                          /* v103: Status/Control calls are not timed */
     gCsLog.count++;
+    /* v109: also into the fixed-size tail in the health block, so ONE MacsBug dm reads it. */
+    { UInt32 i = gHealth.csCount & 7UL;
+      gHealth.lastCsKind[i] = ((UInt32)kind << 16) | (UInt32)(unsigned short)r->csCode;
+      gHealth.lastCsP0[i]   = (UInt32)r->p0;
+      gHealth.csCount++; }
 }
 
 /* v67: kRead-path stage trace. Memory-only (pushes into the Si3L ring the app already dumps),
