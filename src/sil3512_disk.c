@@ -80,6 +80,28 @@ static void DLogOpen(void)
 #define SIL_SELFTEST 0
 #endif
 
+/* ★★★★★ v127 -- SIL_DMA_MEASURE: THE PIO-vs-DMA A/B, WITH AN ORACLE AND A RESTORE.
+ * THE QUESTION: PIO is not slow, it is AT ITS CEILING. v126 measured 2053 KB/s = ~4000 sectors/s
+ * x 256 words = ~1.02M MMIO/s = 0.98 us per access, which IS this project's measured 1.05 us/MMIO
+ * PCI floor. Programmed I/O cannot go faster here, so DMA is the only lever that exists.
+ * THE PRIOR EVIDENCE: DMA already passed on hardware. The v96 matrix logged "cap=24 sect (12288 B):
+ * 6/6 by DMA  content=MATCHES PIO" -- six for six at the very cap the shipping config now uses. And
+ * the v92/v93 short-transfer signature was root-caused to xfer_mode: the FCode leaves the port in
+ * MDMA (as-found 0x22, dev0-mode 2) while we arm the bus-master engine. We now program mode 3
+ * (UDMA) -- v126's log shows "now=0x00000003" -- but gSilUsePio was set to 1 in v97, BEFORE that
+ * fix was trusted, and has never been revisited. This run revisits it.
+ * ⚠ THE FALLBACK IS DISABLED FOR THE DMA PASSES, deliberately. disk_rw silently retries a failed DMA
+ * as PIO, so with it armed a broken DMA path would report a slow SUCCESS and the number would be
+ * meaningless -- the v94 disease exactly ([[feedback_test_content_not_return_codes]]: never ship a
+ * fallback in the same build as the experiment it can rescue). Each pass also reports its fallback
+ * count, so a pass that needed rescuing is visible rather than inferred.
+ * ⚠ AND THE MODE IS RESTORED BEFORE THE MOUNT. This build MEASURES; it does not change the shipping
+ * data path. Turning DMA on for real is a separate, evidence-led decision -- not a side effect of
+ * measuring it. If the machine dies mid-measurement, the next boot is still a stock PIO mount. */
+#ifndef SIL_DMA_MEASURE
+#define SIL_DMA_MEASURE 0
+#endif
+
 #ifndef SIL_LOG_LEVEL
 #define SIL_LOG_LEVEL 2
 #endif
@@ -1587,16 +1609,30 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 const UInt32 kSoakMB = 24UL;
                 UInt32 blocksTotal = kSoakMB * 2048UL;          /* MB -> 512-byte blocks */
                 UInt32 startBlk = ps + 1024UL;
-                Ptr sbuf = SIL_SELFTEST ? NewPtrSysClear(65536UL) : NULL;
+                Ptr sbuf = (SIL_SELFTEST || SIL_DMA_MEASURE) ? NewPtrSysClear(65536UL) : NULL;
                 D1S("--- v105 SUSTAINED-READ SOAK (2 passes, checksum compared) ---");
-                if (!SIL_SELFTEST) D1S("  (skipped -- shipping build; 24 s of boot stall lived here)");
+                if (!SIL_SELFTEST && !SIL_DMA_MEASURE)
+                    D1S("  (skipped -- shipping build; 24 s of boot stall lived here)");
                 else if (!sbuf) D1S("  (alloc failed -- soak skipped)");
                 else if (startBlk + blocksTotal >= gDrives[0].partCount)
                     D1S("  (partition too small for the soak -- skipped)");
                 else {
-                    UInt32 sum[2]; UInt32 pass, t0, el[2]; int failed = 0; UInt32 failLba = 0;
-                    for (pass = 0; pass < 2 && !failed; pass++) {
-                        UInt32 done = 0; sum[pass] = 0;
+                    /* 2 passes normally; 4 in A/B mode = PIO, PIO, DMA, DMA. Two of each so a
+                     * one-off timing artefact cannot be mistaken for a mode difference. */
+                    const int kPasses = SIL_DMA_MEASURE ? 4 : 2;
+                    UInt32 sum[4]; UInt32 pass, t0, el[4], fb[4]; int failed = 0; UInt32 failLba = 0;
+                    int failPass = 0;
+                    for (pass = 0; pass < (UInt32)kPasses && !failed; pass++) {
+                        UInt32 done = 0; UInt32 fb0; sum[pass] = 0;
+                        if (SIL_DMA_MEASURE) {
+                            /* passes 0,1 = PIO with its normal fallback; 2,3 = DMA with the fallback
+                             * DISABLED so a failure is a failure, not a slow rescue. */
+                            gSilUsePio     = (pass < 2) ? 1 : 0;
+                            gPioNoFallback = (pass < 2) ? 0 : 1;
+                            gDmaBroken     = 0;          /* never let pass 2 poison pass 3 */
+                            gSil.dmaShorts = 0;
+                        }
+                        fb0 = gSil.pioFallbacks;
                         t0 = sil_usec_now();
                         while (done < blocksTotal) {
                             UInt32 n = blocksTotal - done; UInt32 i;
@@ -1611,26 +1647,61 @@ OSStatus sil_disk_scan_and_add(short refNum)
                             done += n;
                         }
                         el[pass] = (UInt32)(sil_usec_now() - t0);
+                        fb[pass] = gSil.pioFallbacks - fb0;
+                        if (failed) failPass = (int)pass;
+                    }
+                    /* ⚠ RESTORE THE SHIPPING DATA PATH BEFORE THE MOUNT, unconditionally -- including
+                     * after a failure. The File Manager must never meet a mode this run has just
+                     * proven broken. */
+                    if (SIL_DMA_MEASURE) {
+                        gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
+                        sil_program_port_cfg(&gSil, p);
+                        D1S("  (shipping PIO path restored for the mount -- this build only measures)");
                     }
                     { Str255 L;
                       if (failed) {
                           L[0]=0; PApp(L,"  *** SOAK FAILED at lba "); PAppN(L,(long)failLba);
-                          PApp(L," (pass "); PAppN(L,(long)pass); PApp(L,") ***"); DWriteRaw(L);
+                          PApp(L," (pass "); PAppN(L,(long)(failPass+1));
+                          if (SIL_DMA_MEASURE) PApp(L, (failPass < 2) ? " [PIO]" : " [DMA] -- DMA CANNOT DO THIS WORKLOAD");
+                          PApp(L,") ***"); DWriteRaw(L);
                       } else {
-                          UInt32 kb = blocksTotal / 2UL;
-                          L[0]=0; PApp(L,"  pass 1: "); PAppN(L,(long)kb); PApp(L," KB in ");
-                          PAppN(L,(long)(el[0]/1000UL)); PApp(L," ms = ");
-                          PAppN(L,(long)(el[0] ? (kb * 1000UL) / (el[0]/1000UL ? el[0]/1000UL : 1) : 0));
-                          PApp(L," KB/s  sum=0x"); PAppHex(L,sum[0]); DWriteRaw(L);
-                          L[0]=0; PApp(L,"  pass 2: "); PAppN(L,(long)kb); PApp(L," KB in ");
-                          PAppN(L,(long)(el[1]/1000UL)); PApp(L," ms = ");
-                          PAppN(L,(long)(el[1] ? (kb * 1000UL) / (el[1]/1000UL ? el[1]/1000UL : 1) : 0));
-                          PApp(L," KB/s  sum=0x"); PAppHex(L,sum[1]); DWriteRaw(L);
+                          UInt32 kb = blocksTotal / 2UL; int q; int allSame = 1;
+                          UInt32 kbps[4];
+                          for (q = 0; q < kPasses; q++) {
+                              UInt32 ms = el[q] / 1000UL;
+                              kbps[q] = ms ? (kb * 1000UL) / ms : 0;
+                              L[0]=0; PApp(L,"  pass "); PAppN(L,(long)(q+1));
+                              if (SIL_DMA_MEASURE) PApp(L, (q < 2) ? " [PIO]" : " [DMA]");
+                              PApp(L,": "); PAppN(L,(long)kb); PApp(L," KB in ");
+                              PAppN(L,(long)ms); PApp(L," ms = "); PAppN(L,(long)kbps[q]);
+                              PApp(L," KB/s  sum=0x"); PAppHex(L,sum[q]);
+                              PApp(L,"  pioFallbacks="); PAppN(L,(long)fb[q]);
+                              DWriteRaw(L);
+                              if (sum[q] != sum[0]) allSame = 0;
+                          }
                           L[0]=0;
-                          PApp(L, sum[0] == sum[1]
-                                  ? "  *** SOAK PASSED -- 48 MB read, both passes identical ***"
-                                  : "  *** SOAK MISMATCH -- SILENT CORRUPTION on a sustained read ***");
+                          PApp(L, allSame
+                                  ? "  *** CONTENT ORACLE PASSED -- every pass read identical bytes ***"
+                                  : "  *** MISMATCH -- SILENT CORRUPTION; the differing pass is above ***");
                           DWriteRaw(L);
+                          if (SIL_DMA_MEASURE && allSame) {
+                              /* The verdict, stated so it cannot be misread. A DMA pass that needed
+                               * ANY fallback is not a DMA measurement, and says so. */
+                              UInt32 bestPio = kbps[0] > kbps[1] ? kbps[0] : kbps[1];
+                              UInt32 bestDma = kbps[2] > kbps[3] ? kbps[2] : kbps[3];
+                              L[0]=0; PApp(L,"  VERDICT: PIO "); PAppN(L,(long)bestPio);
+                              PApp(L," KB/s vs DMA "); PAppN(L,(long)bestDma); PApp(L," KB/s = ");
+                              PAppN(L,(long)(bestPio ? (bestDma * 100UL) / bestPio : 0));
+                              PApp(L,"% of PIO"); DWriteRaw(L);
+                              L[0]=0;
+                              if (fb[2] || fb[3])
+                                  PApp(L,"  ⚠ a DMA pass FELL BACK TO PIO -- the DMA number above is not a DMA number");
+                              else if (bestDma > bestPio + (bestPio / 5UL))
+                                  PApp(L,"  >>> DMA IS FASTER AND CORRECT -- worth making the default <<<");
+                              else
+                                  PApp(L,"  DMA is correct but NOT meaningfully faster -- keep PIO, look elsewhere");
+                              DWriteRaw(L);
+                          }
                       }
                     }
                     DisposePtr(sbuf);

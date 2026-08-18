@@ -39,6 +39,12 @@ add_compile_definitions(SIL_NO_DEVT=${SIL_NO_DEVT})
 # The suite cost 25-30 s at every kOpen, which the app-less extension turned into a boot stall.
 set(SIL_SELFTEST 0 CACHE STRING "1 = run the full boot-time diagnostic suite (dev builds only)")
 add_compile_definitions(SIL_SELFTEST=${SIL_SELFTEST})
+# v127: 1 = run the PIO-vs-DMA A/B soak (4 passes, content-compared, fallback disabled for the DMA
+# passes, shipping PIO path restored before the mount). A MEASUREMENT build -- it never changes the
+# data path the File Manager sees. Implies the soak, so it does not need SIL_SELFTEST=1.
+set(SIL_DMA_MEASURE 0 CACHE STRING "1 = PIO-vs-DMA A/B throughput + content measurement")
+add_compile_definitions(SIL_DMA_MEASURE=${SIL_DMA_MEASURE})
+message(STATUS "SiI3512: SIL_DMA_MEASURE = ${SIL_DMA_MEASURE}")
 message(STATUS "SiI3512: SIL_SELFTEST = ${SIL_SELFTEST}")
 message(STATUS "SiI3512: SIL_LOG_LEVEL = ${SIL_LOG_LEVEL}")
 # NOTE: no PAINT axis yet -- this driver has no framebuffer watchdog. When the USB2 screen painter
