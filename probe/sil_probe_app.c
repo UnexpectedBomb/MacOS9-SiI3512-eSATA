@@ -103,6 +103,18 @@ static const char *sil_rej_name(unsigned long r)
  * now exactly one string to bump, shared by the driver banner, the window title, the app banner and
  * the log -- drift is structurally impossible. */
 #define SIL_PROBE_VER SIL_DRIVER_VER
+/* ★★★ v125b -- A PROBE-ONLY BUILD LETTER, BECAUSE THE DRIVER VERSION IS A COMPATIBILITY CONTRACT AND
+ * THIS FIX DOES NOT TOUCH THE DRIVER. The DCE plant below is entirely app-side: the driver PEF in the
+ * ROM is byte-for-byte the v125 that just booted. Bumping SIL_DRIVER_VER to 126 would therefore lie
+ * twice -- the resident driver would publish 125 while this app carried 126, firing the VERSION
+ * MISMATCH warning spuriously (the very false alarm that check exists to prevent), and it would force a
+ * ROM rebuild + reinstall to fix a bug that is not in the ROM. Each hardware run costs a reboot, so
+ * spending one on a no-op ROM is exactly the waste the hardware-test rules forbid.
+ * ⚠ This is NOT the drift the comment above warns about. That drift was a DUPLICATE of the same fact,
+ * hand-maintained in two places. This is a DIFFERENT fact -- "which build of the app" as opposed to
+ * "which version of the driver" -- and the compatibility check keeps reading SIL_DRIVER_VERNUM, so it
+ * stays honest. Reset this to "" the next time SIL_DRIVER_VER moves. */
+#define SIL_PROBE_BUILD "b"
 
 static void PCat(Str255 d, const char *s){ short l=d[0]; while(*s&&l<255)d[++l]=(unsigned char)*s++; d[0]=(unsigned char)l; }
 static void PCatP(Str255 d, const unsigned char *ps){ short l=d[0],i,n=ps[0]; for(i=1;i<=n&&l<255;i++)d[++l]=ps[i]; d[0]=(unsigned char)l; }
@@ -214,13 +226,14 @@ int main(void)
     LogOpen();
 
     bounds.left=12; bounds.top=40; bounds.right=12+620; bounds.bottom=40+460;
-    win=NewWindow(NULL,&bounds,"\pSiI3512 " SIL_PROBE_VER " - NO ROM: app-installed driver (vehicle pivot)",true,documentProc,(WindowPtr)-1L,false,0);
+    win=NewWindow(NULL,&bounds,"\pSiI3512 " SIL_PROBE_VER SIL_PROBE_BUILD " - ROM-claimed OR app-installed; plants the DCE vector",true,documentProc,(WindowPtr)-1L,false,0);
     if(win){ SetPort((GrafPtr)win); TextFont(kFontIDMonaco); TextSize(9);
       MoveTo(8,20); DrawString("\pSiI3512 v71: the driver plants its own DoDriverIO UPP at DCE+0x1E, so the claimed driver becomes OPENABLE.");
       MoveTo(8,36); DrawString("\pStep 2 shows whether the fix landed; step 3 is the OPEN that crashed at v69 (PC=0x9141003C).");
       MoveTo(8,52); DrawString("\pRequires the MASS-STORAGE ROM. Reboot before EACH run (the driver is resident and brings up once)."); }
 
-    Say("=== SiI3512 " SIL_PROBE_VER " : NO ROM -- the APP installs the driver -> OPEN -> mount ===");
+    Say("=== SiI3512 " SIL_PROBE_VER SIL_PROBE_BUILD " : ROM-claimed driver -> PLANT DCE -> OPEN -> mount ===");
+    Say("    (falls back to installing the embedded PEF itself when no ROM claim is present)");
     Say("  VEHICLE PIVOT: the Mac-OS-ROM parcel is retired for eSATA -- v51 proved the taskfile gate");
     Say("  hits an InstallDriverFromMemory instance at the SAME bar5+0x87, so the claim never fixed it.");
     Say("  This app installs the driver ITSELF: no ROM, healthy DCE for free, no plant needed.");
@@ -715,6 +728,47 @@ int main(void)
      * dCtlWindow above now holds OUR DoDriverIO UPP and this returns instead of crashing -- and the
      * claimed driver's kOpen then does the bring-up + AddDrive. */
 do_open:
+    /* ★★★★★ v126 -- PLANT THE DCE DISPATCH VECTOR BEFORE OPENING A ROM-CLAIMED DRIVER, AND REFUSE TO
+     * OPEN IF WE CANNOT. The first ROM run crashed with "PowerPC illegal instruction at 00000008" the
+     * moment the probe was launched -- a jump through an UNFILLED function pointer, which is the v64/v69
+     * crash exactly: DriverLoaderLib stashes the DoDriverIO UPP in the DCE's dCtlWindow (+0x1E), the
+     * USL's ROM-load path NEVER FILLS IT, and OpenInstalledDriver dispatches straight through it.
+     * v71 found this, v72 fixed it by having the HOST APP plant a RoutineDescriptor built from the
+     * healthy fragMain that GetDriverForDevice returns -- and then v86 pivoted to the app-installed
+     * vehicle, where InstallDriverFromMemory supplies a healthy binding for free, so the plant was
+     * dropped from this app as unnecessary. Coming back to the ROM path made it necessary again, and my
+     * v125 `goto do_open` jumped over exactly the code that would have done it. My regression.
+     * ⚠ THE REFUSAL MATTERS AS MUCH AS THE PLANT. Opening through an unfilled vector is a GUARANTEED
+     * MacsBug, so if there is nothing to plant we say so and quit. A log line instead of a crash.
+     * (The driver ALSO tries to repair its own entry -- kInitialize calls sil_os_fix_native_dce and
+     * arms a post-boot retry, the USB2 h87/h88 technique -- but this run produced no eSATA log at all,
+     * which suggests that retry never fired. Planting from here is the belt to that braces, and the
+     * before/after values below say which one actually did the work.) */
+    if (claimedRef != 0) {
+        sil_dce_result res;
+        res.found = 0; res.planted = 0; res.dce = 0; res.before = 0; res.after = 0;
+        Say("[2d] ROM-claimed: plant the DCE dispatch vector (+0x1E) before opening ...");
+        if (goodMain == 0) {
+            Say("    *** GetDriverForDevice gave NO fragMain, so there is nothing to plant. ***");
+            Say("    *** REFUSING TO OPEN -- dispatching through the USL's unfilled +0x1E slot is");
+            Say("        the 'illegal instruction at 00000008' crash. Quitting instead. ***");
+            goto finish;
+        }
+        (void)sil_dce_plant((void *)goodMain, &res);
+        { Str255 L; L[0]=0;
+          PCat(L,"    entries found="); PCatDec(L,(long)res.found);
+          PCat(L,"  planted="); PCatDec(L,(long)res.planted);
+          PCat(L,"  DCE=0x"); PCatHex(L,res.dce,8); Out(L);
+          L[0]=0; PCat(L,"    dCtlWindow BEFORE=0x"); PCatHex(L,res.before,8);
+          PCat(L,"   AFTER=0x"); PCatHex(L,res.after,8);
+          PCat(L, res.before == 0 || res.before < 0x1000UL
+                  ? "   <-- BEFORE was null/tiny: this was the crash" : ""); Out(L); }
+        if (res.planted == 0) {
+            Say("    *** NOTHING PLANTED -- either no unit-table entry carries our driver name yet,");
+            Say("        or the descriptor could not be built. REFUSING TO OPEN. ***");
+            goto finish;
+        }
+    }
     Say("[3] OpenInstalledDriver(CLAIMED) -- the call that crashed at v64 and v69 ...");
     /* ★ v118: the OPEN allocates too -- kOpen runs our bring-up, which allocates the PRD pool and the
      * 64 KB DMA staging buffer, and the Device Manager may build dispatch glue here as well. All of it

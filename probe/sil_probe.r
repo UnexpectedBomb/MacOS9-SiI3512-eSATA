@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "125.0", "125.0 SiI3512: open a ROM-CLAIMED driver instead of refusing it as a second instance"
+    "125.1", "125.1 SiI3512: plant the DCE dispatch vector before opening a ROM-claimed driver"
 };
