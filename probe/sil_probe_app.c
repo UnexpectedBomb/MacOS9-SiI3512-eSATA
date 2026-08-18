@@ -234,10 +234,9 @@ int main(void)
 
     Say("=== SiI3512 " SIL_PROBE_VER SIL_PROBE_BUILD " : ROM-claimed driver -> PLANT DCE -> OPEN -> mount ===");
     Say("    (falls back to installing the embedded PEF itself when no ROM claim is present)");
-    Say("  VEHICLE PIVOT: the Mac-OS-ROM parcel is retired for eSATA -- v51 proved the taskfile gate");
-    Say("  hits an InstallDriverFromMemory instance at the SAME bar5+0x87, so the claim never fixed it.");
-    Say("  This app installs the driver ITSELF: no ROM, healthy DCE for free, no plant needed.");
-    Say("  ** RUN THIS ON A ROM WITHOUT THE eSATA PARCEL (plain USB2_MDD_G4_ROM) -- one instance only. **");
+    Say("  Works BOTH ways: with a ROM that carries the eSATA parcel (plant + open the claimed");
+    Say("  driver) and with one that does not (install the embedded PEF, which binds healthily).");
+    Say("  v125b: the ROM path is PROVEN -- claimed driver planted, opened, mounted 'eSATA'.");
     Say("");
 
     /* ★★★★★ v116 -- THE HEALTH DUMP RUNS FIRST, BEFORE ANYTHING THAT CAN CRASH.
@@ -357,7 +356,16 @@ int main(void)
      * entire DCE-plant subsystem is unnecessary here; (c) iteration cost drops from a ROM install to a
      * file copy. The Mac-ROM parcel tooling stays committed and one command away -- this is a deferral
      * of the delivery choice, not a deletion. Boot-from-card was never gated on the Mac ROM: it needs
-     * FCode in the CARD's flash, which this pivot does not touch. */
+     * FCode in the CARD's flash, which this pivot does not touch.
+     * ★★★★★ v125b -- THE DEFERRAL IS OVER AND THE ROM PATH IS THE SHIPPING PATH. Read (a) above with
+     * care, because it is the one claim here that did not survive: the bar5+0x87 gate was never about
+     * the vehicle at all. It was the aperture dying at mount time, and CLAIMING the device is what keeps
+     * the taskfile alive -- so a ROM-claimed driver mounts where v51's installed instance could not.
+     * (b) remains true and is exactly why [2d] plants the DCE from GetDriverForDevice's fragMain: the
+     * ROM claim's own unit-table binding is malformed (fragMain pointed at raw instructions, not a
+     * transition vector), which is what crashed v125 at PC 0x00000008. (c) also remains true, which is
+     * why this app still installs its own instance when it finds no claim -- that path is for fast
+     * iteration on the driver, while the ROM claim is for shipping. Keep BOTH. */
     /* ★★★★★ v96 -- REFUSE TO RUN WITH A STALE INSTANCE RESIDENT. This is what hung v95, and it was a
      * test-procedure fault, not a driver fault. The v95 log convicts it three ways: the node carried a
      * 'driver-ref' of 0xFFB8 (-72), Gestalt('Si3I') said kInitialize had ALREADY run before this run's
