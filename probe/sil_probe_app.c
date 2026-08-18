@@ -548,7 +548,31 @@ int main(void)
     if(!pefH){ Say("    embedded 'sPEF' 128 NOT FOUND -- cannot install"); goto finish; }
     HLock(pefH); pefLen = GetHandleSize(pefH);
     { Str255 L; L[0]=0; PCat(L,"    PEF len="); PCatDec(L,pefLen); Out(L); }
-    err = InstallDriverFromMemory(*pefH, pefLen, "\pSiI3512SATA", &card, 48, 127, &instRef);
+    /* ★★★★★ v117 -- INSTALL FROM THE SYSTEM HEAP, NOT FROM THE APP'S RESOURCE HANDLE.
+     * The user noticed that a Restart crashes when the probe is STILL RUNNING but not when they quit it
+     * first, and that observation lands on something this project has already written down. From
+     * reference_os9_preload_defeats_setzone (CD Audio Redirector, 2026-08-05):
+     *   "an app installed a driver patch pointing at code inside that resource ... and CRASHED AS SOON
+     *    AS IT QUIT -- the app heap was torn down while the patched dCtlDriver still pointed into it, so
+     *    the next Control call jumped into freed memory. The crash looked like it was in the patch
+     *    handler; it was actually in WHERE THE HANDLER LIVED."
+     * We were handing InstallDriverFromMemory `*pefH` -- a pointer straight into this application's
+     * resource memory. Whether the Code Fragment Manager copies that or references it in place is not
+     * something to leave to chance for a driver that must outlive the app: the driver stays resident
+     * after we quit, keeps a mounted volume, and is dispatched by the File Manager for the rest of the
+     * session. Its code has no business living in a heap that is about to be torn down.
+     * So copy it into the SYSTEM heap first and install THAT. The block is deliberately never freed --
+     * the driver owns it for the life of the boot. The address is printed so it can be verified as low
+     * (system heap) rather than up in the application zone. */
+    { Ptr sysPef = NewPtrSys(pefLen);
+      Str255 L;
+      if (sysPef == NULL) { Say("    NewPtrSys FAILED -- refusing to install from the app heap"); goto finish; }
+      BlockMoveData(*pefH, sysPef, pefLen);
+      HUnlock(pefH);
+      L[0]=0; PCat(L,"    PEF copied to SYSTEM heap at 0x"); PCatHex(L,(unsigned long)sysPef,8);
+      PCat(L," (was app-heap 0x"); PCatHex(L,(unsigned long)*pefH,8);
+      PCat(L,") -- the driver no longer depends on this app's memory"); Out(L);
+      err = InstallDriverFromMemory(sysPef, pefLen, "\pSiI3512SATA", &card, 48, 127, &instRef); }
     { Str255 L; L[0]=0; PCat(L,"    InstallDriverFromMemory err="); PCatDec(L,(long)err);
       PCat(L,"  refNum="); PCatDec(L,(long)instRef); Out(L); }
     if (err != noErr || instRef == 0) { Say("    install FAILED -- stopping"); goto finish; }
@@ -653,7 +677,17 @@ finish:
     if(win){ SetPort((GrafPtr)win); TextFont(kFontIDMonaco); TextSize(9);
       EraseRect(&win->portRect);
       y=12; for(i=0;i<gN&&y<456;i++){MoveTo(8,y);DrawString(gLines[i]);y+=12;}
-      { long dl=TickCount()+120*60; while(TickCount()<dl)
+      /* ★★★ v117 -- QUIT AUTOMATICALLY. This used to linger for TWO MINUTES waiting for a click, which
+       * is why the probe was so often still running at Restart -- and the user's own observation is that
+       * a Restart with the probe open crashes while a Restart after quitting it does not. The app has no
+       * reason to stay: the driver is resident and independent of it (see the system-heap copy above),
+       * the volume is mounted, and everything on screen is already in the log FILE. Ten seconds is
+       * enough to glance at the result, and any click or key quits immediately.
+       * ⚠ Nothing operational needs this app after the mount. It IS still needed for DIAGNOSTICS -- a
+       * fresh launch dumps the health block and ring as step [0] and re-mounts an unmounted volume --
+       * but that is a deliberate second launch, not a reason to idle. */
+      MoveTo(8, y+14); DrawString("\p-- quitting automatically in 10 s (click or press a key to quit now) --");
+      { long dl=TickCount()+10*60; while(TickCount()<dl)
           if(WaitNextEvent(mDownMask|keyDownMask,&evt,6,NULL)&&(evt.what==mouseDown||evt.what==keyDown))break; }
       DisposeWindow(win); }
     return 0;
