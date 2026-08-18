@@ -793,69 +793,12 @@ OSStatus sil_os_initialize(void *initInfo)
  * fragMain it just got from GetDriverForDevice -- and the app's code definitely runs, which is what
  * breaks the circle. ════════════════════════════════════════════════════════════════════════ */
 
-/* Plausibility gate for every pointer we chase. Deliberately narrow: RAM only. A wild value
- * (0, 0xFFFFFFFF, unaligned, MMIO/ROM space) must never be dereferenced -- we are repairing a
- * crash, not reproducing it. */
-static int sil_dce_ptr_ok(UInt32 a) { return a >= 0x1000UL && a < 0x60000000UL && (a & 1) == 0; }
-
-/* Walk the unit table, find EVERY entry whose driver name is ours, and point its dCtlWindow at a
- * RoutineDescriptor wrapping `tvector`. Returns the number of entries patched; fills *out if given.
- * Compiled into BOTH the driver and the host app -- one implementation, so the two can never drift. */
-int sil_dce_plant(void *tvector, sil_dce_result *out)
-{
-    void **utab; int n, i, found = 0, planted = 0;
-    UInt32 firstDce = 0, before = 0, after = 0;
-
-    if (out) { out->found = 0; out->planted = 0; out->dce = 0; out->before = 0; out->after = 0; }
-    if (!sil_dce_ptr_ok((UInt32)tvector)) return 0;      /* refuse to plant a bad target */
-
-    utab = *(void ** volatile *)0x011CUL;                /* UTableBase  */
-    n    = (int)*(volatile short *)0x01D2UL;             /* UnitNtryCnt */
-    if (!sil_dce_ptr_ok((UInt32)utab) || n <= 0 || n > 1024) return 0;
-
-    for (i = 0; i < n; i++) {
-        void *dceh, *dce; unsigned char *drvr, *p; UInt32 v;
-
-        dceh = utab[i];
-        if (!sil_dce_ptr_ok((UInt32)dceh)) continue;
-        dce = *(void * volatile *)dceh;                  /* the unit table holds DCtlHandles */
-        if (!sil_dce_ptr_ok((UInt32)dce)) continue;
-        drvr = *(unsigned char * volatile *)dce;         /* dCtlDriver +0x00 -> DRVR header */
-        if (!sil_dce_ptr_ok((UInt32)drvr)) continue;
-
-        /* Pascal driver name at header+0x12. The v71 log confirmed this on hardware: dCtlDriver+0x12
-         * read 0x0B followed by "SiI3512SATA" -- exactly these bytes. */
-        if (drvr[0x12] != 11 ||
-            drvr[0x13] != 'S' || drvr[0x14] != 'i' || drvr[0x15] != 'I' || drvr[0x16] != '3' ||
-            drvr[0x17] != '5' || drvr[0x18] != '1' || drvr[0x19] != '2' || drvr[0x1A] != 'S' ||
-            drvr[0x1B] != 'A' || drvr[0x1C] != 'T' || drvr[0x1D] != 'A') continue;
-        found++;
-
-        p = (unsigned char *)dce + 0x1E;                 /* dCtlWindow -- the open path's UPP slot */
-        v = ((UInt32)p[0] << 24) | ((UInt32)p[1] << 16) | ((UInt32)p[2] << 8) | (UInt32)p[3];
-        if (!firstDce) { firstDce = (UInt32)dce; before = v; }
-
-        {   THz oldZone = GetZone();
-            UniversalProcPtr upp;
-            /* SYSTEM ZONE is mandatory. When the APP plants this, the app then QUITS -- an RD in an
-             * application heap would dangle the instant it does, and the driver stays installed. */
-            SetZone(SystemZone());
-            upp = NewRoutineDescriptor((ProcPtr)tvector, 0x0000FFF1UL, kPowerPCISA);
-            SetZone(oldZone);
-            if (!upp) continue;
-            v = (UInt32)upp;
-            /* Byte math, not a struct store: Toolbox structures are mac68k-aligned. */
-            p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16);
-            p[2] = (unsigned char)(v >> 8);  p[3] = (unsigned char)v;
-            planted++;
-            if (!after) after = v;
-        }
-        /* No break: patch EVERY matching entry, not just the first. */
-    }
-    if (out) { out->found = found; out->planted = planted;
-               out->dce = firstDce; out->before = before; out->after = after; }
-    return planted;
-}
+/* ⇒ THE WALK ITSELF NOW LIVES IN src/sil3512_dce.c (extracted at v126). It had to leave this file so
+ * the app-less activator extension could link it without dragging in the whole PCI/DMA/disk engine,
+ * and a second copy in the extension was never an option -- see that file's header for the hardware
+ * evidence (v125b) and for why the target must be GetDriverForDevice's fragMain, not the unit
+ * entry's. sil_dce_plant() is declared in sil3512.h and is compiled into driver, probe and extension
+ * alike. The wrappers that CALL it -- sil_os_fix_native_dce / sil_dce_arm_retry -- stay below. */
 
 #ifdef SIL_HOST_APP
 void sil_os_fix_native_dce(void) { }

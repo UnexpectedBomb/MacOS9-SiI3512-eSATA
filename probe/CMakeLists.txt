@@ -15,6 +15,7 @@ add_application(SiI3512Probe
     sil_probe.r             # SIZE partition + vers
     driver_pef.r            # embedded driver PEF ('sPEF' 128) for InstallDriverFromMemory
     ../src/sil3512_os.c      # PCI enable / BAR5 map / DMA / find-node / bring-up
+    ../src/sil3512_dce.c     # the shared DCE repair -- [2d] plants the ROM claim's vector with it
     ../src/sil3512_hw.c      # reset + SATA link-up
     ../src/sil3512_ata.c     # IDENTIFY + DMA read
     ../src/sil3512_scsi.c    # linked so sil_os_open resolves; not exercised here

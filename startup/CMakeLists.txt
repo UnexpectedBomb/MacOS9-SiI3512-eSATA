@@ -19,6 +19,7 @@ add_application(SiI3512Startup
     sil_startup.r            # SIZE (onlyBackground = faceless) + vers
     driver_pef.r             # embedded driver PEF ('sPEF' 128) for InstallDriverFromMemory
     ../src/sil3512_os.c      # PCI enable / BAR5 map / DMA / find-node / bring-up
+    ../src/sil3512_dce.c     # the shared DCE repair (unused here, but keeps the link identical)
     ../src/sil3512_hw.c      # reset + SATA link-up
     ../src/sil3512_ata.c     # IDENTIFY + DMA read/write
     ../src/sil3512_scsi.c    # linked so sil_os_open resolves; not exercised here

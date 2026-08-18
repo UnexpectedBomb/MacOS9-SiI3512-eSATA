@@ -46,6 +46,7 @@ message(STATUS "SiI3512: SIL_LOG_LEVEL = ${SIL_LOG_LEVEL}")
 add_library(SiI3512SATA SHARED
     src/sil3512_driver.c   # DriverDescription + DoDriverIO dispatch
     src/sil3512_os.c       # OS 9 glue: PCI enable, BAR5 map, DMA/PRD, handlers
+    src/sil3512_dce.c      # the shared unit-table DCE repair (driver + probe + extension)
     src/sil3512_hw.c       # controller bring-up (register programming)
     src/sil3512_ata.c      # ATA command engine (IDENTIFY, READ/WRITE DMA)
     src/sil3512_scsi.c     # SCSI Manager 4.3 SIM + SCSI-to-ATA translation
@@ -81,3 +82,31 @@ add_custom_command(OUTPUT SiI3512SATA.ndrv
     DEPENDS SiI3512SATA.pef)
 
 add_custom_target(ndrv ALL DEPENDS SiI3512SATA.ndrv)
+
+# ---- THE APP-LESS ACTIVATOR (v126). The PowerPC payload of the system extension: a small CFM
+#      fragment shaped as a native driver (main == DoDriverIO, three exports) so the Device Manager can
+#      own the resident copy. Mirrors usb2-ehci's BootMainActivate target, which is the shipped model.
+#
+# WHY IT IS A DRIVER AND NOT A PLAIN FRAGMENT. USB2 shipped the obvious version first -- a 68K INIT
+# holding its CFM connection open forever -- and it is the boot-window crash family: an INIT's context
+# does not survive boot, so the NM later calls into recycled memory (they watched the descriptor come
+# back as Helvetica font bytes). InstallDriverFromMemory makes the Device Manager own the copy, which
+# is why this target gets patch-pef-main.py exactly like the driver itself.
+#
+# It links NO driver sources except sil3512_dce.c -- the shared DCE repair, which is the entire reason
+# that file was extracted from sil3512_os.c. The extension therefore carries ~none of the PCI/DMA/disk
+# engine: it plants a vector, opens the ROM-claimed driver and mounts, and the driver does the rest.
+add_library(SiI3512Activate SHARED
+    resident/sil_activate.c
+    src/sil3512_dce.c)
+set_target_properties(SiI3512Activate PROPERTIES
+    LINK_FLAGS "-Wl,-bE:${CMAKE_CURRENT_SOURCE_DIR}/resident/sil_activate_dm.exp")
+target_include_directories(SiI3512Activate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(SiI3512Activate
+    NameRegistryLib InterfaceLib DriverLoaderLib DriverServicesLib)
+add_custom_command(OUTPUT SiI3512Activate.pef
+    COMMAND ${MAKE_PEF} libSiI3512Activate.so -o SiI3512Activate.pef
+    COMMAND /usr/bin/env python3 ${CMAKE_CURRENT_SOURCE_DIR}/patch-pef-main.py
+            SiI3512Activate.pef DoDriverIO
+    DEPENDS SiI3512Activate ${CMAKE_CURRENT_SOURCE_DIR}/patch-pef-main.py)
+add_custom_target(activate_pef ALL DEPENDS SiI3512Activate.pef)
