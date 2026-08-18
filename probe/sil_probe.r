@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "113.0", "113.0 SiI3512: refuse below-task-level entry (the grey-screen suspect) + exec-level report"
+    "114.0", "114.0 SiI3512: interrupt-level requests SERVED with a 10ms budget; no Delay() below task level"
 };

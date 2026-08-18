@@ -224,6 +224,7 @@ typedef struct {
     /* v113: execution level. 0 = kTaskLevel. execLevelMax > 0 CONVICTS the below-task-level thesis for
      * the grey screen; execLevelMax == 0 exonerates it and sends the hunt elsewhere. */
     UInt32 execLevel, execLevelMax, nonTaskOps;
+    UInt32 intTooBig;          /* v114: interrupt-level requests refused for being too large */
 } SilHealth;
 static SilHealth gHealth;
 static UInt32 gReentryRefused = 0;
@@ -669,6 +670,8 @@ int gSilUsePio     = 1;   /* v97: PIO is the DEFAULT path both ways -- see the n
  * own; these are memory-only counters (no File Manager) so they are safe at any level, and the probe
  * prints them after PBMountVol returns. */
 #define kSilMaxConsecFail 8
+#define kSilIntLevelMaxBlk 8      /* v114: ~2 ms of blocked interrupts at the measured 1.9 MB/s */
+static UInt32 gIntTooBig = 0;
 static UInt32 gConsecFail = 0, gIoOps = 0, gIoBytes = 0;
 /* ★★★★★ v98 -- MAKE THE MOUNT OBSERVABLE. Three consecutive runs "hung" at PBMountVol and produced
  * NOT ONE LINE of evidence about it, because disk_io's per-op logging goes through DWrite, which is
@@ -744,6 +747,13 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
      * belongs. ACA -- the reason the per-op armor existed -- has been off the system since v58. */
     {   UInt32 ss = sil_scr_read(&gSil, port, SIL_SCR_STATUS);
         if ((ss & SIL_SSTS_DET_MASK) != SIL_SSTS_DET_READY) {
+            /* ★★★ v114: NO RECOVERY AT INTERRUPT LEVEL. sil_remount_recover() reaches sil_hc_init ->
+             * sil_port_linkup -> sil_delay_ms -> Delay(), and Delay() is TASK LEVEL ONLY -- calling it
+             * from interrupt context hangs the machine just as thoroughly as the 600 ms spin did. The
+             * static audit CLAUDE.md mandates found this reachable from the File Manager path; it is
+             * closed here. Fail soft and let the retry happen at task level, where recovery is legal. */
+            if (gSilIntLevel) { D1S("pre-op: link down at INTERRUPT level -> no recovery, soft fail");
+                                return -1; }
             /* link genuinely not up: one recovery attempt, then fail soft (absent, not damaged) */
             (void)sil_remount_recover();
             ss = sil_scr_read(&gSil, port, SIL_SCR_STATUS);
@@ -1554,7 +1564,27 @@ static OSStatus disk_io(void *pbv, int isWrite)
     { UInt32 lvl = sil_exec_level();
       gHealth.execLevel = lvl;
       if (lvl > gHealth.execLevelMax) gHealth.execLevelMax = lvl;
-      if (lvl != 0) { gHealth.nonTaskOps++; gInIo--; return ioErr; } }
+      /* ★★★★★ v114 -- SERVE INTERRUPT-LEVEL REQUESTS, BOUNDED, INSTEAD OF REFUSING THEM.
+       * v113 measured execLevelMax = 6 (kHardwareInterruptLevel): the OS really does hand this driver
+       * File Manager writes from interrupt context, which is why a folder copy grey-screened and a
+       * single large file never did. v113 refused them, which saved the machine but broke folder copies.
+       * The same measurement shows refusing is not necessary: the op before it was ONE BLOCK IN 222
+       * MICROSECONDS. A small PIO transfer at interrupt level costs nothing; it is the 600 ms TIMEOUT
+       * path that wedges the machine. So at interrupt level we shorten the budget to 10 ms (see
+       * TF_WAIT_MS in sil3512_ata.c), cap the size, and forbid every recovery path -- because those call
+       * sil_port_linkup / sil_remount_recover, which call Delay(), which is TASK LEVEL ONLY and would
+       * hang exactly as badly as the spin did. That reachability is a real landmine the static audit
+       * CLAUDE.md mandates turned up, and it is closed here.
+       * ⚠ This is an INTERIM. The architecturally correct answer is DMA plus interrupt-driven completion
+       * via IOCommandIsComplete (already wired in sil3512_driver.c): program the engine, return without
+       * completing, let the card's interrupt finish the job. PIO can never be that, because PIO needs
+       * the CPU to move every word. So the grey screen has turned DMA from a speed optimisation into a
+       * correctness requirement -- the M4/M5 work this driver has deferred since Milestone 3. */
+      /* ⚠ The SIZE cap lives further down, immediately after nblk is computed. Putting it here would
+       * read nblk BEFORE ITS OWN ASSIGNMENT -- which is precisely the v97 defect that made the pre-op
+       * crash stash record uninitialised stack for ten builds. Once is enough. */
+      gSilIntLevel = (lvl != 0) ? 1UL : 0UL;
+      if (lvl != 0) gHealth.nonTaskOps++; }
     /* ★ v97: compute lba/nblk BEFORE stashing them. They were read one line above their own
      * assignment, so the pre-op stash -- the crash-forensics capture whose whole purpose is to say
      * which operation was in flight -- has been recording UNINITIALISED STACK for ten builds. The
@@ -1562,6 +1592,13 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * the warning was scrolled past. Any conclusion drawn from a stashed opLba/opNblk is void. */
     lba  = d->partStart + pb_block(pb);          /* v75: wide-aware (see pb_block) */
     nblk = (UInt32)(pb->ioParam.ioReqCount / 512);
+    /* ★ v114: the interrupt-level SIZE cap, now that nblk is real. A big PIO transfer at interrupt
+     * level would block interrupts for milliseconds per sector; 8 blocks is ~2 ms at the measured
+     * 1.9 MB/s, which is affordable. Anything larger is refused and the File Manager can retry it at
+     * task level, where the full budget applies. */
+    if (gSilIntLevel && nblk > kSilIntLevelMaxBlk) {
+        gIntTooBig++; gSilIntLevel = 0; gInIo--; return ioErr;
+    }
     gOpLba = lba; gOpNblk = nblk;                         /* v87 */
     gOpChunks = (nblk + 31UL) / 32UL;                     /* v87: 32-block bounce = chunk size */
     preop_stash();   /* v77: crash-proof capture BEFORE any taskfile touch (see SilPreOpStash) */
@@ -1655,6 +1692,7 @@ static OSStatus disk_io(void *pbv, int isWrite)
     gHealth.lastLba = lba;                 gHealth.lastNblk = nblk;
     gHealth.lastWasWrite = (UInt32)(isWrite ? 1 : 0); gHealth.lastUsec = gIoUsec;
     gHealth.subBlockReqs = gSubBlockReqs;  gHealth.unalignedReqs = gUnalignedReqs;
+    gHealth.intTooBig = gIntTooBig;
     /* ★★★★★ v97 -- THE CIRCUIT BREAKER. PBMountVol has now hung indefinitely twice (v95, v96) and both
      * times the driver log was COMPLETE through the scan -- so the driver was alive and the mount was
      * spinning. The File Manager retries a failing read, and with a slow enough failure path that is

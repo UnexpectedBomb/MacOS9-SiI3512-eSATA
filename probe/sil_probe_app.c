@@ -60,6 +60,7 @@ typedef struct {
     UInt32 lastCsKind[8];
     UInt32 lastCsP0[8];
     UInt32 execLevel, execLevelMax, nonTaskOps;   /* v113 */
+    UInt32 intTooBig;                             /* v114 */
 } SilHealthMirror;
 
 /* ★ v90: THE VERSION NOW COMES FROM ONE PLACE FOR THE WHOLE PROJECT -- SIL_DRIVER_VER in
@@ -322,8 +323,11 @@ int main(void)
                   PCat(L,"  MAX="); PCatDec(L,(long)H->execLevelMax);
                   PCat(L,"  refused-below-task="); PCatDec(L,(long)H->nonTaskOps);
                   PCat(L, (H->execLevelMax != 0)
-                          ? "   *** RAN BELOW TASK LEVEL -- that is the grey screen ***"
-                          : "   (0 = always task level; the grey screen is NOT this)"); Out(L);
+                          ? "   *** RAN BELOW TASK LEVEL (6 = hardware interrupt) ***"
+                          : "   (0 = always task level)"); Out(L);
+                  if (H->ver >= 114) {
+                      L[0]=0; PCat(L,"      served with the 10 ms budget; too-large refused=");
+                      PCatDec(L,(long)H->intTooBig); Out(L); }
               }
               L[0]=0; PCat(L,"    partial requests: sub-block="); PCatDec(L,(long)H->subBlockReqs);
               PCat(L,"  unaligned="); PCatDec(L,(long)H->unalignedReqs);

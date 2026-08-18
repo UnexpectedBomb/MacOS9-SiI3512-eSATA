@@ -32,6 +32,20 @@ UInt32 gTfSite = 0;
  * microseconds; the 20 s IDENTIFY patience for SSD garbage-collection stalls is kept separately at
  * its own call site) and it keeps a worst-case 12-sector PIO request inside ~7 s instead of 60. */
 #define SIL_TF_WAIT_MS  600UL      /* v98: and this is now REAL ms, not 600 ticks = 10 s */
+/* ★★★★★ v114 -- THE WAIT BUDGET IS NOW EXECUTION-LEVEL AWARE, because 600 ms of spinning is the
+ * difference between a slow driver and a dead machine.
+ * MEASURED: the health block caught the OS delivering a File Manager write at execution level 6
+ * (kHardwareInterruptLevel), and it recorded the previous op as ONE BLOCK IN 222 MICROSECONDS. So a
+ * small transfer at interrupt level is entirely affordable -- 222 us of blocked interrupts is nothing.
+ * What kills the machine is the TIMEOUT PATH: if the device is slow or absent, tf_wait spins for the
+ * full 600 ms with interrupts blocked, the VBL stops, the cursor freezes and nothing faults, so MacsBug
+ * is never entered. That is precisely the grey screen with no cursor.
+ * ⇒ So do the work, but bound it to something that cannot wedge the machine: 10 ms at interrupt level.
+ * A healthy op finishes in a few hundred microseconds and never notices; a sick one gives up 60x
+ * sooner and returns an honest error. Task level keeps the full 600 ms. */
+#define SIL_TF_WAIT_INT_MS  10UL
+UInt32 gSilIntLevel = 0;           /* set per-op by disk_io from CurrentExecutionLevel() */
+#define TF_WAIT_MS  (gSilIntLevel ? SIL_TF_WAIT_INT_MS : SIL_TF_WAIT_MS)
 
 /* taskfile byte access relative to a port's tf base.
  * ★ v81: prefer the I/O-space window (BAR0/BAR2, sc->ioTF) over the BAR5 memory window. Every
@@ -205,7 +219,8 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
          * MEDIUM ABSENT. A device that is busy past our patience is not a device that is GONE, and
          * latching present = 0 here strands the entire volume at offLinErr (-65) for the rest of the
          * session, before disk_io records so much as a ring entry. Only ever set the flag. */
-        if (sil_port_linkup(sc, port)) sc->port[port].present = 1;
+        /* v114: same rule as the wedge handler -- no COMRESET at interrupt level, Delay() is task-only. */
+        if (!gSilIntLevel && sil_port_linkup(sc, port)) sc->port[port].present = 1;
         sc->wedgeResets++;
         return 0;
     }
@@ -365,7 +380,10 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
              * present = 0, and disk_io then returned offLinErr (-65) forever, before recording a
              * single ring entry. A failed transfer is not a missing disk. Only ever SET the flag;
              * absence is decided by sil_port_ready() reading SStatus at the time of the question. */
-            if (sil_port_linkup(sc, port)) sc->port[port].present = 1;
+            /* ★★★ v114: sil_port_linkup calls sil_delay_ms -> Delay(), TASK LEVEL ONLY. At interrupt
+             * level skip the COMRESET entirely and just fail this op soft -- a hung machine is far worse
+             * than an unrecovered link, and the next task-level request will recover it properly. */
+            if (!gSilIntLevel && sil_port_linkup(sc, port)) sc->port[port].present = 1;
             sc->wedgeResets++;
             sc->dmaShorts++;
             /* v94: a COMRESET may drop the FIFO threshold and the transfer mode. Re-apply both, or
@@ -415,7 +433,7 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
 int sil_ata_read_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, UInt8 *buf)
 {
     UInt16 sec;
-    if (!wait_not_busy(sc, port, SIL_TF_WAIT_MS)) return 0;
+    if (!wait_not_busy(sc, port, TF_WAIT_MS)) return 0;
     if (sc->port[port].lba48) {
         tf_w8(sc, port, SIL_TF_NSECT, (UInt8)(count >> 8));
         tf_w8(sc, port, SIL_TF_LBAL,  (UInt8)(lba >> 24));
@@ -432,7 +450,7 @@ int sil_ata_read_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, UInt8 *b
           (UInt8)(sc->port[port].lba48 ? 0x24 /* READ SECTORS EXT */ : 0x20 /* READ SECTORS */));
     for (sec = 0; sec < count; sec++) {
         int w;
-        if (!wait_drq(sc, port, SIL_TF_WAIT_MS)) return 0;
+        if (!wait_drq(sc, port, TF_WAIT_MS)) return 0;
         for (w = 0; w < 256; w++) {
             UInt16 d = sc->ioTF[port]
                      ? sil_r16((volatile void *)sc->ioTF[port], SIL_TF_DATA)
@@ -475,7 +493,7 @@ int sil_ata_read_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, UInt8 *b
 int sil_ata_write_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, const UInt8 *buf)
 {
     UInt16 sec;
-    if (!wait_not_busy(sc, port, SIL_TF_WAIT_MS)) return 0;
+    if (!wait_not_busy(sc, port, TF_WAIT_MS)) return 0;
     if (sc->port[port].lba48) {
         tf_w8(sc, port, SIL_TF_NSECT, (UInt8)(count >> 8));
         tf_w8(sc, port, SIL_TF_LBAL,  (UInt8)(lba >> 24));
@@ -492,7 +510,7 @@ int sil_ata_write_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, const U
           (UInt8)(sc->port[port].lba48 ? 0x34 /* WRITE SECTORS EXT */ : 0x30 /* WRITE SECTORS */));
     for (sec = 0; sec < count; sec++) {
         int w;
-        if (!wait_drq(sc, port, SIL_TF_WAIT_MS)) return 0;
+        if (!wait_drq(sc, port, TF_WAIT_MS)) return 0;
         for (w = 0; w < 256; w++) {
             /* Mirror of the read path's byte order: the low-numbered sector byte is bits 7:0 of the
              * word, and sil_w16 (sthbrx) byte-reverses on the way out. Getting this backwards is the
@@ -504,7 +522,7 @@ int sil_ata_write_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, const U
             else                sil_w16(sc->bar5, kSilPort[port].tf + SIL_TF_DATA, d);
         }
     }
-    if (!wait_not_busy(sc, port, SIL_TF_WAIT_MS)) return 0;
+    if (!wait_not_busy(sc, port, TF_WAIT_MS)) return 0;
     if (tf_r8(sc, port, SIL_TF_STATUS) & (SIL_ATA_ERR | SIL_ATA_DF)) return 0;
     return 1;
 }
