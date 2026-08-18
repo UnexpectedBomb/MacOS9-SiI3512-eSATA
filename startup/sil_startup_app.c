@@ -35,6 +35,7 @@
 #include <Files.h>
 #include <Disks.h>
 #include <Devices.h>
+#include <MacMemory.h>   /* v125: NewPtrSys / GetZone / SetZone / SystemZone / BlockMoveData */
 #include <Folders.h>
 #include <NameRegistry.h>
 #include "sil3512.h"
@@ -69,12 +70,16 @@ int main(void)
     EventRecord evt;
     RegEntryID card; Handle pefH; DriverRefNum refNum=0; OSErr err;
     short mine[8]; int nmine=0; int vcbBase=0, vcbNow=0; short i; long dl;
+    Ptr sysPef = NULL;      /* v125: the driver's PEF, copied into the SYSTEM heap and never freed */
 
     InitGraf(&qd.thePort); InitFonts(); InitWindows(); InitMenus();
     TEInit(); InitDialogs(NULL);
     LogOpen();
 
-    Say("=== SiI3512 faceless Startup-Items auto-mount v1 ===");
+    /* ★ v125: name the embedded driver build in the banner. A log that cannot identify which binary
+     * produced it cost this project a full round at v119, where the app said one version and the
+     * resident driver was another. */
+    Say("=== SiI3512 faceless Startup-Items auto-mount (driver " SIL_DRIVER_VER ") ===");
     { Str255 L; L[0]=0; PCat(L,"settle "); PCatDec(L,(long)kSettleSeconds);
       PCat(L,"s, then install driver + PBMountVol (app owns the mount; driver NM off)"); Out(L); }
 
@@ -84,18 +89,66 @@ int main(void)
     while (TickCount() < dl) (void)WaitNextEvent(everyEvent, &evt, 6, NULL);
     Say("[0] settle done");
 
-    if (sil_find_node(&card)!=noErr){ Say("card NOT FOUND - idling"); goto idle; }
+    if (sil_find_node(&card)!=noErr){ Say("card NOT FOUND - quitting"); goto done; }
+
+    /* ★★★★★ v125 -- ONE INSTANCE ONLY. Two drivers bus-mastering one SiI3512 hung v95. If a driver is
+     * already resident (the probe was run, or this app somehow launched twice) do NOT install a second. */
+    { long v=0;
+      if (Gestalt(kSilInitGestalt,&v)==noErr) {
+          Say("a SiI3512 driver is ALREADY RESIDENT ('Si3I' present) -- not installing a second one.");
+          Say("Nothing to do; quitting. Reboot if you want this app to own the driver.");
+          goto done; } }
+
     pefH = GetResource('sPEF',128);
-    if(!pefH||!*pefH){ Say("PEF resource MISSING - idling"); goto idle; }
-    HLockHi(pefH);
+    if(!pefH||!*pefH){ Say("PEF resource MISSING - quitting"); goto done; }
+    HLock(pefH);
 
     vcbBase = VcbCount();
 
-    Say("[1] InstallDriverFromMemory (kInitialize: bring-up + APM scan + AddDrive) ...");
-    err = InstallDriverFromMemory(*pefH, GetHandleSize(pefH), "\pSiI3512disk", &card, 48, 127, &refNum);
+    /* ★★★★★ v125 -- INSTALL FROM THE SYSTEM HEAP, IN THE SYSTEM ZONE. This app is from 2026-07-09 and
+     * predates the whole v117/v118 finding, which is the difference between a driver that outlives its
+     * loader and one that dies with it:
+     *   - The PEF must live in the SYSTEM heap, not in this app's resource memory.
+     *   - InstallDriverFromMemory and OpenInstalledDriver ALLOCATE -- the CFM connection, the Mixed Mode
+     *     trampoline the 68K side jumps through, the DCE dispatch vector, and at open our PRD pool and
+     *     64 KB staging buffer -- in WHATEVER ZONE IS CURRENT. From an application that is the
+     *     application heap, so the driver's own dispatch glue would die when this app quits. The v117
+     *     crash PC (0x5F2A71B0) was provably inside a freed app heap.
+     * ⇒ That is also why this app used to IDLE FOREVER ("stay resident so the mounted volume persists").
+     * That belief was a symptom of the bug, not a requirement: with the copy and the zone both correct,
+     * the driver is genuinely independent and this app can QUIT -- which is what we want, because a
+     * lingering process was itself correlated with crashes at Restart. */
+    Say("[1] copy the driver PEF into the SYSTEM heap ...");
+    { long pefLen = GetHandleSize(pefH);
+      sysPef = NewPtrSys(pefLen);
+      if (sysPef == NULL) { Say("  NewPtrSys FAILED -- refusing to install from the app heap"); goto done; }
+      BlockMoveData(*pefH, sysPef, pefLen);
+      HUnlock(pefH);
+      { Str255 L; L[0]=0; PCat(L,"  PEF len="); PCatDec(L,pefLen);
+        PCat(L,"  system-heap copy ok"); Out(L); }
+
+      Say("[2] InstallDriverFromMemory (kInitialize: boot-safe stash only) ...");
+      { THz oldZone = GetZone();
+        SetZone(SystemZone());
+        err = InstallDriverFromMemory(sysPef, pefLen, "\pSiI3512disk", &card, 48, 127, &refNum);
+        SetZone(oldZone); } }
     { Str255 L; L[0]=0; PCat(L,"  result="); PCatDec(L,(long)err); PCat(L,"  refNum="); PCatDec(L,(long)refNum); Out(L); }
-    if (!(err==noErr && refNum!=0)) { Say("  install failed - idling"); goto idle; }
-    Say("  installed. (APM scan / AddDrive: see 'SiI3512 Driver Log')");
+    if (!(err==noErr && refNum!=0)) { Say("  install failed - quitting"); goto done; }
+
+    /* ★★★★★ v125 -- AND OPEN IT. This is the step the July 9 app never had, and without it nothing
+     * happens at all on the current driver. Back then kInitialize did the bring-up and the AddDrive; the
+     * v69 redesign made kInitialize a boot-safe STASH and moved the real work -- PCI enable, BAR5 map,
+     * SATA link-up, IDENTIFY, Apple Partition Map scan, AddDrive -- into kOPEN, because doing it at
+     * early-boot kInitialize time is what made the m62a/b/c INIT vehicle fail. So an install without an
+     * open leaves the card untouched and the drive queue empty. */
+    Say("[3] OpenInstalledDriver -> kOpen: bring-up + APM scan + AddDrive ...");
+    { OSErr oe; THz oldZone = GetZone();
+      SetZone(SystemZone());
+      oe = OpenInstalledDriver(refNum, fsRdWrPerm);
+      SetZone(oldZone);
+      { Str255 L; L[0]=0; PCat(L,"  OpenInstalledDriver="); PCatDec(L,(long)oe); Out(L); }
+      if (oe != noErr) { Say("  open failed - quitting (see 'SiI3512 Driver Log')"); goto done; } }
+    Say("  brought up. (APM scan / AddDrive: see 'SiI3512 Driver Log')");
 
     Say("[2] find our drive(s) in the drive queue ...");
     { QHdrPtr q = GetDrvQHdr(); DrvQElPtr el = q ? (DrvQElPtr)q->qHead : 0;
@@ -109,7 +162,7 @@ int main(void)
         el = (DrvQElPtr)el->qLink;
       }
     }
-    if (nmine==0) { Say("  no drives added (see Driver Log) - idling"); goto idle; }
+    if (nmine==0) { Say("  no drives added (see Driver Log) - quitting"); goto done; }
 
     Say("[3] PBMountVol each -> OS 9 built-in HFS mounter ...");
     for (i=0;i<nmine;i++) {
@@ -134,11 +187,15 @@ int main(void)
     if (vcbNow > vcbBase) Say(">>> A NEW VOLUME MOUNTED at boot = GOAL 2 <<<");
     else                  Say("  no new volume in the VCB queue (see PBMountVol result above)");
 
-idle:
-    Say("--- idling (faceless); driver + volume persist; reboot to remove ---");
+done:
+    /* ★★★ v125 -- QUIT, DO NOT IDLE. The July 9 version yielded forever, on the belief that staying
+     * resident was what kept the mounted volume alive. It was not: the volume persisted because the
+     * DRIVER persisted, and the driver only needed this app because its code and dispatch glue were
+     * living in this app's heap (v117/v118). With the PEF copied to the system heap and both
+     * install and open performed in the system zone, the driver is genuinely independent -- so the right
+     * thing is to get out of the way. A lingering process was itself correlated with crashes at Restart,
+     * and holding a process slot forever for no reason is not something to ship. */
+    Say("--- done; the driver and the mounted volume persist without this app. Quitting. ---");
     if (gLogRef) { FSClose(gLogRef); gLogRef=0; }
-    /* Stay resident as a real process so the mounted volume persists and this app never
-     * blocks the boot. Faceless: no UI; just yield forever. Shutdown terminates it. */
-    for(;;) (void)WaitNextEvent(everyEvent,&evt,60,NULL);
-    /* not reached */
+    return 0;
 }

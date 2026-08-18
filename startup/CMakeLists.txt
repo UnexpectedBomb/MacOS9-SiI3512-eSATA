@@ -27,6 +27,15 @@ add_application(SiI3512Startup
 
 target_include_directories(SiI3512Startup PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
+# ★ v125: SIL_HOST_APP=1, exactly as ../probe does. This is an APPLICATION linking the driver's
+# sources, not the driver itself, so sil3512_driver.c is deliberately NOT compiled in -- which leaves
+# the v71/v72 DCE plant with no DoDriverIO to take the address of (the link error that exposed this).
+# Gating it out is also correct on its own terms: repairing a unit-table entry from an app would plant a
+# RoutineDescriptor into an APPLICATION HEAP, which is precisely the class of bug v118 tracked down.
+# SIL_LOG_LEVEL is set explicitly so this app's copy of the driver sources logs at a known level.
+set(SIL_LOG_LEVEL 1 CACHE STRING "0=banner only, 1=!! findings + mount outcomes, 2=full trace")
+target_compile_definitions(SiI3512Startup PRIVATE SIL_HOST_APP=1 SIL_LOG_LEVEL=${SIL_LOG_LEVEL})
+
 # Same CFM import libs as the probe, incl. DriverLoaderLib for InstallDriverFromMemory.
 target_link_libraries(SiI3512Startup
     PCILib DriverServicesLib NameRegistryLib DriverLoaderLib InterfaceLib)

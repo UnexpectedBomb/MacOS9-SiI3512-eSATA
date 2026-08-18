@@ -15,6 +15,6 @@ resource 'SIZE' (-1) {
 };
 
 resource 'vers' (1, "SiI3512Startup") {
-    0x01, 0x00, development, 0x00, verUS,
-    "1.0", "1.0 SiI3512 faceless Startup-Items auto-mount (settle 20s)"
+    0x02, 0x00, development, 0x00, verUS,
+    "2.0", "2.0 SiI3512 Startup Items auto-mount -- driver v124, system-heap install + kOpen"
 };
