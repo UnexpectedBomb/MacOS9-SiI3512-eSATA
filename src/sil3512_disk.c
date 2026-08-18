@@ -679,6 +679,15 @@ int gSilUsePio     = 1;   /* v97: PIO is the DEFAULT path both ways -- see the n
 #define kSilIntLevelMaxBlk 8      /* v114: ~2 ms of blocked interrupts at the measured 1.9 MB/s */
 static UInt32 gIntTooBig = 0;
 static UInt32 gRescanFound = 0, gRescanBound = 0;   /* v122: last re-scan's outcome */
+/* v123: per-port account of HOW FAR the re-scan got, so a failure names its own step. */
+#define SIL_RSCAN_ABSENT    0   /* link not up -- nothing attached to this port          */
+#define SIL_RSCAN_IDFAIL    1   /* link up but the device would not answer IDENTIFY      */
+#define SIL_RSCAN_BLK0FAIL  2   /* IDENTIFY ok but block 0 would not read                */
+#define SIL_RSCAN_NOER      3   /* block 0 read but carries no 'ER' driver descriptor    */
+#define SIL_RSCAN_NOPM      4   /* no readable 'PM' partition map at block 1             */
+#define SIL_RSCAN_NOHFS     5   /* partition map walked, but no Apple_HFS entry in it    */
+#define SIL_RSCAN_FOUND     6   /* an Apple_HFS partition was found                      */
+static UInt32 gRescanStep[SIL3512_N_PORTS] = { 0, 0 };
 /* ★★★★★ v116 -- MAKE THE DRIVER NAME ITS OWN REJECTION. Both v115 and v115-nodevt failed a folder copy
  * identically, which kills the write-behind/'devt' story I built from v113 onward -- and I have been
  * inferring which guard fired instead of recording it. disk_io has NINE separate ways to refuse a
@@ -938,14 +947,28 @@ OSStatus sil_disk_rescan(short refNum)
     (void)sil_hc_init(&gSil);        /* COMRESET + link-up both ports; refreshes gSil.port[].present.
                                       * Legal here: a Control arrives at task level, so the Delay() inside
                                       * sil_port_linkup is allowed, and v121 makes an empty port exit fast. */
+    /* ★★★★★ v123 -- REPORT WHICH STEP FAILED, PER PORT. v122 returned only a total, so when the rescan
+     * came back "port0=1, partitions found=0" there was no way to tell whether IDENTIFY failed, block 0
+     * would not read, the 'ER' signature did not match, the partition map was unreadable, or the map
+     * simply held no Apple_HFS entry. Five very different causes, one number. That is the same mistake
+     * this session has already paid for repeatedly -- shipping a mechanism without the instrument that
+     * says what it did -- and it cost a run here too. The codes go back in csParam, so the caller can
+     * name the failing step without the log. */
     for (port = 0; port < SIL3512_N_PORTS; port++) {
         UInt32 mapCnt, e;
+        gRescanStep[port] = SIL_RSCAN_ABSENT;
         if (!gSil.port[port].present) continue;
         { static UInt16 idb[256];
-          if (sil_ata_identify(&gSil, port, idb)) sil_ata_parse_identify(&gSil.port[port], idb); }
+          gRescanStep[port] = SIL_RSCAN_IDFAIL;
+          if (sil_ata_identify(&gSil, port, idb)) sil_ata_parse_identify(&gSil.port[port], idb);
+          else continue;      /* v123: a port whose device will not IDENTIFY cannot be scanned */ }
+        gRescanStep[port] = SIL_RSCAN_BLK0FAIL;
         if (!disk_rw(port, 0, 1, rblk, 0)) continue;
+        gRescanStep[port] = SIL_RSCAN_NOER;
         if (!(rblk[0] == 0x45 && rblk[1] == 0x52)) continue;                       /* 'ER' DDR   */
+        gRescanStep[port] = SIL_RSCAN_NOPM;
         if (!disk_rw(port, 1, 1, rblk, 0) || !(rblk[0]==0x50 && rblk[1]==0x4D)) continue;  /* 'PM' */
+        gRescanStep[port] = SIL_RSCAN_NOHFS;
         mapCnt = ((UInt32)rblk[4]<<24)|((UInt32)rblk[5]<<16)|((UInt32)rblk[6]<<8)|rblk[7];
         if (mapCnt > 63) mapCnt = 63;
         for (e = 1; e <= mapCnt; e++) {
@@ -956,6 +979,7 @@ OSStatus sil_disk_rescan(short refNum)
             pstart = ((UInt32)rblk[8]<<24)|((UInt32)rblk[9]<<16)|((UInt32)rblk[10]<<8)|rblk[11];
             pcount = ((UInt32)rblk[12]<<24)|((UInt32)rblk[13]<<16)|((UInt32)rblk[14]<<8)|rblk[15];
             found++;
+            gRescanStep[port] = SIL_RSCAN_FOUND;
             if (rebound < gNDrives) {
                 gDrives[rebound].inUse    = 1;
                 gDrives[rebound].port     = (UInt8)port;
@@ -2118,6 +2142,8 @@ OSStatus sil_disk_control(void *pbv)
         pb->cntrlParam.csParam[1] = (short)gRescanBound;
         pb->cntrlParam.csParam[2] = (short)(gSil.port[0].present ? 1 : 0);
         pb->cntrlParam.csParam[3] = (short)(gSil.port[1].present ? 1 : 0);
+        pb->cntrlParam.csParam[4] = (short)gRescanStep[0];   /* v123: how far port 0 got */
+        pb->cntrlParam.csParam[5] = (short)gRescanStep[1];
         return rs;
     }
     if (cs == 104 || cs == 125) { DN("kControl CD-claim csCode REFUSED: ", (long)cs); return controlErr; }

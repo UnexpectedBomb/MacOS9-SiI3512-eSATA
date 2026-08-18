@@ -551,6 +551,24 @@ int main(void)
               PCat(L," port1="); PCatDec(L,(long)cp.csParam[3]);
           }
           Out(L);
+          if (re != controlErr) {
+              /* ★ v123: name the step each port reached, so a failure is diagnosed in one run. */
+              int p;
+              for (p = 0; p < 2; p++) {
+                  static const char *nm[7] = {
+                      "no link (nothing attached)",
+                      "link up, but the device would NOT answer IDENTIFY",
+                      "IDENTIFY ok, but block 0 would NOT read",
+                      "block 0 read, but no 'ER' driver descriptor",
+                      "no readable 'PM' partition map at block 1",
+                      "partition map walked, but NO Apple_HFS entry",
+                      "Apple_HFS partition FOUND" };
+                  unsigned long s = (unsigned long)cp.csParam[4 + p];
+                  Str255 M; M[0]=0;
+                  PCat(M,"      port "); PCatDec(M,(long)p); PCat(M,": ");
+                  PCat(M, nm[s > 6 ? 0 : s]); Out(M);
+              }
+          }
           if (re == noErr) Say("    *** REBOUND -- the drive-queue entry now points at the port it is on ***");
           else if (re != controlErr) Say("    no Apple_HFS partition found on either port");
         }
