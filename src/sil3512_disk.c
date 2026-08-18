@@ -203,6 +203,7 @@ typedef struct {
     UInt32 wedgeResets, dmaShorts, pioFallbacks, tfRefused, consecFail;
     UInt32 ioOps, ioBlocks, writeEnabled, usePio, maxSect;
     UInt32 lastLba, lastNblk, lastWasWrite, lastUsec;
+    UInt32 subBlockReqs, unalignedReqs;   /* v106: did anything actually ask for a partial block? */
 } SilHealth;
 static SilHealth gHealth;
 static UInt32 gReentryRefused = 0;
@@ -539,6 +540,48 @@ static UInt32 pb_block(ParmBlkPtr pb)
         return ((UInt32)x->ioWPosOffset.lo >> 9) | ((UInt32)x->ioWPosOffset.hi << 23);
     }
     return ((UInt32)pb->ioParam.ioPosOffset) / 512UL;
+}
+
+/* ★★★ v106: the byte offset WITHIN the block that pb_block() rounded away. pb_block divides by 512 and
+ * discards the remainder, so a request that does not start on a block boundary was silently served
+ * from the START of the block -- wrong data, reported as success. Same family of defect as the
+ * sub-block request returning "success, zero bytes": both hand the caller bytes it did not ask for and
+ * cannot tell apart from the bytes it did. */
+static UInt32 pb_skew(ParmBlkPtr pb)
+{
+    if (pb->ioParam.ioPosMode & kUseWidePositioning) {
+        XIOParam *x = (XIOParam *)pb;
+        return (UInt32)x->ioWPosOffset.lo & 511UL;
+    }
+    return ((UInt32)pb->ioParam.ioPosOffset) & 511UL;
+}
+
+static UInt8  gPartBlk[512];
+static UInt32 gSubBlockReqs = 0, gUnalignedReqs = 0;
+static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite);  /* v106 fwd */
+
+/* ★★★★★ v106 -- SERVICE A REQUEST THAT IS NOT BLOCK-ALIGNED, instead of quietly mangling it.
+ * Whole-block reads into a scratch, copying only the slice the caller asked for. Slow (one block per
+ * iteration) and deliberately so: the ring has never once shown a partial request from OS 9's HFS+
+ * code, which does everything in 512-byte multiples, so this path exists for correctness with
+ * raw-access tools like Disk First Aid rather than for throughput.
+ * ⚠ WRITES ARE REFUSED here, on purpose. Servicing an unaligned write needs read-modify-write, and a
+ * read-modify-write done wrong CORRUPTS neighbouring data rather than merely failing. Nothing in the
+ * File Manager's HFS path needs it; an honest error is the right answer until something does. */
+static int disk_rw_unaligned(int port, UInt32 lba, UInt32 skew, UInt32 nbytes,
+                             UInt8 *buf, int isWrite)
+{
+    UInt32 done = 0;
+    if (isWrite) return 0;
+    while (done < nbytes) {
+        UInt32 off = (done == 0) ? skew : 0;
+        UInt32 n   = 512UL - off;
+        if (n > nbytes - done) n = nbytes - done;
+        if (!disk_rw(port, lba, 1, gPartBlk, 0)) return 0;
+        BlockMoveData(gPartBlk + off, buf + done, (long)n);
+        done += n; lba++;
+    }
+    return 1;
 }
 
 static sil_drive *find_drive(short driveNum)
@@ -1466,7 +1509,29 @@ static OSStatus disk_io(void *pbv, int isWrite)
     gOpLba = lba; gOpNblk = nblk;                         /* v87 */
     gOpChunks = (nblk + 31UL) / 32UL;                     /* v87: 32-block bounce = chunk size */
     preop_stash();   /* v77: crash-proof capture BEFORE any taskfile touch (see SilPreOpStash) */
-    if (nblk == 0) { pb->ioParam.ioActCount = 0; gInIo--; return noErr; }
+    /* ★★★★★ v106 -- A REQUEST SMALLER THAN A BLOCK RETURNED "SUCCESS, ZERO BYTES", AND THAT IS ALMOST
+     * CERTAINLY THE DISK FIRST AID CRASH.
+     * nblk = ioReqCount / 512 TRUNCATES. Ask for 200 bytes and nblk is 0, and this line then reported
+     * noErr with ioActCount = 0 -- so the caller was told its read SUCCEEDED while its buffer was never
+     * touched. It then parses whatever was already in that buffer as volume metadata.
+     * ⇒ THAT MATCHES THE CRASH SCREEN EXACTLY. The MacsBug capture shows BlockMoveData faulting on
+     * R3 = 0x77777777 with R28 = 0x00007777 -- a FILL PATTERN being used as a pointer, i.e. an
+     * uninitialised buffer parsed as data, which is precisely what a silent zero-byte "success"
+     * produces. Disk First Aid was the current app, and it crashed IMMEDIATELY on Verify this time
+     * rather than running to completion as it did before.
+     * ⇒ It also explains why HFS itself never tripped over this: OS 9's HFS+ code does all of its I/O
+     * in whole 512-byte blocks (the ring shows only nblk 1 and 16, never a partial), so the bug is
+     * invisible to normal use and only a raw-access tool like DFA reaches it.
+     * ⚠ RULE: NEVER report success for a transfer that moved no data. Under-reporting bytes is a
+     * survivable error; claiming bytes that were never written is undefined behaviour in the caller.
+     * A zero-length request is legitimate and still returns noErr; a NON-zero one never can. */
+    if (nblk == 0) {
+        pb->ioParam.ioActCount = 0;
+        gInIo--;
+        if (pb->ioParam.ioReqCount == 0) return noErr;     /* a genuine no-op */
+        gSubBlockReqs++;                                   /* counted in the health block */
+        return paramErr;      /* honest refusal beats a lie the caller cannot detect */
+    }
     if (isWrite && !gSilWriteEnabled) { DS("kW write-protected"); gInIo--; return wPrErr; }
     /* Log EVERY read (few, during mount) but only every 256th write: DIZero does a
      * full-volume zero pass and each DWrite is an FSWrite+FlushVol that would both
@@ -1486,6 +1551,22 @@ static OSStatus disk_io(void *pbv, int isWrite)
     /* v98: measure every op; log the first few unconditionally. */
     if (gMountT0 == 0) gMountT0 = sil_usec_now();
     { UInt32 opT0 = sil_usec_now();
+      /* ★ v106: the aligned, whole-block case is the PROVEN path (48 MB soak, 521 MB copy, every ring
+       * row ever recorded) and is left exactly as it was. Only a genuinely unaligned or partial
+       * request takes the new route. */
+      UInt32 skew = pb_skew(pb), reqBytes = (UInt32)pb->ioParam.ioReqCount;
+      if (skew != 0 || (reqBytes & 511UL) != 0) {
+          gUnalignedReqs++;
+          ok = disk_rw_unaligned(d->port, lba, skew, reqBytes,
+                                 (UInt8 *)pb->ioParam.ioBuffer, isWrite);
+          gIoUsec = (UInt32)(sil_usec_now() - opT0);
+          iolog(lba, (short)(700 + gIoStage), IOLOG_DETAIL(nblk, ok,
+                pb->ioParam.ioPosMode & kUseWidePositioning, isWrite), gIoUsec);
+          pb->ioParam.ioActCount = (ok > 0) ? (long)reqBytes : 0;
+          gInIo--;
+          if (ok > 0) { gConsecFail = 0; gIoOps++; }
+          return (ok > 0) ? noErr : (isWrite ? paramErr : ioErr);
+      }
       ok = disk_rw(d->port, lba, nblk, (UInt8 *)pb->ioParam.ioBuffer, isWrite);
       gIoUsec = (UInt32)(sil_usec_now() - opT0); }
     if (gIoOps < kSilLogFirstOps) {
@@ -1517,6 +1598,7 @@ static OSStatus disk_io(void *pbv, int isWrite)
     gHealth.usePio = (UInt32)gSilUsePio;   gHealth.maxSect = gSilMaxSect;
     gHealth.lastLba = lba;                 gHealth.lastNblk = nblk;
     gHealth.lastWasWrite = (UInt32)(isWrite ? 1 : 0); gHealth.lastUsec = gIoUsec;
+    gHealth.subBlockReqs = gSubBlockReqs;  gHealth.unalignedReqs = gUnalignedReqs;
     /* ★★★★★ v97 -- THE CIRCUIT BREAKER. PBMountVol has now hung indefinitely twice (v95, v96) and both
      * times the driver log was COMPLETE through the scan -- so the driver was alive and the mount was
      * spinning. The File Manager retries a failing read, and with a slow enough failure path that is

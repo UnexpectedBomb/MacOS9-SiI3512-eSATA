@@ -55,6 +55,7 @@ typedef struct {
     UInt32 wedgeResets, dmaShorts, pioFallbacks, tfRefused, consecFail;
     UInt32 ioOps, ioBlocks, writeEnabled, usePio, maxSect;
     UInt32 lastLba, lastNblk, lastWasWrite, lastUsec;
+    UInt32 subBlockReqs, unalignedReqs;   /* v106 */
 } SilHealthMirror;
 
 /* ★ v90: THE VERSION NOW COMES FROM ONE PLACE FOR THE WHOLE PROJECT -- SIL_DRIVER_VER in
@@ -302,6 +303,14 @@ int main(void)
               PCat(L,"  writes="); PCat(L, H->writeEnabled ? "ON" : "OFF");
               PCat(L,"  path="); PCat(L, H->usePio ? "PIO" : "DMA");
               PCat(L,"  cap="); PCatDec(L,(long)H->maxSect); Out(L);
+              /* ★ v106: the discriminator for the Disk First Aid crash. If either of these is NONZERO,
+               * something really was issuing sub-block or unaligned requests -- which this driver used
+               * to answer with "success, zero bytes" or with data from the wrong offset. */
+              L[0]=0; PCat(L,"    partial requests: sub-block="); PCatDec(L,(long)H->subBlockReqs);
+              PCat(L,"  unaligned="); PCatDec(L,(long)H->unalignedReqs);
+              PCat(L, (H->subBlockReqs || H->unalignedReqs)
+                      ? "   *** SOMETHING ASKS FOR PARTIAL BLOCKS -- this was the silent-garbage path ***"
+                      : "   (0/0 = nothing ever asked; that defect was never reached)"); Out(L);
               L[0]=0; PCat(L,"    last op: lba="); PCatDec(L,(long)H->lastLba);
               PCat(L," nblk="); PCatDec(L,(long)H->lastNblk);
               PCat(L,"  "); PCat(L, H->lastWasWrite ? "WRITE" : "read");
