@@ -1755,6 +1755,30 @@ OSStatus sil_disk_status(void *pbv)
          * response is a SCALAR written into the param block (no pointer to deref) => safe,
          * unlike the v24 pointer-type-selector crash that forced decline-all. */
         if (sel == 'lpwr') { dg->driverGestaltResponse = 0; return noErr; }
+        /* ★★★★★ v111 -- THE AUTHORITATIVE DEVICE-TYPE GATE, taken verbatim from the sibling USB2 block
+         * driver (usb2-ehci/src/usb_disk.c r37), which is hardware-validated on three machines and had
+         * ALREADY paid for this lesson. Its comment is worth quoting because it describes our situation
+         * exactly: a clean mount "still came up READ-ONLY as 'Audio CD 1' -- File-Mgr writes to it
+         * failed with wPrErr (-44). Mechanism (CSLOG): the OS probed DriverGestalt('devt') =
+         * kdgDeviceType on our drive and we DECLINED (statusErr), so the CD Foreign File Access plugin
+         * claimed our volume. Answering 'devt' = hard disk (+ 'intf') asserts a writable fixed disk."
+         * ⇒ THIS IS ALSO, ALMOST CERTAINLY, THIS PROJECT'S OWN LONG-OPEN AUDIO CD ACCESS PROBLEM. Our
+         * notes have said since v43 that "the likely cause is the OS CD subsystem probing our SiI3512
+         * as a CD-ROM", and the bar5+0x87 crashes only ever appeared with ACA installed. We have been
+         * declining the one call whose entire purpose is to say "I am a hard disk, not a CD".
+         * ⇒ And it is a live candidate for the Disk First Aid launch crash: DFA enumerates drives at
+         * launch, and a drive the CD plugin has claimed gets queried as a CD-ROM.
+         * ⚠ SAFETY RULE, also from that driver: only ever answer selectors we can FULLY fill. Returning
+         * noErr for a selector whose response is a POINTER or HANDLE and leaving it unset was the
+         * original "DriverGestalt crash". Every response below is a scalar, fully written. */
+        if (sel == kdgDeviceType) { dg->driverGestaltResponse = kdgDiskType; return noErr; }
+        if (sel == kdgInterface)  { dg->driverGestaltResponse = kdgATAIntf;  return noErr; }
+        /* ★ kdgWide: we support 64-bit positioning and it is PROVEN -- v99's self-test checked pb_block
+         * at 2 GiB / 2.4 GiB / 4 GiB, and the ring has recorded wide reads AND writes landing correctly
+         * at the volume's last block. Advertising it is also protective: USB2's note records that
+         * without it "the FM uses the 32-bit ioPosOffset, which wraps past 4GB -> writes to wrong
+         * blocks -> the silent corruption". A boolean response, fully filled. */
+        if (sel == kdgWide)       { dg->driverGestaltResponse = 1;           return noErr; }
         /* ★★★ v71 (USB2 b14, hardware-validated): ANSWER kdgFlush ('flus') honestly. Disk First Aid
          * asks it up to three times per drive per run BEFORE listing a volume, and a statusErr is why
          * USB2's volumes listed late or not at all. We keep NO software write-cache (our DMA path is
@@ -1848,6 +1872,14 @@ OSStatus sil_disk_control(void *pbv)
         pb->cntrlParam.csParam[1] = (short)(a & 0xFFFF);
         return noErr;
     }
+    /* ★★★★★ v111 -- REJECT CONTROL 104 AND 125, the CD-claiming pair. Also lifted from the proven USB2
+     * block driver, where it is kept as "defence in depth" behind the 'devt' gate above. These are the
+     * Controls the CD / Foreign File Access path issues at a drive it wants to treat as a CD-ROM, and
+     * answering them with the blanket noErr below tells that subsystem we accepted -- so it proceeds.
+     * ⚠ This is SURGICAL, and deliberately not a blanket hardening: v44/v45 declined Controls wholesale
+     * and BROKE THE MOUNT, because csCodes the working mount path needs were among them. Exactly two
+     * csCodes are refused here, both named by a driver that shipped with them refused. */
+    if (cs == 104 || cs == 125) { DN("kControl CD-claim csCode REFUSED: ", (long)cs); return controlErr; }
     /* ⚠ THE DEFAULT STAYS noErr -- DO NOT "harden" IT TO controlErr. This is the proven config:
      * USB2's shipping block driver deliberately keeps "accept every other control query with
      * noErr" (usb_disk.c: "r24 keeps that EXACT behavior"), and eSATA has its own scar here --

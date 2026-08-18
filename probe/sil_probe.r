@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "110.0", "110.0 SiI3512: health block reports its own build; last 8 Status/Control csCodes"
+    "111.0", "111.0 SiI3512: answer DriverGestalt devt/intf/wide + refuse the CD-claiming Controls 104/125"
 };
