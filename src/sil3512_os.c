@@ -89,6 +89,24 @@ UInt32 sil_dma_max_sectors(void)
  * Microseconds() is a cheap counter read, safe at task and interrupt level. Returning a wrapping
  * 32-bit microsecond value is deliberate: only DIFFERENCES are ever used, and unsigned subtraction
  * handles the wrap correctly. Lives here because sil3512_ata.c is OS-header-free by design. */
+/* ★★★★★ v113 -- WHICH EXECUTION LEVEL ARE WE ON? This is the one question that fits a GREY SCREEN WITH
+ * NO CURSOR AND NO MacsBug, which is a categorically worse failure than everything before it: MacsBug
+ * catches CPU exceptions, so if it never appeared then nothing FAULTED -- the machine simply stopped.
+ * A machine that stops without faulting, with the cursor frozen (the cursor is VBL-driven), is a machine
+ * spinning with interrupts blocked.
+ * ⇒ AND THIS DRIVER SPINS. tf_wait is a tight poll with a 600 ms budget and no yield, which is correct
+ * and harmless at task level and CATASTROPHIC below it.
+ * ⇒ WHY NOW: v111 answered kdgDeviceType = kdgDiskType for the first time, so the OS has begun treating
+ * this volume as a genuine FIXED HARD DISK rather than something the CD plugin had claimed. That
+ * unlocks paths never exercised here -- write-behind caching among them -- and those can deliver
+ * requests at deferred-task or interrupt level. Copying a FOLDER (many small metadata writes) is
+ * exactly the workload that would trigger it, and copying a single large FILE never did.
+ * kTaskLevel is 0; anything else means we must not spin. */
+UInt32 sil_exec_level(void)
+{
+    return (UInt32)CurrentExecutionLevel();
+}
+
 UInt32 sil_usec_now(void)
 {
     UnsignedWide t;

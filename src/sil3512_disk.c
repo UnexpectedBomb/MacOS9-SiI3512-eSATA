@@ -221,6 +221,9 @@ typedef struct {
     UInt32 csCount;
     UInt32 lastCsKind[8];      /* (kind << 16) | csCode ; kind 1 = Status, 2 = Control */
     UInt32 lastCsP0[8];        /* csParam[0..1] as the caller passed them in           */
+    /* v113: execution level. 0 = kTaskLevel. execLevelMax > 0 CONVICTS the below-task-level thesis for
+     * the grey screen; execLevelMax == 0 exonerates it and sends the hunt elsewhere. */
+    UInt32 execLevel, execLevelMax, nonTaskOps;
 } SilHealth;
 static SilHealth gHealth;
 static UInt32 gReentryRefused = 0;
@@ -1541,6 +1544,17 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * reentryRefused stays 0 across a crashing run, concurrency is EXONERATED and the cause is
      * elsewhere. Either way the driver no longer has an interleaving failure mode. */
     if (gInIo > 1) { gReentryRefused++; gInIo--; return ioErr; }
+    /* ★★★★★ v113 -- REFUSE TO RUN BELOW TASK LEVEL. A grey screen with no cursor and NO MacsBug means
+     * nothing faulted -- the machine stopped. This driver's tf_wait is a tight poll with a 600 ms
+     * budget and no yield: fine at task level, fatal below it, because the cursor is VBL-driven and a
+     * blocked machine stops drawing it. Failing one request is survivable; wedging the machine with
+     * writes in flight is not.
+     * ⚠ Fires ONLY if the condition actually occurs, so if execLevelMax stays 0 this changed nothing
+     * and the grey screen is elsewhere -- which is exactly the discriminator this run needs. */
+    { UInt32 lvl = sil_exec_level();
+      gHealth.execLevel = lvl;
+      if (lvl > gHealth.execLevelMax) gHealth.execLevelMax = lvl;
+      if (lvl != 0) { gHealth.nonTaskOps++; gInIo--; return ioErr; } }
     /* ★ v97: compute lba/nblk BEFORE stashing them. They were read one line above their own
      * assignment, so the pre-op stash -- the crash-forensics capture whose whole purpose is to say
      * which operation was in flight -- has been recording UNINITIALISED STACK for ten builds. The

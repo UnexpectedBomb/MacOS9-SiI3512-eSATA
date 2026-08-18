@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "112.0", "112.0 SiI3512: the user colour icon via kdgMediaIconSuite (32-bit icns)"
+    "113.0", "113.0 SiI3512: refuse below-task-level entry (the grey-screen suspect) + exec-level report"
 };

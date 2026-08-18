@@ -59,6 +59,7 @@ typedef struct {
     UInt32 csCount;                       /* v109 */
     UInt32 lastCsKind[8];
     UInt32 lastCsP0[8];
+    UInt32 execLevel, execLevelMax, nonTaskOps;   /* v113 */
 } SilHealthMirror;
 
 /* ★ v90: THE VERSION NOW COMES FROM ONE PLACE FOR THE WHOLE PROJECT -- SIL_DRIVER_VER in
@@ -314,6 +315,16 @@ int main(void)
               /* ★ v106: the discriminator for the Disk First Aid crash. If either of these is NONZERO,
                * something really was issuing sub-block or unaligned requests -- which this driver used
                * to answer with "success, zero bytes" or with data from the wrong offset. */
+              /* ★★★ v113: THE grey-screen discriminator. Anything but 0 means the OS delivered a
+               * request below task level, where this driver's 600 ms poll stops the machine. */
+              if (H->ver >= 113) {
+                  L[0]=0; PCat(L,"    execution level: now="); PCatDec(L,(long)H->execLevel);
+                  PCat(L,"  MAX="); PCatDec(L,(long)H->execLevelMax);
+                  PCat(L,"  refused-below-task="); PCatDec(L,(long)H->nonTaskOps);
+                  PCat(L, (H->execLevelMax != 0)
+                          ? "   *** RAN BELOW TASK LEVEL -- that is the grey screen ***"
+                          : "   (0 = always task level; the grey screen is NOT this)"); Out(L);
+              }
               L[0]=0; PCat(L,"    partial requests: sub-block="); PCatDec(L,(long)H->subBlockReqs);
               PCat(L,"  unaligned="); PCatDec(L,(long)H->unalignedReqs);
               PCat(L, (H->subBlockReqs || H->unalignedReqs)
