@@ -44,6 +44,12 @@ add_compile_definitions(SIL_SELFTEST=${SIL_SELFTEST})
 # data path the File Manager sees. Implies the soak, so it does not need SIL_SELFTEST=1.
 set(SIL_DMA_MEASURE 0 CACHE STRING "1 = PIO-vs-DMA A/B throughput + content measurement")
 add_compile_definitions(SIL_DMA_MEASURE=${SIL_DMA_MEASURE})
+# v128: 1 = sweep the SINGLE-CHUNK DMA size up to the staging buffer's 128 sectors, under UDMA, with a
+# byte-compare oracle against PIO and the fallback disabled. Answers whether the v96 cap of 24 -- found
+# while the port was still in MDMA -- is still the real ceiling. Measurement only; PIO restored.
+set(SIL_DMA_SWEEP 0 CACHE STRING "1 = UDMA single-chunk ceiling sweep")
+add_compile_definitions(SIL_DMA_SWEEP=${SIL_DMA_SWEEP})
+message(STATUS "SiI3512: SIL_DMA_SWEEP = ${SIL_DMA_SWEEP}")
 message(STATUS "SiI3512: SIL_DMA_MEASURE = ${SIL_DMA_MEASURE}")
 message(STATUS "SiI3512: SIL_SELFTEST = ${SIL_SELFTEST}")
 message(STATUS "SiI3512: SIL_LOG_LEVEL = ${SIL_LOG_LEVEL}")

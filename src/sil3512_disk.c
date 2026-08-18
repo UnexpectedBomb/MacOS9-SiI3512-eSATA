@@ -102,6 +102,33 @@ static void DLogOpen(void)
 #define SIL_DMA_MEASURE 0
 #endif
 
+/* ★★★★★ v128 -- SIL_DMA_SWEEP: FIND THE REAL SINGLE-CHUNK DMA CEILING, UNDER UDMA.
+ * WHAT THE v127 RUN SETTLED: DMA cannot do the production workload. It failed on the FIRST DMA pass
+ * ("SOAK FAILED at lba 270400 (pass 3 [DMA])") with wedgeResets=1 and dmaShorts=0 -- an engine WEDGE,
+ * not the old v92/v93 short-transfer signature. The no-fallback guard did its job: a broken path
+ * reported a hard failure instead of a slow success.
+ * WHY IT FAILED, and it is not what the cap ladder implied: the soak reads 128 blocks per request
+ * while gSilMaxSect caps a DMA chunk at 24, so every request became SIX back-to-back DMA chunks. The
+ * v96 evidence for DMA ("cap=24 sect: 6/6 by DMA content=MATCHES PIO") was a SINGLE chunk. Multi-chunk
+ * DMA has never once worked -- and the v87 ladder said so all along, in language that read as success:
+ * "read 33 blk (2 chunks, MULTI)  ok  via PIO fallback". Every multi-chunk case was silently rescued.
+ * THE QUESTION THIS BUILD ASKS: the cap of 24 was found by the v96 sweep WHILE THE PORT WAS STILL IN
+ * MDMA (xfer_mode as-found 0x22, dev0-mode 2). We now program mode 3, UDMA. That ceiling was measured
+ * under the very condition we have since fixed and has never been re-measured. So sweep the
+ * SINGLE-CHUNK size up to the staging buffer's full 128 sectors under UDMA. If 128 passes as one
+ * chunk, ordinary requests never need multi-chunk at all and the chunk-sequencing wedge stops
+ * mattering; if it tops out lower, we learn the true ceiling and can then decide whether the
+ * sequencing hunt is worth a hardware cycle.
+ * ⚠ SINGLE-CHUNK IS PROVEN, NOT ASSUMED: disk_rw computes chunk = min(prdCap, cmdCap) and then, for
+ * DMA only, min(that, gSilMaxSect). Setting gSilMaxSect = N and asking for exactly N sectors is one
+ * chunk -- and the effective chunk is LOGGED per step so a silent multi-chunk cannot masquerade.
+ * ⚠ ORACLE, NOT RETURN CODES: each size is compared BYTE-FOR-BYTE against a PIO read of the same LBA
+ * ([[feedback_test_content_not_return_codes]]). Fallback disabled for every DMA read, wedge/short
+ * counters reported per size, and the shipping PIO path restored before the mount. */
+#ifndef SIL_DMA_SWEEP
+#define SIL_DMA_SWEEP 0
+#endif
+
 #ifndef SIL_LOG_LEVEL
 #define SIL_LOG_LEVEL 2
 #endif
@@ -791,6 +818,20 @@ void sil_dbg(const char *tag, unsigned long v)
 }
 static UInt8 *gStageP = 0;
 static UInt32 gStageN = 0;              /* usable blocks in the staging buffer */
+
+/* ★ v128: the chunk disk_rw would ACTUALLY use for a request of `want` sectors. Mirrors the
+ * computation below exactly, so a sweep step can PROVE it measured a single chunk instead of
+ * assuming it -- the v127 run's whole lesson was that a silent multi-chunk reads as something else. */
+static UInt32 sil_dma_eff_chunk(int port, UInt32 want)
+{
+    UInt32 prdCap = sil_dma_max_sectors();
+    UInt32 cmdCap = gSil.port[port].lba48 ? 65536UL : 256UL;
+    UInt32 chunk  = (prdCap < cmdCap) ? prdCap : cmdCap;
+    UInt32 stageN = sil_stage_bytes() / 512UL;
+    if (stageN && chunk > stageN) chunk = stageN;
+    if (!gSilUsePio && gSilMaxSect && chunk > gSilMaxSect) chunk = gSilMaxSect;
+    return (want < chunk) ? want : chunk;
+}
 
 /* chunked partition-offset block transfer via the validated ATA engine.
  * v43: BOTH directions stage through gBounce, so the File Manager's buffer is NEVER
@@ -1593,6 +1634,92 @@ OSStatus sil_disk_scan_and_add(short refNum)
               PApp(L," ***"); DWriteRaw(L);
             }
 
+#if SIL_DMA_SWEEP
+            /* ---- v128: the UDMA single-chunk ceiling sweep. See the header note above. ---- */
+            {
+                static const UInt32 caps[] = { 8UL,16UL,24UL,32UL,48UL,64UL,96UL,128UL };
+                const int nCaps = (int)(sizeof(caps)/sizeof(caps[0]));
+                Ptr refB = NewPtrSysClear(65536UL);
+                Ptr dmaB = NewPtrSysClear(65536UL);
+                UInt32 base = ps + 2048UL;          /* clear of the MDB and of TEST 2's LBAs */
+                D1S("--- v128 UDMA SINGLE-CHUNK CEILING SWEEP (oracle: byte-compare vs PIO) ---");
+                if (!refB || !dmaB) D1S("  (alloc failed -- sweep skipped)");
+                else if (base + 256UL >= gDrives[0].partCount)
+                    D1S("  (partition too small -- sweep skipped)");
+                else {
+                    int ci; UInt32 bestOk = 0, bestKbps = 0;
+                    for (ci = 0; ci < nCaps; ci++) {
+                        UInt32 n = caps[ci];
+                        UInt32 ok = 0, tries = 6, k, t0, el, w0, d0, f0;
+                        int same = 1;
+                        /* 1. PIO reference for THIS size -- the oracle. Fallback armed, PIO primary. */
+                        gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0;
+                        if (!disk_rw(p, base, n, (UInt8 *)refB, 0)) {
+                            Str255 L; L[0]=0; PApp(L,"  cap="); PAppN(L,(long)n);
+                            PApp(L," sect: PIO REFERENCE READ FAILED -- cannot judge DMA at this size");
+                            DWriteRaw(L); continue;
+                        }
+                        /* 2. DMA, single chunk of exactly n sectors, NO rescue. */
+                        gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0; gSil.dmaShorts = 0;
+                        gSilMaxSect = n;
+                        w0 = gSil.wedgeResets; d0 = gSil.dmaShorts; f0 = gSil.pioFallbacks;
+                        t0 = sil_usec_now();
+                        for (k = 0; k < tries; k++) {
+                            UInt32 i;
+                            for (i = 0; i < n * 512UL; i++) ((UInt8 *)dmaB)[i] = 0;
+                            if (!disk_rw(p, base, n, (UInt8 *)dmaB, 0)) break;
+                            for (i = 0; i < n * 512UL; i++)
+                                if (((UInt8 *)dmaB)[i] != ((UInt8 *)refB)[i]) { same = 0; break; }
+                            ok++;
+                        }
+                        el = (UInt32)(sil_usec_now() - t0);
+                        {   Str255 L; UInt32 kb = (n * tries) / 2UL;
+                            UInt32 ms = el / 1000UL;
+                            UInt32 kbps = ms ? (kb * 1000UL) / ms : 0;
+                            L[0]=0; PApp(L,"  cap="); PAppN(L,(long)n);
+                            PApp(L," sect ("); PAppN(L,(long)(n*512UL)); PApp(L," B): ");
+                            PAppN(L,(long)ok); PApp(L,"/"); PAppN(L,(long)tries);
+                            PApp(L, ok == tries ? " by DMA" : " *** DMA FAILED ***");
+                            PApp(L,"  chunk="); PAppN(L,(long)sil_dma_eff_chunk(p, n));
+                            PApp(L, sil_dma_eff_chunk(p, n) == n ? " (SINGLE)" : " (MULTI -- not a single-chunk result!)");
+                            PApp(L,"  content="); PApp(L, same ? "MATCHES PIO" : "DIFFERS");
+                            PApp(L,"  "); PAppN(L,(long)kbps); PApp(L," KB/s");
+                            PApp(L,"  wedges+"); PAppN(L,(long)(gSil.wedgeResets - w0));
+                            PApp(L,"  shorts+"); PAppN(L,(long)(gSil.dmaShorts - d0));
+                            PApp(L,"  fellback+"); PAppN(L,(long)(gSil.pioFallbacks - f0));
+                            DWriteRaw(L);
+                            if (ok == tries && same && (gSil.pioFallbacks - f0) == 0) {
+                                bestOk = n; if (kbps > bestKbps) bestKbps = kbps;
+                            }
+                        }
+                    }
+                    { Str255 L; L[0]=0;
+                      if (bestOk) {
+                          PApp(L,"  *** CEILING: "); PAppN(L,(long)bestOk);
+                          PApp(L," sectors ("); PAppN(L,(long)(bestOk*512UL));
+                          PApp(L," B) single-chunk DMA, correct, no fallback; best ");
+                          PAppN(L,(long)bestKbps); PApp(L," KB/s ***");
+                      } else {
+                          PApp(L,"  *** NO SIZE PASSED -- single-chunk DMA is broken at every size,");
+                          PApp(L," so the wedge is not a multi-chunk problem ***");
+                      }
+                      DWriteRaw(L);
+                      L[0]=0;
+                      PApp(L, bestOk >= 128UL
+                              ? "  >>> 128 sectors = the whole staging buffer: ordinary requests need NO multi-chunk <<<"
+                              : "  (requests larger than the ceiling still need multi-chunk, which v127 proved wedges)");
+                      DWriteRaw(L); }
+                }
+                if (dmaB) DisposePtr(dmaB);
+                if (refB) DisposePtr(refB);
+                /* ⚠ restore the shipping path, unconditionally, before anything mounts */
+                gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
+                gSilMaxSect = 24;
+                sil_program_port_cfg(&gSil, p);
+                D1S("  (shipping PIO path + cap 24 restored -- this build only measures)");
+            }
+#endif /* SIL_DMA_SWEEP */
+
             /* ★★★★★ v105 -- THE SUSTAINED-READ SOAK, WITH AN ORACLE, UNDER OUR OWN CONTROL.
              * Disk Copy's 521 MB checksum verify crashed once and then did not reproduce -- and the
              * health block shows why it did not: only 23 MB (44,936 blocks) ever went through the
@@ -1649,6 +1776,21 @@ OSStatus sil_disk_scan_and_add(short refNum)
                         el[pass] = (UInt32)(sil_usec_now() - t0);
                         fb[pass] = gSil.pioFallbacks - fb0;
                         if (failed) failPass = (int)pass;
+                        /* ★ v128 -- REPORT EACH PASS AS IT COMPLETES. v127's reporting was
+                         * all-or-nothing: pass 3 failed and the table was never printed, so that run
+                         * threw away the PIO baseline and the per-pass fallback counts it had already
+                         * collected. A later failure must never destroy earlier evidence. */
+                        { Str255 L; UInt32 ms = el[pass] / 1000UL; UInt32 kb = blocksTotal / 2UL;
+                          L[0]=0; PApp(L,"  pass "); PAppN(L,(long)(pass+1));
+                          if (SIL_DMA_MEASURE) PApp(L, (pass < 2) ? " [PIO]" : " [DMA]");
+                          PApp(L, failed ? ": FAILED after " : ": ");
+                          PAppN(L,(long)ms); PApp(L," ms");
+                          if (!failed) { PApp(L," = ");
+                              PAppN(L,(long)(ms ? (kb * 1000UL) / ms : 0)); PApp(L," KB/s"); }
+                          PApp(L,"  sum=0x"); PAppHex(L,sum[pass]);
+                          PApp(L,"  fallbacks="); PAppN(L,(long)fb[pass]);
+                          PApp(L,"  wedges="); PAppN(L,(long)gSil.wedgeResets);
+                          DWriteRaw(L); }
                     }
                     /* ⚠ RESTORE THE SHIPPING DATA PATH BEFORE THE MOUNT, unconditionally -- including
                      * after a failure. The File Manager must never meet a mode this run has just
