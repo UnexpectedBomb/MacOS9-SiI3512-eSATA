@@ -1129,5 +1129,43 @@ OSStatus sil_os_open(void)
     return noErr;
 }
 
-OSStatus sil_os_close(void)    { gSil.opened = 0; return noErr; }
-OSStatus sil_os_finalize(void) { gSil.inited = 0; return noErr; }
+/* ★★★★★ v108 -- QUIESCE THE CARD AND RELEASE THE LOG FILE. kCloseCommand used to answer plain noErr
+ * without calling anything, and kFinalize only cleared a flag, so a shutdown left the controller fully
+ * live -- bus mastering enabled in the PCI command register, a PRD pointer still loaded, the engine
+ * control registers as last written -- and left our log file OPEN on the boot volume the OS was in the
+ * middle of unmounting. A card still able to bus-master across a reset is the landmine this project
+ * already knows from the v76 unserviced-interrupt work; an open file on a volume being torn down is its
+ * File-Manager equivalent.
+ * ⚠ Done at kCLOSE, not only kFinalize: at shutdown the close is very likely the LAST command we ever
+ * see, and whether kFinalize arrives at all is not ours to assume. The cost is that a close/reopen cycle
+ * loses the log -- a diagnostic loss, never a crash -- and nothing in normal operation closes this
+ * driver (unmounting a volume does not). */
+static void sil_quiesce(void)
+{
+    int port;
+    if (gSil.bar5 == 0) return;
+    for (port = 0; port < SIL3512_N_PORTS; port++) {
+        /* stop the bus-master engine on both control registers, then drop the IRQ/ERR latches */
+        sil_w8(gSil.bar5, kSilPort[port].bmdma2, 0);
+        sil_w8(gSil.bar5, kSilPort[port].bmdma + SIL_BMDMA_CMD, 0);
+        sil_w8(gSil.bar5, kSilPort[port].bmdma + SIL_BMDMA_STATUS,
+               (UInt8)(SIL_BMDMA_ERR | SIL_BMDMA_IRQ));
+        sil_w32(gSil.bar5, kSilPort[port].sien, 0);      /* SATA-side interrupt enables off */
+    }
+}
+
+OSStatus sil_os_close(void)
+{
+    gSil.opened = 0;
+    sil_quiesce();
+    sil_disk_shutdown();          /* close the log BEFORE the boot volume goes away */
+    return noErr;
+}
+
+OSStatus sil_os_finalize(void)
+{
+    gSil.inited = 0;              /* every later disk_io returns offLinErr without touching MMIO */
+    sil_quiesce();
+    sil_disk_shutdown();          /* idempotent */
+    return noErr;
+}

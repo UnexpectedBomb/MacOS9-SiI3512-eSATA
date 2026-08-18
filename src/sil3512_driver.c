@@ -183,7 +183,10 @@ OSStatus DoDriverIO(AddressSpaceID spaceID, IOCommandID cmdID,
         /* v69: kOpen does the deferred bring-up + AddDrive (post-boot, app-triggered via
          * OpenInstalledDriver on the claimed driver). Guarded to run once. */
         case kOpenCommand:       err = sil_os_open_bringup((void *)contents); break;  /* v74: PB carries the true refNum */
-        case kCloseCommand:      err = noErr; break;
+        /* ★ v108: kClose ACTUALLY DOES SOMETHING NOW. It used to answer noErr and quiesce nothing, so a
+         * shutdown left the card bus-mastering and our log file open on the volume being unmounted.
+         * At shutdown this close is very likely the last command we ever see. */
+        case kCloseCommand:      err = sil_os_close(); break;
         case kFinalizeCommand:   err = sil_os_finalize(); break;
         case kControlCommand:    err = sil_disk_control((void *)contents); break;
         case kStatusCommand:     err = sil_disk_status((void *)contents); break;

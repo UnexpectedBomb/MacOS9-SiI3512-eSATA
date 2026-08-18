@@ -278,6 +278,26 @@ static void D1N(const char *str, long v) { (void)str; (void)v; }
 static void D1X(const char *str, unsigned long v) { (void)str; (void)v; }
 static void D1Global(const char *tag) { (void)tag; }
 #endif
+/* ★★★★★ v108 -- SHUT DOWN CLEANLY. A clean Restart is a code path this driver has NEVER exercised:
+ * every reboot in this project's history has been a hard restart out of MacsBug, so an orderly
+ * shutdown with the driver loaded and a volume mounted had literally never been tried until now -- and
+ * the first attempt crashed.
+ * What we were leaving behind at shutdown:
+ *   - THE LOG FILE OPEN on the boot volume, while the OS is flushing and unmounting exactly that
+ *     volume. gDLog/gDVol were acquired during the scan and never released, by any path, ever.
+ *   - kCloseCommand answered plain noErr without calling anything at all, so nothing was quiesced.
+ * Closing the file is unambiguously correct regardless of what the crash turns out to be. ORDER
+ * MATTERS: clear the refnum FIRST so no later code path can write through a stale one, THEN close.
+ * gLogQuiet is set too, so even a path that ignores gDLog cannot reach the File Manager. */
+void sil_disk_shutdown(void)
+{
+    short f = gDLog;
+    gDLog = 0;                 /* nobody can log from here on, including via DWriteRaw */
+    gLogQuiet = 1;
+    if (f) { (void)FSClose(f); (void)FlushVol(NULL, gDVol); }
+    gDVol = 0;
+}
+
 /* hex + ascii dump of n bytes (n<=64) after a label — for on-disk signatures */
 static void DHex(const char *label, const UInt8 *b, int n)
 {

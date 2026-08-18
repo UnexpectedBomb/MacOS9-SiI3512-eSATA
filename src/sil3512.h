@@ -104,7 +104,7 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v107"
+#define SIL_DRIVER_VER    "v108"
 typedef struct { UInt32 cfgReg, space, phys, logical; } SilBarInfo;   /* v79 */
 long     sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut);  /* v79: all BARs' pairings */
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
@@ -198,6 +198,9 @@ OSStatus sil_scsi_register(void);
 
 /* --- sil3512_disk.c (drive-queue + block I/O; resident-driver path) --- */
 OSStatus sil_disk_scan_and_add(short refNum);   /* AddDrive HFS partitions (kOpen path) */
+/* v108: release the driver log file and silence all logging. Called from kClose/kFinalize -- the boot
+ * volume is being unmounted at that point and we were holding a file open on it. Idempotent. */
+void     sil_disk_shutdown(void);
 long     sil_disk_drive_count(void);            /* v74: how many drives AddDrive'd (beacon step 9 payload) */
 OSStatus sil_disk_read(void *pb);               /* kRead:  ParmBlkPtr                    */
 OSStatus sil_disk_write(void *pb);              /* kWrite: ParmBlkPtr                    */

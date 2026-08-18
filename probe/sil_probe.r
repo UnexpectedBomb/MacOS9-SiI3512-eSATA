@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "107.0", "107.0 SiI3512: second launch also RE-MOUNTS, so Put Away is not a dead end"
+    "108.0", "108.0 SiI3512: clean shutdown -- quiesce the card, release the log file"
 };
