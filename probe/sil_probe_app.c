@@ -44,6 +44,20 @@
  * magic 'Si3L', address published via NewGestaltValue). The driver keeps these types private, so this
  * is a deliberate duplicate -- ⚠ KEEP THE LAYOUT IN SYNC WITH sil3512_disk.c. The magic word is
  * checked before walking, so a mismatch shows up as a refusal rather than as garbage rows. */
+/* ★ v125: is any drive in the queue bound to this refNum? Used to tell "a ROM-claimed driver that has
+ * never been opened" (no drives yet -> open it) from "a driver already up and running" (leave it be). */
+static int SilAnyDriveFor(short refNum)
+{
+    QHdrPtr q = GetDrvQHdr();
+    DrvQElPtr el = q ? (DrvQElPtr)q->qHead : 0;
+    int n = 0;
+    while (el && n < 24) {
+        if (el->dQRefNum == refNum) return 1;
+        n++; el = (DrvQElPtr)el->qLink;
+    }
+    return 0;
+}
+
 typedef struct { short kind, csCode, ioVRefNum, pad; long p0, p1, usec; } SilRingRec;   /* v103: 20 B */
 typedef struct { UInt32 magic, count, cap; SilRingRec recs[64]; } SilRing;
 #define SIL_RING_MAGIC_EXPECTED 0x5369334dUL   /* 'Si3M' -- v103 layout, with per-op usec */
@@ -352,6 +366,23 @@ int main(void)
      * the ring. Same binary, no new target, and the "refuse and do nothing" dead end becomes the
      * instrument this project has needed for ten builds.
      * PROCEDURE: reboot -> run once (mounts) -> copy files until something fails -> run AGAIN. */
+    /* ★★★★★ v125 -- A ROM-CLAIMED DRIVER IS NOT A SECOND INSTANCE; IT IS THE FIRST ONE, WAITING TO BE
+     * OPENED. The combined USB2+eSATA ROM puts our driver in the ROM as a parcel, so at boot the USL
+     * loads it and calls kInitialize -- which publishes 'Si3I' and sets the node's driver-ref. Both of
+     * those are exactly what this guard treats as "someone already installed a driver, do not install a
+     * second", and it would be right about the INSTALL and wrong about everything after: kInitialize is
+     * a boot-safe STASH since v69, so the card is not brought up and no drive is AddDrive'd until
+     * kOPEN. Refusing here would leave a ROM-claimed driver permanently unopened and report an empty
+     * drive queue as if the ROM had failed.
+     * ⇒ So: if a ROM claim exists and NO drive of ours is in the queue yet, skip the install and go
+     * straight to the OPEN. That is the original v65-v86 ROM-claim path this app was built for, and it
+     * is what makes the ROM half of the app-less vehicle testable before the extension exists.
+     * The genuine two-instance hazard is unchanged -- we still never INSTALL over a resident driver. */
+    if (claimedRef != 0 && !SilAnyDriveFor(claimedRef)) {
+        Say("*** ROM-CLAIMED DRIVER FOUND, NOT YET OPENED -- skipping install, going to kOpen ***");
+        Say("    (the ROM's kInitialize is a boot-safe stash; bring-up + AddDrive happen at kOpen)");
+        goto do_open;
+    }
     if (claimedRef != 0 || Gestalt(kSilInitGestalt, &gestVal) == noErr) {
         long ringAddr = 0;
         Say("*** SECOND LAUNCH DETECTED -- a driver instance is already resident. ***");
@@ -683,6 +714,7 @@ int main(void)
      * own open dispatch, branching through the unfinished DCE chain. If the driver's DCE fix landed,
      * dCtlWindow above now holds OUR DoDriverIO UPP and this returns instead of crashing -- and the
      * claimed driver's kOpen then does the bring-up + AddDrive. */
+do_open:
     Say("[3] OpenInstalledDriver(CLAIMED) -- the call that crashed at v64 and v69 ...");
     /* ★ v118: the OPEN allocates too -- kOpen runs our bring-up, which allocates the PRD pool and the
      * 64 KB DMA staging buffer, and the Device Manager may build dispatch glue here as well. All of it
