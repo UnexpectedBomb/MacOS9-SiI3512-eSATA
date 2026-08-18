@@ -391,6 +391,47 @@ int main(void)
           Say("    ret 1 = ok, 0 = transfer failed, -1 = link reported down.");
           Say("    ⚠ NOTE: an offLinErr rejected at disk_io's entry leaves NO row here at all.");
         }
+
+        /* ★★★★★ v107 -- RE-MOUNT ON SECOND LAUNCH. Putting the volume away used to be a DEAD END: the
+         * drive-queue entry survives an unmount (the disk is still there, only the volume is gone), but
+         * nothing ever called PBMountVol again, so the only way back was a reboot. That made the one
+         * test that matters most awkward to run -- a CLEAN UNMOUNT flushes the File Manager's cache and
+         * clears the volume's dirty bit, so verifying AFTER it tests what actually reached the platter
+         * rather than what is still in RAM. It also makes mount/unmount CYCLING testable, which is a
+         * hardening item in its own right.
+         * PBMountVol on a still-mounted volume just answers volOnLinErr, so this is safe to run every
+         * time: it mounts what is unmounted and reports what was already up. */
+        { QHdrPtr q = GetDrvQHdr(); DrvQElPtr el = q ? (DrvQElPtr)q->qHead : 0;
+          int found = 0, total = 0;
+          Say("");
+          Say("    -- RE-MOUNT PASS (Put Away then run this again; no reboot needed) --");
+          while (el && total < 24) {
+            if (el->dQRefNum == claimedRef) {
+                ParamBlockRec pb; UInt8 *p = (UInt8 *)&pb; long j; Str255 vn, L;
+                for (j = 0; j < (long)sizeof(pb); j++) p[j] = 0;
+                pb.volumeParam.ioVRefNum = el->dQDrive;
+                err = PBMountVol((ParmBlkPtr)&pb);
+                found++;
+                L[0]=0; PCat(L,"    drive#="); PCatDec(L,(long)el->dQDrive);
+                PCat(L,"  PBMountVol="); PCatDec(L,(long)err);
+                if (err == volOnLinErr) PCat(L,"  (already mounted -- nothing to do)");
+                else if (err == noErr)  PCat(L,"  *** RE-MOUNTED ***");
+                else                    PCat(L,"  *** FAILED ***");
+                Out(L);
+                if (err == noErr) {
+                    ParamBlockRec vp; UInt8 *q2 = (UInt8 *)&vp;
+                    for (j = 0; j < (long)sizeof(vp); j++) q2[j] = 0;
+                    vn[0]=0; vp.volumeParam.ioNamePtr = vn;
+                    vp.volumeParam.ioVRefNum = el->dQDrive; vp.volumeParam.ioVolIndex = 0;
+                    if (PBGetVInfo(&vp,false) == noErr) {
+                        L[0]=0; PCat(L,"      >>> '"); PCatP(L,vn);
+                        PCat(L,"' is back on the desktop -- Verify it now <<<"); Out(L); }
+                }
+            }
+            total++; el = (DrvQElPtr)el->qLink;
+          }
+          if (!found) Say("    no drive-queue entry for our refNum -- reboot and run once to start over.");
+        }
         goto finish;
     }
 
