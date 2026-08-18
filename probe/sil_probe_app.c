@@ -572,7 +572,32 @@ int main(void)
       L[0]=0; PCat(L,"    PEF copied to SYSTEM heap at 0x"); PCatHex(L,(unsigned long)sysPef,8);
       PCat(L," (was app-heap 0x"); PCatHex(L,(unsigned long)*pefH,8);
       PCat(L,") -- the driver no longer depends on this app's memory"); Out(L);
-      err = InstallDriverFromMemory(sysPef, pefLen, "\pSiI3512SATA", &card, 48, 127, &instRef); }
+      /* ★★★★★ v118 -- AND MAKE THE SYSTEM ZONE CURRENT, because copying the PEF was necessary and NOT
+       * SUFFICIENT. v117 crashed with a signature unlike every crash before it, and the signature IS the
+       * diagnosis:
+       *     CurApName Finder | Int 0 (TASK level, not 7) | SR + D0-D7/A0-A7 => a 68K crash, not PowerPC
+       *     "Unimplemented Instruction at 5F2A71B0",  disassembling as  DC.W $FFFF / DC.W $FFFF
+       * and the v117 probe log had just printed "PEF copied to SYSTEM heap at 0x01CF2710 (was app-heap
+       * 0x5F2ADEE0)". The faulting PC, 0x5F2A71B0, is IN THE APP'S HEAP -- and the app had quit. DC.W
+       * $FFFF is what freed-and-reused memory disassembles to, and the 68K emulator was executing it.
+       * ⇒ InstallDriverFromMemory and OpenInstalledDriver ALLOCATE -- the CFM connection, the Mixed Mode
+       * RoutineDescriptor glue the 68K side jumps through, the DCE dispatch vector -- and they allocate
+       * in WHATEVER ZONE IS CURRENT. Called from an application, that is the application heap. So the
+       * driver's own dispatch trampoline was living in memory freed the moment we quit, and the next
+       * File Manager call jumped into it.
+       * ⇒ THIS ALSO EXPLAINS THE WHOLE FOLDER-COPY SAGA, which no fix since v111 touched: after the app
+       * quits, the freed heap usually still holds the old bytes, so things work -- until something
+       * ALLOCATES over it. A folder copy is many files and much more allocation than one large file,
+       * which is exactly why 521 MB single-file copies always worked and folder copies never did. It
+       * also explains why v115 and v115-nodevt failed identically, why the self-tests always pass (they
+       * run while the app is alive), and why the failure mode wandered between grey screens and MacsBug
+       * depending on what garbage got executed.
+       * ⇒ sil_dce_plant has done exactly this since v72 (SetZone(SystemZone()) around
+       * NewRoutineDescriptor). The install path never did. */
+      { THz oldZone = GetZone();
+        SetZone(SystemZone());
+        err = InstallDriverFromMemory(sysPef, pefLen, "\pSiI3512SATA", &card, 48, 127, &instRef);
+        SetZone(oldZone); } }
     { Str255 L; L[0]=0; PCat(L,"    InstallDriverFromMemory err="); PCatDec(L,(long)err);
       PCat(L,"  refNum="); PCatDec(L,(long)instRef); Out(L); }
     if (err != noErr || instRef == 0) { Say("    install FAILED -- stopping"); goto finish; }
@@ -596,7 +621,13 @@ int main(void)
      * dCtlWindow above now holds OUR DoDriverIO UPP and this returns instead of crashing -- and the
      * claimed driver's kOpen then does the bring-up + AddDrive. */
     Say("[3] OpenInstalledDriver(CLAIMED) -- the call that crashed at v64 and v69 ...");
-    { OSErr oe = OpenInstalledDriver(claimedRef, fsRdWrPerm);
+    /* ★ v118: the OPEN allocates too -- kOpen runs our bring-up, which allocates the PRD pool and the
+     * 64 KB DMA staging buffer, and the Device Manager may build dispatch glue here as well. All of it
+     * must land in the SYSTEM heap, not in this application's, for exactly the reason above. */
+    { OSErr oe; THz oldZone = GetZone();
+      SetZone(SystemZone());
+      oe = OpenInstalledDriver(claimedRef, fsRdWrPerm);
+      SetZone(oldZone);
       Str255 L; L[0]=0; PCat(L,"    OpenInstalledDriver result="); PCatDec(L,(long)oe); Out(L);
       if (oe == noErr) Say("    >>> THE CLAIMED DRIVER OPENED <<<");
       else             Say("    open returned an error (no crash) -- the beacon below says where");

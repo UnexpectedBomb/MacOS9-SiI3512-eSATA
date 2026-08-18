@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "117.0", "117.0 SiI3512: driver installed from the SYSTEM heap; probe auto-quits in 10s"
+    "118.0", "118.0 SiI3512: install AND open in the SYSTEM zone -- the dangling app-heap trampoline"
 };
