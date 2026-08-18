@@ -86,6 +86,7 @@
  * not retry the File Manager on every line. See [[reference_os9_driver_log_two_channels]] -- same
  * disease as that one (a log that cannot report its own failure), different mechanism. */
 static short gLog = 0;
+static short gDriverRef = 0;   /* the DRIVER's refNum, captured before our install clobbers driver-ref */
 static const unsigned char *gLogName = (const unsigned char *)"\pSiI3512 Resident Log";
 
 static void alog(const char *s)
@@ -220,15 +221,22 @@ static void activate_esata(void)
         alog("no SiI3512 in the Name Registry -- nothing to do");
         return;
     }
+    /* ★★★★★ RUN 2 (2026-08-18) -- DO NOT TRUST THE NODE'S 'driver-ref' HERE. IT IS OURS, NOT THE
+     * DRIVER'S. InstallMe installs this activator onto the SAME Name Registry node as the eSATA
+     * driver, and InstallDriverFromMemory OVERWRITES that node's driver-ref with the newly installed
+     * unit's refNum. Run 2's logs caught it exactly: InstallMe read driver-ref = -52 (the driver) and
+     * was handed activator refNum = -74; the NM response then read driver-ref back as -74 and
+     * OpenInstalledDriver(-74) opened THE ACTIVATOR ITSELF -- which returns noErr for kOpen, so it
+     * looked like a clean success while the eSATA driver was never opened at all. Hence
+     * "no drives added": no kOpen, no bring-up, no AddDrive.
+     * ⇒ The refNum now comes from the DCE the PLANT matched, keyed on the driver NAME, which cannot be
+     * confused this way. We read driver-ref only to REPORT it, never to act on it.
+     * (USB2 never hit this because it activates via LoadUIMForEntry and never consults driver-ref.) */
     {   short drf = 0; RegPropertyValueSize sz = (RegPropertyValueSize)sizeof(drf);
-        if (RegistryPropertyGet(&node, "driver-ref", &drf, &sz) != noErr || drf == 0) {
-            alog("no driver-ref at activation time -- nothing to open");
-            return;
-        }
-        claimedRef = (DriverRefNum)drf;
-        beacon(kActNodeFound, (long)claimedRef);
-        alogd("claimed refNum", (long)claimedRef);
+        if (RegistryPropertyGet(&node, "driver-ref", &drf, &sz) == noErr)
+            alogd("node 'driver-ref' says (INFORMATIONAL ONLY -- may be the activator)", (long)drf);
     }
+    beacon(kActNodeFound, 0);
 
     /* [1] The HEALTHY binding. ⚠ This -- not the unit table's -- is the plant target. v125b dumped
      * both: this one is a real transition vector {code, TOC}; the unit entry's fragMain held raw
@@ -254,11 +262,18 @@ static void activate_esata(void)
     alogd("DCE plant: entries planted", res.planted);
     alogx("  dCtlWindow before", res.before);
     alogx("  dCtlWindow after ", res.after);
+    alogd("  the driver's OWN refNum, from the matched DCE (+0x18)", (long)res.refNum);
     if (res.planted == 0) {
         alog("NOTHING PLANTED -- REFUSING to open. A log line beats a MacsBug.");
         beacon(kActPlanted, -1);
         return;
     }
+    if (res.refNum == 0) {
+        alog("planted, but the DCE carried no refNum -- REFUSING to open (nothing safe to open)");
+        beacon(kActPlanted, -2);
+        return;
+    }
+    claimedRef = (DriverRefNum)res.refNum;      /* the ONLY value we act on */
 
     /* [3] Open. SetZone(SystemZone()) for the same reason the probe does it: anything the open
      * allocates must outlive whatever process happens to be hosting SystemTask right now. */
@@ -429,7 +444,25 @@ void InstallMe(void)
     BlockMoveData(*h, img, sz);
     HUnlock(h);
 
+    /* Capture the driver's claim BEFORE we install, because installing destroys it (see below). */
+    {   short drf = 0; RegPropertyValueSize psz = (RegPropertyValueSize)sizeof(drf);
+        if (RegistryPropertyGet(&node, "driver-ref", &drf, &psz) == noErr) gDriverRef = drf;
+    }
+
     err = (OSErr)InstallDriverFromMemory(img, (long)sz, "\pSiI3512Activate", &node, 48, 127, &ref);
     alogd("  InstallDriverFromMemory err (0 = resident; kInitialize has armed the NM)", (long)err);
     alogd("  activator refNum", (long)ref);
+
+    /* ★★★★★ RUN 2 -- PUT THE NODE'S 'driver-ref' BACK. Installing onto this node overwrote it with OUR
+     * refNum, which is how run 2 came to open the activator instead of the driver. The NM response no
+     * longer trusts this property, so this restore is not what makes activation work -- it is here
+     * because we corrupted shared state that OTHER things read: the probe app locates the claimed
+     * driver through driver-ref (its [2] block and its whole ROM-claimed path), and a stale -74 there
+     * would send the next diagnostic run chasing the wrong unit. Leave the Registry as we found it.
+     * Best-effort: if the property is not writable, say so and carry on -- activation is unaffected. */
+    if (err == noErr && gDriverRef != 0 && ref != 0 && gDriverRef != ref) {
+        OSErr re = RegistryPropertySet(&node, "driver-ref", &gDriverRef, sizeof(gDriverRef));
+        alogd("  restored the node's driver-ref to the DRIVER's unit; set err (0=ok)", (long)re);
+        alogd("    value restored", (long)gDriverRef);
+    }
 }

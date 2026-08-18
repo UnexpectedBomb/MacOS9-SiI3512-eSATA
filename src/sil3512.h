@@ -92,6 +92,14 @@ typedef struct {
     unsigned long dce;      /* first matching DCE                                */
     unsigned long before;   /* its dCtlWindow before the plant (the broken vector)*/
     unsigned long after;    /* its dCtlWindow after  (our RoutineDescriptor)     */
+    /* ★★★★★ v127 -- THE DRIVER'S OWN refNum, read from the matched DCE's dCtlRefNum (+0x18). Added
+     * because the node's 'driver-ref' property IS NOT TRUSTWORTHY once anything else installs onto the
+     * same Name Registry node: the activator extension's InstallDriverFromMemory OVERWROTE it with the
+     * activator's refNum (-74 over -52), so the extension opened ITSELF and the drive never mounted.
+     * The unit-table walk matches on the DRIVER NAME, so this value cannot be confused that way.
+     * Offset verified against v125b's hardware DCE dump: dCtlDriver(+0), dCtlFlags(+4) and
+     * dCtlWindow(+0x1E) all cross-check, and +0x18 read 0xFFCC = -52. */
+    short         refNum;   /* dCtlRefNum of the first matching entry, 0 if none  */
 } sil_dce_result;
 int      sil_dce_plant(void *tvector, sil_dce_result *out);
 /* v72: 'Si3I' Gestalt, published by kInitialize. Its PRESENCE is the only direct evidence that the

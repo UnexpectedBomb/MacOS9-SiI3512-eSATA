@@ -40,8 +40,10 @@ int sil_dce_plant(void *tvector, sil_dce_result *out)
 {
     void **utab; int n, i, found = 0, planted = 0;
     UInt32 firstDce = 0, before = 0, after = 0;
+    short  firstRef = 0;
 
-    if (out) { out->found = 0; out->planted = 0; out->dce = 0; out->before = 0; out->after = 0; }
+    if (out) { out->found = 0; out->planted = 0; out->dce = 0; out->before = 0; out->after = 0;
+               out->refNum = 0; }
     if (!sil_dce_ptr_ok((UInt32)tvector)) return 0;      /* refuse to plant a bad target */
 
     utab = *(void ** volatile *)0x011CUL;                /* UTableBase  */
@@ -68,7 +70,12 @@ int sil_dce_plant(void *tvector, sil_dce_result *out)
 
         p = (unsigned char *)dce + 0x1E;                 /* dCtlWindow -- the open path's UPP slot */
         v = ((UInt32)p[0] << 24) | ((UInt32)p[1] << 16) | ((UInt32)p[2] << 8) | (UInt32)p[3];
-        if (!firstDce) { firstDce = (UInt32)dce; before = v; }
+        if (!firstDce) {
+            unsigned char *rp = (unsigned char *)dce + 0x18;   /* dCtlRefNum */
+            firstDce = (UInt32)dce; before = v;
+            /* Byte math, not a struct load: Toolbox structures are mac68k-aligned. */
+            firstRef = (short)(((unsigned short)rp[0] << 8) | (unsigned short)rp[1]);
+        }
 
         {   THz oldZone = GetZone();
             UniversalProcPtr upp;
@@ -88,6 +95,7 @@ int sil_dce_plant(void *tvector, sil_dce_result *out)
         /* No break: patch EVERY matching entry, not just the first. */
     }
     if (out) { out->found = found; out->planted = planted;
-               out->dce = firstDce; out->before = before; out->after = after; }
+               out->dce = firstDce; out->before = before; out->after = after;
+               out->refNum = firstRef; }
     return planted;
 }

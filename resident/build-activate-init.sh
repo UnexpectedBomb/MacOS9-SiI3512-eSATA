@@ -68,9 +68,9 @@ echo "=== 4. dress it: internal name + vers + the eSATA custom icon family ==="
 # vers resource (Get Info / Apple System Profiler), not the filename. That also means a new build
 # REPLACES the old one in Extensions instead of sitting beside it as a stale duplicate. The vN suffix
 # belongs only on the STAGED filename while this is still a dev/test build.
-VERS_MAJOR="${VERS_MAJOR:-2}"
-VERS_SHORT="${VERS_SHORT:-2.0}"
-VERS_LONG="${VERS_LONG:-2.0 SiI3512 eSATA activator}"
+VERS_MAJOR="${VERS_MAJOR:-3}"
+VERS_SHORT="${VERS_SHORT:-3.0}"
+VERS_LONG="${VERS_LONG:-3.0 SiI3512 eSATA activator}"
 ICON="$HERE/icon/eSATA_init.appledouble"
 DRESSED="$BD/MDD_G4_eSATA_Ext.bin"
 if [ -f "$ICON" ]; then
