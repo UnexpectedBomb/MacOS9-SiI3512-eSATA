@@ -104,14 +104,14 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v121"
+#define SIL_DRIVER_VER    "v122"
 /* ★★★ v110 -- A NUMERIC VERSION THAT THE HEALTH BLOCK ACTUALLY REPORTS. gHealth.ver was hard-coded to
  * the literal 104 in v104 and never bumped, so a v109 driver still reported 104 -- and when a MacsBug
  * dump of the health block arrived, I COULD NOT TELL WHICH BUILD HAD PRODUCED IT. The struct had grown
  * a csCode tail in v109, so the same bytes were consistent with two different layouts and the run's
  * central question stayed unanswered. ⚠ BUMP BOTH OF THESE TOGETHER. An instrument that cannot
  * identify its own build is only as trustworthy as my memory of what the user installed. */
-#define SIL_DRIVER_VERNUM 121
+#define SIL_DRIVER_VERNUM 122
 typedef struct { UInt32 cfgReg, space, phys, logical; } SilBarInfo;   /* v79 */
 long     sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut);  /* v79: all BARs' pairings */
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
@@ -224,6 +224,15 @@ OSStatus sil_disk_scan_and_add(short refNum);   /* AddDrive HFS partitions (kOpe
 /* v108: release the driver log file and silence all logging. Called from kClose/kFinalize -- the boot
  * volume is being unmounted at that point and we were holding a file open on it. Idempotent. */
 void     sil_disk_shutdown(void);
+/* ★ v122: re-scan both ports and REBIND the existing drive-queue entries to whatever is found, so a
+ * drive can be moved between ports (or attached after boot) without rebooting. The port scan otherwise
+ * happens only inside kOpen, and the v96 stale-instance guard prevents a second install -- which is
+ * exactly why port 1 looked unsupported. Returns controlErr if any registered drive still has a live
+ * link (nothing to do, and the only way this could disturb a mounted volume), offLinErr if nothing was
+ * found. Issue it from an application with PBControl csCode kSilRescanControl; csParam comes back as
+ * [0]=partitions found, [1]=drives rebound, [2]=port0 present, [3]=port1 present. */
+#define kSilRescanControl 21000
+OSStatus sil_disk_rescan(short refNum);
 long     sil_disk_drive_count(void);            /* v74: how many drives AddDrive'd (beacon step 9 payload) */
 OSStatus sil_disk_read(void *pb);               /* kRead:  ParmBlkPtr                    */
 OSStatus sil_disk_write(void *pb);              /* kWrite: ParmBlkPtr                    */

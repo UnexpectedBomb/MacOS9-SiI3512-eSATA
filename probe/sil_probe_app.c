@@ -528,6 +528,32 @@ int main(void)
          * hardening item in its own right.
          * PBMountVol on a still-mounted volume just answers volOnLinErr, so this is safe to run every
          * time: it mounts what is unmounted and reports what was already up. */
+        /* ★★★★★ v122 -- RE-SCAN FIRST, THEN RE-MOUNT. The port scan lives in kOpen, and this app will not
+         * install over a resident driver, so moving the drive between ports used to need a reboot -- the
+         * reason port 1 looked unsupported. This Control makes the driver re-establish both links, walk
+         * the Apple Partition Map again, and REBIND the existing drive-queue entry to wherever the disk
+         * now is. It refuses (controlErr) while a registered drive still has a live link, which is the
+         * ordinary "nothing moved" case, and the re-mount pass below then does its usual job. */
+        { CntrlParam cp; UInt8 *cpp = (UInt8 *)&cp; long j; Str255 L; OSErr re;
+          for (j = 0; j < (long)sizeof(cp); j++) cpp[j] = 0;
+          cp.ioCRefNum = claimedRef;
+          cp.csCode    = kSilRescanControl;
+          Say("");
+          Say("    -- PORT RE-SCAN (move the drive between ports without rebooting) --");
+          re = PBControlSync((ParmBlkPtr)&cp);
+          L[0]=0; PCat(L,"    rescan result="); PCatDec(L,(long)re);
+          if (re == controlErr)
+              PCat(L,"  (a drive is still connected -- nothing to re-scan)");
+          else {
+              PCat(L,"  partitions found="); PCatDec(L,(long)cp.csParam[0]);
+              PCat(L,"  rebound="); PCatDec(L,(long)cp.csParam[1]);
+              PCat(L,"  port0="); PCatDec(L,(long)cp.csParam[2]);
+              PCat(L," port1="); PCatDec(L,(long)cp.csParam[3]);
+          }
+          Out(L);
+          if (re == noErr) Say("    *** REBOUND -- the drive-queue entry now points at the port it is on ***");
+          else if (re != controlErr) Say("    no Apple_HFS partition found on either port");
+        }
         { QHdrPtr q = GetDrvQHdr(); DrvQElPtr el = q ? (DrvQElPtr)q->qHead : 0;
           int found = 0, total = 0;
           Say("");

@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "121.0", "121.0 SiI3512: rude-removal readiness -- no COMRESET when nothing is plugged in"
+    "122.0", "122.0 SiI3512: port re-scan without rebooting -- move the drive between ports"
 };

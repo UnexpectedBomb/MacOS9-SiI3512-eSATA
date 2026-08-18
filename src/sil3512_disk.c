@@ -678,6 +678,7 @@ int gSilUsePio     = 1;   /* v97: PIO is the DEFAULT path both ways -- see the n
 #define kSilMaxConsecFail 8
 #define kSilIntLevelMaxBlk 8      /* v114: ~2 ms of blocked interrupts at the measured 1.9 MB/s */
 static UInt32 gIntTooBig = 0;
+static UInt32 gRescanFound = 0, gRescanBound = 0;   /* v122: last re-scan's outcome */
 /* ★★★★★ v116 -- MAKE THE DRIVER NAME ITS OWN REJECTION. Both v115 and v115-nodevt failed a folder copy
  * identically, which kills the write-behind/'devt' story I built from v113 onward -- and I have been
  * inferring which guard fired instead of recording it. disk_io has NINE separate ways to refuse a
@@ -898,6 +899,75 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
  * then reaches the built-in mounter via the bounced read path. SSD must be Mac-formatted (Mac OS
  * Extended, Apple Partition Map scheme). */
 long sil_disk_drive_count(void) { return (long)gNDrives; }
+
+/* ★★★★★ v122 -- RE-SCAN THE PORTS WITHOUT A REBOOT.
+ * The port scan only ever ran inside kOpen, i.e. at install time, and the v96 stale-instance guard
+ * stops a second install -- so moving the drive from port 0 to port 1 required a full reboot before the
+ * driver would even look. That is what made port 1 appear unsupported: the probe found the resident
+ * driver, skipped installing, and tried to re-mount drive #9, which is bound to the now-empty port 0.
+ * It answered -65 offLinErr, which was CORRECT, and never looked at port 1 at all.
+ *
+ * ⚠ WHY THIS REBINDS INSTEAD OF RE-ADDING. AddDrive has no clean inverse in Mac OS -- there is no
+ * RemoveDrive -- so re-running the scan verbatim would append a SECOND drive-queue entry for the SAME
+ * physical disk. Two logical drives over one disk is the two-instance hazard that hung v95, in
+ * miniature. But a drive-queue entry is a LOGICAL drive: what actually binds it to hardware is our own
+ * gDrives[] mapping of driveNum -> (port, partStart, partCount). So the fix is to keep the queue entry
+ * exactly as it is and re-point that mapping at the new port. The File Manager keeps the same drive
+ * number, and nothing is duplicated.
+ *
+ * ⚠ SAFETY GATE: refuse outright if ANY registered drive still has a live link. Re-scanning a working
+ * setup is both pointless and the only way this could disturb something mounted. Returning controlErr
+ * there is a feature, not a failure -- the caller's re-mount pass handles that case already.
+ *
+ * ⚠ SCOPE, stated honestly: partitions are rebound onto existing entries IN ORDER, and extras beyond
+ * the number of existing entries are ignored rather than added. That is exact for the one-drive reality
+ * this card has been tested in, and it cannot create duplicates in any case. A genuinely multi-drive
+ * rescan needs identity matching (partition UUID or the like), which nothing here has yet.
+ *
+ * No diagnostics run: no self-tests, no soak, no log recreation. This is the scan alone -- links,
+ * IDENTIFY, the Apple Partition Map -- so it is seconds, not the ~40 the full kOpen path takes. */
+OSStatus sil_disk_rescan(short refNum)
+{
+    static UInt8 rblk[512];
+    int port, i, rebound = 0, found = 0;
+
+    (void)refNum;
+    for (i = 0; i < gNDrives; i++)
+        if (sil_port_ready(&gSil, gDrives[i].port)) return controlErr;   /* still connected: nothing to do */
+
+    (void)sil_hc_init(&gSil);        /* COMRESET + link-up both ports; refreshes gSil.port[].present.
+                                      * Legal here: a Control arrives at task level, so the Delay() inside
+                                      * sil_port_linkup is allowed, and v121 makes an empty port exit fast. */
+    for (port = 0; port < SIL3512_N_PORTS; port++) {
+        UInt32 mapCnt, e;
+        if (!gSil.port[port].present) continue;
+        { static UInt16 idb[256];
+          if (sil_ata_identify(&gSil, port, idb)) sil_ata_parse_identify(&gSil.port[port], idb); }
+        if (!disk_rw(port, 0, 1, rblk, 0)) continue;
+        if (!(rblk[0] == 0x45 && rblk[1] == 0x52)) continue;                       /* 'ER' DDR   */
+        if (!disk_rw(port, 1, 1, rblk, 0) || !(rblk[0]==0x50 && rblk[1]==0x4D)) continue;  /* 'PM' */
+        mapCnt = ((UInt32)rblk[4]<<24)|((UInt32)rblk[5]<<16)|((UInt32)rblk[6]<<8)|rblk[7];
+        if (mapCnt > 63) mapCnt = 63;
+        for (e = 1; e <= mapCnt; e++) {
+            UInt32 pstart, pcount;
+            if (!disk_rw(port, e, 1, rblk, 0) || rblk[0]!=0x50 || rblk[1]!=0x4D) break;
+            if (!(rblk[48]=='A'&&rblk[49]=='p'&&rblk[50]=='p'&&rblk[51]=='l'&&rblk[52]=='e'&&
+                  rblk[53]=='_'&&rblk[54]=='H'&&rblk[55]=='F'&&rblk[56]=='S')) continue;
+            pstart = ((UInt32)rblk[8]<<24)|((UInt32)rblk[9]<<16)|((UInt32)rblk[10]<<8)|rblk[11];
+            pcount = ((UInt32)rblk[12]<<24)|((UInt32)rblk[13]<<16)|((UInt32)rblk[14]<<8)|rblk[15];
+            found++;
+            if (rebound < gNDrives) {
+                gDrives[rebound].inUse    = 1;
+                gDrives[rebound].port     = (UInt8)port;
+                gDrives[rebound].partStart = pstart;
+                gDrives[rebound].partCount = pcount;
+                rebound++;
+            }
+        }
+    }
+    gRescanFound = (UInt32)found; gRescanBound = (UInt32)rebound;
+    return (rebound > 0) ? noErr : (OSStatus)offLinErr;
+}
 
 OSStatus sil_disk_scan_and_add(short refNum)
 {
@@ -2039,6 +2109,17 @@ OSStatus sil_disk_control(void *pbv)
      * ⚠ This is SURGICAL, and deliberately not a blanket hardening: v44/v45 declined Controls wholesale
      * and BROKE THE MOUNT, because csCodes the working mount path needs were among them. Exactly two
      * csCodes are refused here, both named by a driver that shipped with them refused. */
+    /* ★ v122: the private RE-SCAN control. Reports partitions found and drives rebound in csParam so the
+     * caller can say what happened without needing the log. Task level only by construction -- a
+     * Control from an application -- which is what makes sil_hc_init's Delay() legal inside it. */
+    if (cs == kSilRescanControl) {
+        OSStatus rs = sil_disk_rescan(pb->cntrlParam.ioCRefNum);
+        pb->cntrlParam.csParam[0] = (short)gRescanFound;
+        pb->cntrlParam.csParam[1] = (short)gRescanBound;
+        pb->cntrlParam.csParam[2] = (short)(gSil.port[0].present ? 1 : 0);
+        pb->cntrlParam.csParam[3] = (short)(gSil.port[1].present ? 1 : 0);
+        return rs;
+    }
     if (cs == 104 || cs == 125) { DN("kControl CD-claim csCode REFUSED: ", (long)cs); return controlErr; }
     /* ⚠ THE DEFAULT STAYS noErr -- DO NOT "harden" IT TO controlErr. This is the proven config:
      * USB2's shipping block driver deliberately keeps "accept every other control query with
