@@ -36,20 +36,39 @@ int sil_port_linkup(sil_softc *sc, int port)
     UInt32 ssts;
     int tries;
 
+    /* ★★★★★ v121 -- A COMRESET CANNOT CONJURE A DEVICE THAT IS NOT PLUGGED IN. Ask first.
+     * SStatus DET == 0 means "no device detected" -- cable pulled, drive powered off. Resetting the PHY
+     * and then waiting for it to train is pure dead time in that case, and this function is on the
+     * recovery path that a RUDE REMOVAL walks repeatedly: each failed op reaches it, and with the
+     * circuit breaker allowing eight consecutive failures the stall multiplies. Fail immediately
+     * instead, so a yanked cable produces a prompt offLinErr rather than a frozen machine.
+     * (DET == 1 -- device present, no communication -- is still worth a reset, so only 0 exits early.) */
+    ssts = sil_scr_read(sc, port, SIL_SCR_STATUS);
+    if ((ssts & SIL_SSTS_DET_MASK) == 0) return 0;
+
     sil_scr_write(sc, port, SIL_SCR_CONTROL, SIL_SCTL_IPM_NONE | SIL_SCTL_DET_INIT);
     sil_delay_ms(2);
     sil_scr_write(sc, port, SIL_SCR_CONTROL, SIL_SCTL_IPM_NONE | SIL_SCTL_DET_NONE);
 
-    /* Allow up to ~100 ms for the PHY to establish (spun-up drives can be slow). */
-    for (tries = 0; tries < 100; tries++) {
-        ssts = sil_scr_read(sc, port, SIL_SCR_STATUS);
-        if ((ssts & SIL_SSTS_DET_MASK) == SIL_SSTS_DET_READY) {
-            sil_scr_write(sc, port, SIL_SCR_ERROR, 0xFFFFFFFFUL);  /* clear SError */
-            return 1;
-        }
-        sil_delay_ms(1);
-    }
-    return 0;
+    /* ⚠ v121 -- THE COMMENT HERE USED TO SAY "~100 ms" AND IT WAS WRONG BY 16.7x. The loop ran 100
+     * iterations of sil_delay_ms(1), and sil_delay_ms is Delay(), whose granularity is one 60 Hz TICK --
+     * so the real bound was ~1.67 SECONDS. Same trap as the v98 hang (see the note on tf_wait): a number
+     * whose unit is a lie propagates into every conclusion drawn from it.
+     * ⚠ AND I AM DELIBERATELY NOT "CORRECTING" IT TO 100 ms. 1.67 s is what this driver has always
+     * actually allowed, every successful link-up in the project's history happened under that budget,
+     * and a spun-down SSD can genuinely need hundreds of milliseconds. Cutting the real budget by 16x
+     * on the strength of a stale comment would be changing behaviour while claiming to fix a comment.
+     * So: same effective duration, now stated honestly and measured on a real clock instead of ticks. */
+    (void)tries;
+    { UInt32 t0 = sil_usec_now();
+      for (;;) {
+          ssts = sil_scr_read(sc, port, SIL_SCR_STATUS);
+          if ((ssts & SIL_SSTS_DET_MASK) == SIL_SSTS_DET_READY) {
+              sil_scr_write(sc, port, SIL_SCR_ERROR, 0xFFFFFFFFUL);  /* clear SError */
+              return 1;
+          }
+          if ((UInt32)(sil_usec_now() - t0) > 1700000UL) return 0;   /* 1.7 s, as it always really was */
+      } }
 }
 
 /* Apply the 3512 R_ERR-on-DMA-activate FIS errata fix on a port
