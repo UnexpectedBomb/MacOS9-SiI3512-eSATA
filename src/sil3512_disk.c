@@ -1659,7 +1659,22 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * level would block interrupts for milliseconds per sector; 8 blocks is ~2 ms at the measured
      * 1.9 MB/s, which is affordable. Anything larger is refused and the File Manager can retry it at
      * task level, where the full budget applies. */
-    if (gSilIntLevel && nblk > kSilIntLevelMaxBlk) {
+    /* ★★★★★ v119 -- THE CAP APPLIES AT TRUE INTERRUPT LEVEL ONLY. This one-character class of bug is
+     * what has been failing every folder copy, and the driver named it itself once I finally read it:
+     *     *** LAST REJECTION: TOO BIG for interrupt level
+     *         code=4  refusals=1  lba=315568 nblk=1024  WRITE
+     *         deferred: queued=2 busy-drops=0  intTooBig=1
+     * The OS issued a 1024-block (512 KB) write at interrupt level. v115's deferral did its job -- the
+     * request WAS handed to the Deferred Task, twice over -- and then this test killed it inside that
+     * task, because gSilIntLevel is 2 there and `if (gSilIntLevel && ...)` is true for 2 as well as 1.
+     * ⇒ The whole POINT of the deferred task is that it runs with INTERRUPTS ENABLED, so a full-size
+     * transfer is exactly what it is for. Capping it there is self-defeating: it refuses the work in the
+     * one context that can safely do it, and reports a disk error to the Finder.
+     * ⇒ Level 1 (real hardware-interrupt context) still gets the 8-block cap, because there the CPU
+     * cost genuinely does block the VBL. Level 2 gets no cap at all.
+     * ⚠ Both levels keep the recovery paths blocked -- Delay() is illegal at deferred-task time too --
+     * so those guards deliberately stay on truthiness. Only the SIZE cap distinguishes 1 from 2. */
+    if (gSilIntLevel == 1 && nblk > kSilIntLevelMaxBlk) {
         gIntTooBig++; REJOP(SIL_REJ_INTTOOBIG); gSilIntLevel = 0; gInIo--; return ioErr;
     }
     gOpLba = lba; gOpNblk = nblk;                         /* v87 */
