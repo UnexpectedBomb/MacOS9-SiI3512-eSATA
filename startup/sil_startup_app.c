@@ -44,6 +44,10 @@
  * desktop-load window disrupts the card's PCI decode (m62c); the probe works only
  * because it runs later. Tunable — bump if the first mount read still bus-errors. */
 #define kSettleSeconds  20
+/* ★ v126: extra seconds granted to the USB2 activator after it publishes Gestalt('Eusb'), so its
+ * controller bring-up and volume mount are finished before we start ours. Only spent when USB2 is
+ * actually present. See the interlock note in the settle block. */
+#define kUsb2GraceSeconds 10
 
 static void PCat(Str255 d, const char *s){ short l=d[0]; while(*s&&l<255)d[++l]=(unsigned char)*s++; d[0]=(unsigned char)l; }
 static void PCatP(Str255 d, const unsigned char *ps){ short l=d[0],i,n=ps[0]; for(i=1;i<=n&&l<255;i++)d[++l]=ps[i]; d[0]=(unsigned char)l; }
@@ -84,9 +88,36 @@ int main(void)
       PCat(L,"s, then install driver + PBMountVol (app owns the mount; driver NM off)"); Out(L); }
 
     /* [0] SETTLE: yield to the system (WaitNextEvent schedules other processes, unlike a
-     * spin) so it finishes its PCI/power/ATA startup pass before we touch the card. */
-    dl = TickCount() + (long)kSettleSeconds*60;
-    while (TickCount() < dl) (void)WaitNextEvent(everyEvent, &evt, 6, NULL);
+     * spin) so it finishes its PCI/power/ATA startup pass before we touch the card.
+     *
+     * ★★★★★ v126 -- AND YIELD TO THE USB2 ACTIVATOR IF IT IS THERE. This was missed entirely on the
+     * first pass and it matters, because the sibling project ships its vehicle into the SAME FOLDER:
+     * usb2-ehci's README says "a small faceless activator in Startup Items is still required", and
+     * Startup Items launch in alphabetical order -- EHCIAutoload before SiI3512Startup. So without this,
+     * our settle window runs CONCURRENTLY with the USB2 activator doing LoadUIMForEntry, its controller
+     * bring-up, and a volume mount: two PCI drivers doing first-touch bring-up in overlapping windows,
+     * which nothing has ever tested. And this card is specifically documented as having its PCI decode
+     * disturbed during the early desktop-load window (m62c), so overlapping with more PCI activity is
+     * the last thing we want.
+     * The interlock uses the sibling's OWN published handshake: EHCIAutoload publishes Gestalt('Eusb')
+     * when its block-read service is up. Wait for that, then give it a grace period to finish mounting.
+     * If USB2 is not installed the selector never appears and we simply fall through on the ordinary
+     * settle -- so this costs nothing on a machine without it. */
+    { long gv = 0; int sawUsb2 = 0;
+      dl = TickCount() + (long)kSettleSeconds*60;
+      while (TickCount() < dl) {
+          (void)WaitNextEvent(everyEvent, &evt, 6, NULL);
+          if (Gestalt('Eusb', &gv) == noErr && gv != 0) { sawUsb2 = 1; break; }
+      }
+      if (sawUsb2) {
+          Say("[0] USB2 activator detected (Gestalt 'Eusb' published) -- letting it finish first");
+          dl = TickCount() + (long)kUsb2GraceSeconds*60;
+          while (TickCount() < dl) (void)WaitNextEvent(everyEvent, &evt, 6, NULL);
+      } else {
+          Say("[0] no USB2 activator seen; finishing the ordinary settle");
+          dl = TickCount() + (long)kSettleSeconds*60;   /* the full settle, uninterrupted */
+          while (TickCount() < dl) (void)WaitNextEvent(everyEvent, &evt, 6, NULL);
+      } }
     Say("[0] settle done");
 
     if (sil_find_node(&card)!=noErr){ Say("card NOT FOUND - quitting"); goto done; }
