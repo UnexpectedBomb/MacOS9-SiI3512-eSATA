@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "123.0", "123.0 SiI3512: the re-scan names the step it failed at, per port"
+    "124.0", "124.0 SiI3512: wait for DEVICE READY after a COMRESET, not merely not-BSY"
 };

@@ -121,6 +121,34 @@ static int wait_not_busy(sil_softc *sc, int port, UInt32 ms)
     return tf_wait(sc, port, SIL_ATA_BSY, 0, ms * 1000UL);
 }
 
+/* ★★★★★ v124 -- "NOT BUSY" IS NOT "READY", AND THAT IS WHY A RE-SCAN COULD NOT IDENTIFY THE DRIVE.
+ * The v123 instrument named the step exactly: "link up, but the device would NOT answer IDENTIFY".
+ * Mechanism: sil_port_linkup returns as soon as SStatus DET reads 3, which is when the PHY has linked
+ * -- NOT when the device has finished its own reset. Immediately afterwards the taskfile reads either
+ * 0x00 (nothing driving it yet) or 0x7F (the floating-bus pattern this project has measured on an empty
+ * port), and BOTH OF THOSE HAVE BSY CLEAR. So wait_not_busy() returns success instantly, IDENTIFY is
+ * written into a device that is not listening, and the wait_drq() after it times out.
+ * ⇒ WHY IT ONLY EVER FAILED ON A RESCAN: on a cold boot the whole remainder of the boot elapses between
+ * link-up and IDENTIFY, so the device is genuinely ready by the time we ask. On a rescan, IDENTIFY runs
+ * microseconds later. The bug was always there; only the timing exposed it.
+ * ⇒ THE FIX IS TO ASK THE RIGHT QUESTION: a device is ready when BSY is CLEAR *and* DRDY is SET, and
+ * when the status is not one of the patterns that mean "nobody is driving these lines". The ATA spec
+ * allows a device tens of seconds to come ready after a reset, so the caller's generous timeout is
+ * exactly right -- it was simply being satisfied by a value that meant nothing. */
+static int wait_ready(sil_softc *sc, int port, UInt32 ms)
+{
+    UInt32 t0 = sil_usec_now(), spins = 0;
+    for (;;) {
+        UInt8 st = tf_r8(sc, port, SIL_TF_STATUS);
+        if (st != 0x00 && st != 0xFF && st != 0x7F &&
+            !(st & SIL_ATA_BSY) && (st & SIL_ATA_DRDY)) return 1;
+        if (++spins >= 64) {
+            spins = 0;
+            if ((UInt32)(sil_usec_now() - t0) > ms * 1000UL) return 0;
+        }
+    }
+}
+
 /* Spin until DRQ sets with BSY clear (data ready), or timeout. */
 static int wait_drq(sil_softc *sc, int port, UInt32 ms)
 {
@@ -134,7 +162,11 @@ int sil_ata_identify(sil_softc *sc, int port, UInt16 *id256)
 
     TF_SITE(5);                                   /* v84: IDENTIFY (scan path) */
     tf_w8(sc, port, SIL_TF_DEVICE, SIL_DEV_LBA);      /* select drive 0, LBA   */
-    if (!wait_not_busy(sc, port, 20000)) return 0;    /* v82: longer patience (GC stalls); the full
+    /* ★ v124: wait_READY, not wait_not_busy -- see the long note at wait_ready(). An unready taskfile
+     * reads 0x00 or 0x7F, both BSY-clear, so the old check passed instantly on a device that had just
+     * been COMRESET and was not listening yet. That is the whole reason a port re-scan could bring the
+     * link up and then fail to IDENTIFY the very drive that was sitting there. */
+    if (!wait_ready(sc, port, 20000)) return 0;       /* v82: longer patience (GC stalls); the full
                                                        * erratum treatment lives in sil_ata_rw_dma --
                                                        * this PIO path has no DMA engine in flight */
     tf_w8(sc, port, SIL_TF_COMMAND, SIL_CMD_IDENTIFY);
