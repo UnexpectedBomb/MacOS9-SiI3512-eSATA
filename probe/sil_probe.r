@@ -13,5 +13,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512Probe") {
     0x01, 0x00, development, 0x00, verUS,
-    "109.0", "109.0 SiI3512: last 8 Status/Control csCodes in the health block (DFA crashes at LAUNCH)"
+    "110.0", "110.0 SiI3512: health block reports its own build; last 8 Status/Control csCodes"
 };

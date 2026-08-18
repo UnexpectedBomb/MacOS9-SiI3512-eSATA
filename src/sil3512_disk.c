@@ -850,7 +850,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
     gCsLog.magic = SIL_RING_MAGIC /* v103: 'Si3M' -- the record grew, so old dumpers must refuse */;
     gCsLog.count = 0; gCsLog.cap = SIL_CS_CAP;
     (void)NewGestaltValue('Si3L', (long)&gCsLog);   /* selector unchanged: it names the ring, not its layout */
-    gHealth.magic = SIL_HEALTH_MAGIC; gHealth.ver = 104;
+    gHealth.magic = SIL_HEALTH_MAGIC; gHealth.ver = SIL_DRIVER_VERNUM;
     (void)NewGestaltValue('Si3H', (long)&gHealth);  /* v104: the health block (see SilHealth) */
 #if SIL_DIAG_PAGEPROBE
     gPageRec.magic = 0x53695067UL /* 'SiPg' */; gPageRec.seq = 0;   /* mount-verdict stash */

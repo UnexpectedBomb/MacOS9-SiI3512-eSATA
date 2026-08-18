@@ -290,7 +290,12 @@ int main(void)
             const SilHealthMirror *H = (const SilHealthMirror *)hAddr;
             if (H->magic != 0x53693348UL) Say("    'Si3H' magic mismatch -- skipping health block.");
             else { Str255 L;
-              Say("    -- DRIVER HEALTH --");
+              /* ★ v110: print the build that produced this block. A dump that cannot identify its own
+               * layout is unreadable the moment the struct grows -- exactly what happened to the v109
+               * csCode tail. */
+              { Str255 V; V[0]=0; PCat(V,"    -- DRIVER HEALTH (block from driver v");
+                PCatDec(V,(long)H->ver); PCat(V,") --"); Out(V); }
+              if (H->ver < 110) Say("    ⚠ pre-v110 driver: the csCode tail below may not exist.");
               L[0]=0; PCat(L,"    re-entrancy: inIo="); PCatDec(L,(long)H->inIo);
               PCat(L,"  MAX="); PCatDec(L,(long)H->inIoMax);
               PCat(L,"  refused="); PCatDec(L,(long)H->reentryRefused);
