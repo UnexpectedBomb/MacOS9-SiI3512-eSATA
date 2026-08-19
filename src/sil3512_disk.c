@@ -2020,16 +2020,36 @@ OSStatus sil_disk_scan_and_add(short refNum)
 
                     /* ---- PHASE B: only if a single sector works. Escalate cap; stop at first fail. ---- */
                     if (phaseAok && !aborted) {
-                        static const UInt8  lats[]  = { 16, 64, 128 };
-                        static const UInt32 fifos[] = { 0x0202UL, 0x0808UL, 0x1010UL };
-                        static const UInt32 caps[]  = { 2UL, 4UL, 8UL, 16UL, 24UL };
+                        /* ★★★★★ v143 -- EXTEND THE CAP LADDER ABOVE 24, AND DROP THE FIFO AXIS.
+                         * v142's 9-point grid was clean and monotonic IN LATENCY ONLY:
+                         *     latency 16 -> cap 2   |  latency 64 -> cap 8..16  |  latency 128 -> cap 24
+                         * and all three FIFO values gave IDENTICAL results at every latency, so the FIFO
+                         * threshold is irrelevant here and the axis is wasted attempts. It is bus-hold
+                         * time: more PCI clocks per grant means more drain per grant, so the card's FIFO
+                         * never overruns on a fast (unmapped) read. That is v96's mechanism confirmed,
+                         * and it explains v96's error -- it swept latency at low MAPPED LBAs where
+                         * delivery is slow and 16 sufficed, then shipped "cap=24, latency=16".
+                         * ⚠ WHY THE CEILING MATTERS RATHER THAN JUST BEING NICE: v129's rule is that the
+                         * cap and the request gate must move together. With cap=24 and the gate at 96
+                         * blocks, a 25..96 block request splits into MULTIPLE chunks -- and multi-chunk
+                         * DMA is what v127 proved wedges. So either the gate drops to 24 (DMA only for
+                         * <=12 KB requests) or the cap rises to 96. cap=24 was merely the top of v142's
+                         * ladder, not a measured hardware limit, so measure the real one. */
+                        static const UInt8  lats[]  = { 128, 192, 240 };
+                        static const UInt32 fifos[] = { 0x0202UL };
+                        static const UInt32 caps[]  = { 24UL, 32UL, 48UL, 64UL, 96UL, 128UL };
                         int fi, li, ci, bestCap = 1; UInt8 bestLat = 16; UInt32 bestFifo = 0x0202UL;
                         UInt32 bestKbps = 0;
-                        D1S("  PHASE B: escalating cap per (fifo,latency); first failure ends that row.");
-                        for (fi = 0; fi < 3 && !aborted; fi++) {
+                        D1S("  PHASE B: escalating cap per latency; first failure ends that row.");
+                        D1S("  ⚠ READ cap=128 SEPARATELY: 128 sect = 65536 B, and a single PRD entry");
+                        D1S("    encodes at most 65535 B (v128 saw 0/6 there). If 128 fails but 96");
+                        D1S("    passes, that is the PRD length field, NOT a bus-hold limit -- and 96");
+                        D1S("    is the useful answer anyway, since it equals kSilDmaMaxReq and the");
+                        D1S("    staging buffer holds 128 blocks.");
+                        for (fi = 0; fi < 1 && !aborted; fi++) {
                           for (li = 0; li < 3 && !aborted; li++) {
                             UInt32 maxOk = 1UL;
-                            for (ci = 0; ci < 5; ci++) {
+                            for (ci = 0; ci < 6; ci++) {
                                 UInt32 n = caps[ci]; int ok2 = 1; UInt32 t0, el;
                                 if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
                                 gSilFifoCfg = fifos[fi]; (void)sil_pci_set_latency(lats[li]);
