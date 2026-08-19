@@ -1955,6 +1955,13 @@ OSStatus sil_disk_scan_and_add(short refNum)
                           PApp(L,"  mismatch="); PAppN(L,(long)mism);
                           PApp(L,"  shorts+"); PAppN(L,(long)(gSil.dmaShorts - s0));
                           PApp(L,"  wedges+"); PAppN(L,(long)(gSil.wedgeResets - w0));
+                          /* v137: WHAT DID THE DEVICE COME BACK AS? Printed, not inferred. 0x51 =
+                           * BSY0/DRDY1/ERR1 means the COMRESET left ERR latched, which is exactly the
+                           * state that used to make every following entry poll refuse instantly. */
+                          { extern UInt32 gLastRecovStatus;
+                            PApp(L,"  recovStatus=0x"); PAppHex(L, gLastRecovStatus);
+                            PApp(L, (gLastRecovStatus == 0xFFFFUL) ? " (no recovery ran)"
+                                  : (gLastRecovStatus & 0x01UL) ? " (ERR STILL SET)" : " (ERR clear)"); }
                           if (ms) { PApp(L,"  "); PAppN(L,(long)((kb * 1000UL) / ms)); PApp(L," KB/s"); }
                           DWriteRaw(L);
                           if (fails) { L[0]=0; PApp(L,"    first failure at lba ");

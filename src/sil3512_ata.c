@@ -149,6 +149,38 @@ static int wait_ready(sil_softc *sc, int port, UInt32 ms)
     }
 }
 
+/* ★★★★★ v137 -- AN ENTRY POLL MUST NOT REFUSE A COMMAND BECAUSE THE *PREVIOUS* ONE FAILED.
+ * tf_wait() bails the instant ERR is set. For a COMPLETION wait that is right. For an ENTRY poll it is
+ * wrong, and it is the phantom-failure engine this project spent five builds chasing:
+ *   ATA ERR is status ABOUT THE LAST COMMAND, and the spec clears it when the host writes the Command
+ *   register. A drive sitting at 0x51 (BSY=0, DRDY=1, ERR=1 -- the canonical "last command aborted")
+ *   is perfectly able to accept a new command; issuing one is what clears ERR.
+ * So after one genuine failure, every following op was refused in MICROSECONDS by its own entry poll,
+ * each refusal costing a COMRESET: v134's region 2 logged shorts+1 with wedges+12 in ~427 ms. One real
+ * failure, eleven phantoms. It is also why v132 showed "PIO=FAIL" at high LBAs -- PIO's entry poll uses
+ * the same tf_wait -- which I misreported as a high-LBA addressing defect.
+ * ⚠ AND IT IS WHY v136's FIX WAS INSUFFICIENT: wait_ready() requires BSY clear and DRDY set but says
+ * NOTHING about ERR, so 0x51 satisfies it. Recovery would declare success and the next entry poll would
+ * refuse anyway. Caught by a second verification pass before the run, not after.
+ * Floating-bus patterns stay excluded (the v124 lesson): 0x00/0xFF/0x7F all have BSY clear and mean
+ * "nobody is driving these lines", not "ready". */
+static int wait_entry_ready(sil_softc *sc, int port, UInt32 ms)
+{
+    UInt32 t0 = sil_usec_now(), spins = 0;
+    for (;;) {
+        UInt8 st = tf_r8(sc, port, SIL_TF_STATUS);
+        if (st != 0x00 && st != 0xFF && st != 0x7F && !(st & SIL_ATA_BSY)) return 1;
+        if (++spins >= 64) {
+            spins = 0;
+            if ((UInt32)(sil_usec_now() - t0) > ms * 1000UL) return 0;
+        }
+    }
+}
+
+/* v137: the taskfile status observed at the last recovery, so a measurement build can PRINT what the
+ * device actually came back as instead of anyone inferring it. 0xFFFF = never recovered this session. */
+UInt32 gLastRecovStatus = 0xFFFFUL;
+
 /* Spin until DRQ sets with BSY clear (data ready), or timeout. */
 static int wait_drq(sil_softc *sc, int port, UInt32 ms)
 {
@@ -245,7 +277,9 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
     if (gDmaVerbose) { sil_dbg("phase1-entry lba", lba); sil_dbg("  nsect", (unsigned long)count);
                        sil_dbg("  bmdma-st", (unsigned long)sil_r8(sc->bar5, bm + SIL_BMDMA_STATUS)); }
     TF_SITE(1);                                   /* v84: entry ready-poll */
-    if (!wait_not_busy(sc, port, 20000)) {
+    /* v137: wait_entry_ready, NOT wait_not_busy -- a stale ERR from the previous command must not
+     * refuse this one. See the long note at wait_entry_ready(). */
+    if (!wait_entry_ready(sc, port, 20000)) {
         /* ★ v82 -- device still busy at op entry (DRAM-less-SSD GC stalls run for seconds; the TEAM
          * drive only started stalling once its FTL had real state -- which is why the only clean
          * session ever was on the EMPTY volume). Do NOT touch the taskfile again: COMRESET the port
@@ -278,7 +312,8 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
          * only claims success once the device is genuinely ready, which is also when it has cleared ERR. */
         if (!gSilIntLevel && sil_port_linkup(sc, port)) {
             sc->port[port].present = 1;
-            (void)wait_ready(sc, port, 2000);      /* let the device finish its reset + drop ERR */
+            (void)wait_ready(sc, port, 2000);      /* let the device finish its reset */
+            gLastRecovStatus = (UInt32)tf_r8(sc, port, SIL_TF_STATUS);   /* v137: witness it */
         }
         sc->wedgeResets++;
         return 0;
@@ -447,6 +482,7 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
             if (!gSilIntLevel && sil_port_linkup(sc, port)) {
                 sc->port[port].present = 1;
                 (void)wait_ready(sc, port, 2000);
+                gLastRecovStatus = (UInt32)tf_r8(sc, port, SIL_TF_STATUS);
             }
             sc->wedgeResets++;
             sc->dmaShorts++;
