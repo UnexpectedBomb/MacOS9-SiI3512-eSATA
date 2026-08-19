@@ -28,7 +28,7 @@ Every check here maps to a REAL regression that cost a boot:
 
 Exit status 0 = safe to stage. Non-zero = do not stage.
 """
-import re, subprocess, sys
+import os, re, subprocess, sys
 
 LATENCY_CEILING = 128
 WORST_CASE_LIMIT_S = 60
@@ -78,6 +78,16 @@ def main():
         block_name = sys.argv[sys.argv.index("--block") + 1]
     src = open(srcpath, encoding="utf-8").read()
     msgs = []
+
+    # ⚠ REFUSE A STALE PEF. On 2026-08-19 this script reported "all checks passed" for a source tree
+    # that DID NOT COMPILE: it read the PEF left over from the previous successful build. A guard that
+    # validates yesterday's binary against today's source is worse than no guard.
+    try:
+        if os.path.getmtime(pefpath) < os.path.getmtime(srcpath):
+            fail(msgs, "the PEF is OLDER than the source -- this build did not compile, or was not "
+                       "rebuilt. Every check below would describe a stale binary.")
+    except OSError as _e:
+        fail(msgs, "cannot stat the PEF or source (%s)" % _e)
 
     # ---- 1. latency ceiling, anywhere in the file -------------------------------------------
     bad_lat = []
@@ -270,6 +280,14 @@ def main():
     absent = sorted(s for s in lits if s not in raw)
     if not lits:
         msgs.append(("warn", "no long log literals found to verify (check the regex if unexpected)"))
+    elif lits and max(lits, key=len) in absent:
+        # ⚠ "ALL absent" was too brittle: a literal shared with code OUTSIDE the block (e.g. "READ THIS
+        # AS", which the v153 close-census also uses) makes it 20/21 and reads as a partial edit. The
+        # robust proxy for "is this block in the binary" is its LONGEST literal, which is far too
+        # specific to appear anywhere else.
+        msgs.append(("ok", "the %s block is compiled OUT of this PEF (its longest literal is absent; "
+                           "%d/%d absent overall) -- expected for a release build"
+                           % (block_name, len(absent), len(lits))))
     elif len(absent) == len(lits):
         # ALL absent = the block is compiled out, which is exactly right for a release build.
         # PARTIAL absence is the dangerous case: a silent no-op edit. Distinguish them, because

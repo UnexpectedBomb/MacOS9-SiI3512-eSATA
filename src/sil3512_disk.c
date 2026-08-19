@@ -548,9 +548,42 @@ static void D1Global(const char *tag) { (void)tag; }
  * Closing the file is unambiguously correct regardless of what the crash turns out to be. ORDER
  * MATTERS: clear the refnum FIRST so no later code path can write through a stale one, THEN close.
  * gLogQuiet is set too, so even a path that ignores gDLog cannot reach the File Manager. */
+static UInt32 gLvl0Dma = 0, gLvl0Pio = 0;   /* v153: task-level      production ops by transport */
+static UInt32 gLvlNDma = 0, gLvlNPio = 0;   /* v153: deferred/interrupt production ops by transport */
+
 void sil_disk_shutdown(void)
 {
     short f = gDLog;
+    /* ★★★★★ v153 -- DUMP THE PRODUCTION COUNTERS HERE, THE ONE PLACE IT IS SAFE.
+     * Production I/O has been unobservable for this entire investigation: DWriteRaw returns early on
+     * gLogQuiet, which is set at the end of kInitialize -- and that gate is a SAFETY mechanism, because
+     * disk_io is reachable from the deferred path and logging there is a File Manager call inside a
+     * File Manager call chain. My v152 "production logger" was exactly that latent hang and only
+     * gLogQuiet stopped it firing.
+     * shutdown runs at close (an eject, or unmount) and already calls FSClose, so the File Manager is
+     * legal here. Counters are accumulated as pure memory writes during I/O and printed once, here.
+     * ⇒ TO READ THEM: mount, do the work, then EJECT the disk. The counters land in the log. */
+    if (f) {
+        Str255 L;
+        gLogQuiet = 0;                     /* legal at close; re-quieted below */
+        L[0]=0; PApp(L,"=== v153 PRODUCTION CENSUS (at close) ===");
+        { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
+        L[0]=0; PApp(L,"  task level   : DMA="); PAppN(L,(long)gLvl0Dma);
+        PApp(L,"  PIO="); PAppN(L,(long)gLvl0Pio);
+        { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
+        L[0]=0; PApp(L,"  deferred/int : DMA="); PAppN(L,(long)gLvlNDma);
+        PApp(L,"  PIO="); PAppN(L,(long)gLvlNPio);
+        { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
+        L[0]=0; PApp(L,"  fallbacks="); PAppN(L,(long)gSil.pioFallbacks);
+        PApp(L,"  shorts="); PAppN(L,(long)gSil.dmaShorts);
+        PApp(L,"  wedges="); PAppN(L,(long)gSil.wedgeResets);
+        { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
+        L[0]=0; PApp(L,"  READ THIS AS: deferred DMA>0 means the Finder's async I/O reaches DMA;");
+        { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
+        L[0]=0; PApp(L,"    deferred PIO>0 with DMA=0 means it never does, whatever the throughput felt like.");
+        { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
+        (void)FlushVol(NULL, gDVol);
+    }
     gDLog = 0;                 /* nobody can log from here on, including via DWriteRaw */
     gLogQuiet = 1;
     if (f) { (void)FSClose(f); (void)FlushVol(NULL, gDVol); }
@@ -1053,7 +1086,6 @@ static UInt32 gDmaWrites = 0, gPioWrites = 0;  /* write census -- split out at v
  * DMA writes have never been measured and v129 corrupted a volume when they were enabled by omission. */
 int gSilTestForceDmaReads = 0;
 static UInt32 gRateGood = 0, gRateTried = 0;   /* v145: per-cap success rate, printed after restore */
-static UInt32 gProdLogged = 0;   /* v152: bounded production-op trace, survives gLogQuiet */
 static UInt32 gFailLogged = 0;   /* v132: bounded count of failure lines written */
 static UInt32 gPioByLevel = 0;   /* requests forced to PIO purely by the execution-level rule */
 UInt32 gCensusBlk[7] = {0,0,0,0,0,0,0};          /* published as Gestalt 'Si3W'; live, not scan-only */
@@ -1196,6 +1228,11 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
      * wedgeResets moved, which is the only positive evidence that the DMA engine was involved at all. */
     if (isWrite) { if (gPioThisReq) gPioWrites++; else gDmaWrites++; }
     else         { if (gPioThisReq) gPioReqs++;   else gDmaReqs++;   }
+    /* ★ v153: production behaviour, split by EXECUTION LEVEL, as pure memory writes. The whole v152
+     * question -- does the Finder's deferred I/O actually reach DMA -- is answerable from these four
+     * counters, and they cannot hang anything. */
+    if (gSilIntLevel == 0UL) { if (gPioThisReq) gLvl0Pio++; else gLvl0Dma++; }
+    else                     { if (gPioThisReq) gLvlNPio++; else gLvlNDma++; }
     /* keep the memory census live so it is readable after a Finder copy, not just after the scan */
     gCensusBlk[0] = gDmaReqs;   gCensusBlk[1] = gPioReqs;
     gCensusBlk[2] = gDmaWrites; gCensusBlk[3] = gPioWrites;
@@ -1838,7 +1875,19 @@ OSStatus sil_disk_scan_and_add(short refNum)
          * "cap=96 sectors, latency=16" while the code set cap=128/latency=16 -- a log that lied about
          * its own configuration, which is how the v150 misconfiguration survived a five-test
          * hardening pass unnoticed. */
-        { Str255 L; L[0]=0; PApp(L,"*** shipping config: chunk cap=");
+        /* ★ v153: PROVE the 3512 errata workaround is in force, do not assume it. sfis_cfg is read back
+     * after the write; if after != (before & ~3) the quirk did not take and DMA is running without the
+     * one fix this chip specifically needs. Logged at scan time, where the File Manager is legal. */
+    { Str255 L; int q;
+      for (q = 0; q < SIL3512_N_PORTS; q++) {
+          if (!gSil.port[q].present) continue;
+          L[0]=0; PApp(L,"RERR_ON_DMA_ACT quirk port "); PAppN(L,(long)q);
+          PApp(L,": sfis_cfg before=0x"); PAppHex(L, gSil.sfisBefore[q]);
+          PApp(L,"  after=0x"); PAppHex(L, gSil.sfisAfter[q]);
+          PApp(L, ((gSil.sfisAfter[q] & 0x3UL) == 0UL) ? "  IN FORCE" : "  !! NOT APPLIED");
+          DWriteRaw(L);
+      } }
+    { Str255 L; L[0]=0; PApp(L,"*** shipping config: chunk cap=");
           PAppN(L,(long)gSilMaxSect); PApp(L," sect, latency=");
           PAppN(L,(long)kSilDmaLatency); PApp(L,", DMA gate=<=");
           PAppN(L,(long)kSilDmaMaxReq); PApp(L," blk ***"); DWriteRaw(L); }
@@ -3352,27 +3401,18 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * failure" mistake I made at v132.
      * 8 lines, unconditional, bounded -- enough to see the transport and execution level of real I/O
      * without recreating the 190 ms-per-line boot stall. */
-    if (gProdLogged < 8UL) {
-        Str255 M; M[0]=0; gProdLogged++;
-        PApp(M,"PROD op#"); PAppN(M,(long)gProdLogged);
-        PApp(M, isWrite ? "  WRITE" : "  READ");
-        PApp(M,"  lba="); PAppN(M,(long)lba);
-        PApp(M,"  n="); PAppN(M,(long)nblk);
-        PApp(M,"  via "); PApp(M, gPioThisReq ? "PIO" : "DMA");
-        PApp(M,"  intLevel="); PAppN(M,(long)gSilIntLevel);
-        PApp(M,"  ret="); PAppN(M,(long)ok);
-        if (gPioThisReq) {          /* say WHICH gate term sent it to PIO */
-            PApp(M,"  why=");
-            if (gSilUsePio)                          PApp(M,"globalPIO");
-            else if (isWrite && !kSilDmaWriteProven) PApp(M,"writesUnproven");
-            else if (!isWrite && !kSilDmaReadProven) PApp(M,"readsUnproven");
-            else if (nblk > kSilDmaMaxReq)           PApp(M,"tooBig");
-            else if (gSilIntLevel == 1UL)            PApp(M,"hwIntLevel");
-            else if (gSilIntLevel != 0UL)            PApp(M,"deferredBlocked");
-            else                                     PApp(M,"unknown");
-        }
-        DWriteRaw(M);
-    }
+    /* ★★★★★ v153 -- THE v152 PRODUCTION LOGGER IS REMOVED, AND IT WAS A LATENT HANG.
+     * It called DWriteRaw from disk_io, which is reachable from the DEFERRED path -- a File Manager
+     * call from inside a File Manager call chain. This project has hung a machine three times on
+     * exactly that ([[reference_os9_no_filemgr_at_interrupt]]), and the CMakeLists says it plainly:
+     * "sil_disk_status/control/read/write are called BY THE FILE MANAGER, so any logging reachable
+     * from DoDriverIO is inside an FM call chain, not merely at task level."
+     * It never fired only because DWriteRaw begins "if (!gDLog || gLogQuiet) return" and gLogQuiet is
+     * set at the end of kInitialize. An existing safety gate caught my mistake; that is luck, not
+     * design, and it is also why NO per-operation line has appeared in any log this whole
+     * investigation -- I have been diagnosing production I/O from a scan-end census.
+     * ⇒ Production behaviour is now recorded in MEMORY (pure writes, hang-safe) and dumped once from
+     * sil_disk_shutdown, which runs at close and already calls FSClose, so logging there is legal. */
     if (ok <= 0 && gFailLogged < 12) {
         Str255 M; M[0]=0; gFailLogged++;
         PApp(M,"!! I/O FAILED #"); PAppN(M,(long)gFailLogged);

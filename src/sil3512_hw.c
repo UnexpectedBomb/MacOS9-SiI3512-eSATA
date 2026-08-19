@@ -73,11 +73,26 @@ int sil_port_linkup(sil_softc *sc, int port)
 
 /* Apply the 3512 R_ERR-on-DMA-activate FIS errata fix on a port
  * (sata_sil.c: if (sfis_cfg & 3) == 1, clear the low two bits). */
+/* ★★★★★ v153 -- THE 3512 ERRATA WORKAROUND HAD THREE DEFECTS AND MAY NEVER HAVE BEEN IN FORCE.
+ * docs/SERITEK-SHORTCUT.md predicted our exact symptom: the SiI3512 needs the RERR_ON_DMA_ACT
+ * workaround that the 3112 does not, and without it a driver can "boot yet be unreliable UNDER DMA
+ * LOAD on the 3512". That is the truncation this investigation has been chasing since v92.
+ *   1. CONDITIONAL. It only wrote when (tmp & 3) == 1. After a COMRESET clears the field to 0 the
+ *      condition is false and it did nothing at all.
+ *   2. APPLIED BEFORE THE COMRESET. sil_hc_init called it, then sil_port_linkup -- and v94 already
+ *      established that a COMRESET clears the FIFO threshold and xfer_mode, which is exactly why
+ *      sil_program_xfer_mode sits AFTER linkup. sfis_cfg (0x14C/0x1CC) lives in the same SATA block
+ *      as SControl, so a reset issued through SControl plausibly clears its siblings too.
+ *   3. NO READBACK. Nothing ever verified the write landed, so "we handle this" was an assumption.
+ * ⇒ Unconditional now (clearing the low two bits is idempotent), applied AFTER link-up, re-applied by
+ * sil_program_port_cfg on every recovery path, and the before/after values are STORED so the scan can
+ * log them. "Applied" must be provable by reading the register back. */
 static void sil_apply_rerr_quirk(sil_softc *sc, int port)
 {
-    UInt32 tmp = sil_r32(sc->bar5, kSilPort[port].sfis_cfg);
-    if ((tmp & 0x3) == 0x1)
-        sil_w32(sc->bar5, kSilPort[port].sfis_cfg, tmp & ~0x3UL);
+    UInt32 before = sil_r32(sc->bar5, kSilPort[port].sfis_cfg);
+    sil_w32(sc->bar5, kSilPort[port].sfis_cfg, before & ~0x3UL);
+    sc->sfisBefore[port] = before;
+    sc->sfisAfter[port]  = sil_r32(sc->bar5, kSilPort[port].sfis_cfg);
 }
 
 /* ★ v94: the two experiment knobs. Defaults are the ANSWER CANDIDATES, not the old behaviour:
@@ -149,6 +164,11 @@ void sil_program_port_cfg(sil_softc *sc, int port)
 {
     sil_program_fifo(sc, port);
     sil_program_xfer_mode(sc, port);
+    /* ★ v153: and the 3512 errata workaround, which was MISSING here. This function is called after
+     * every recovery COMRESET precisely because a reset clears port configuration -- leaving the one
+     * quirk that the 3512 specifically needs out of it made DMA unreliable exactly when it had just
+     * been recovered. */
+    sil_apply_rerr_quirk(sc, port);
 }
 
 /* ★★★ v76 — MASK the IDE interrupts. INVERTED from every version before it, which UNMASKED them
@@ -203,8 +223,10 @@ OSStatus sil_hc_init(sil_softc *sc)
     sc->nPorts = SIL3512_N_PORTS;
     for (port = 0; port < SIL3512_N_PORTS; port++) {
         sil_program_fifo(sc, port);
-        sil_apply_rerr_quirk(sc, port);
         sc->port[port].present = (UInt8)sil_port_linkup(sc, port);
+        /* ★ v153: AFTER link-up, not before. The COMRESET inside sil_port_linkup was clearing it --
+         * the same reason sil_program_xfer_mode is ordered after this call. */
+        sil_apply_rerr_quirk(sc, port);
         /* v94: AFTER link-up -- the mode register is meaningless (and possibly reset) until the PHY
          * is up and the device is addressable, and hc_init's own COMRESET happens right above. */
         sil_program_xfer_mode(sc, port);
