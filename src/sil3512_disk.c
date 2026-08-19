@@ -234,6 +234,37 @@ static void DLogOpen(void)
 #define SIL_DMA_MAPTEST 0
 #endif
 
+/* ★★★★★ v140 -- TUNE THE DATAFLOW AT A FAILING ADDRESS, WHICH IS THE ONE PLACE v96 NEVER LOOKED.
+ * THE REMAIN COUNTER SETTLED THE MECHANISM. v139's autopsy, printing values the driver had captured
+ * since v94 and nobody had ever read:
+ *     bmStAtFail=0x05 (ACTIVE|IRQ)   remain=0x80002104 / 0x80002204   req=12288 B
+ * Bit 31 is EOT, so 8452 and 8708 bytes were still outstanding: the drive delivered ~3836 and ~3580
+ * bytes and stopped. NOT a refusal -- a TRUNCATION. And 3836 is not a multiple of 512, so it truncated
+ * MID-SECTOR, which no ATA-level rejection or addressing fault can do; those end on a command boundary.
+ * Mid-sector truncation with ACTIVE|IRQ is dataflow, and v96 already named the mechanism: "the SATA link
+ * outruns this card's drain to a shared 33 MHz PCI bus, so a command longer than the card's bus-hold
+ * budget overruns the FIFO and truncates".
+ * WHY IT LOOKS ADDRESS-CORRELATED, which is what misled me for four builds: above the boundary the
+ * blocks are unmapped, so the drive returns zeros INSTANTLY from its controller instead of reading NAND.
+ * Fast delivery is the worst case for a FIFO overrun. Below the boundary the NAND read paces the drive
+ * and the card keeps up. That single idea accounts for every observation: the address correlation, the
+ * non-power-of-two boundary (~57.49M, reproducible across v138 and v139 to ~3000 blocks), the mid-sector
+ * truncation, PIO's total immunity (host-paced, one word at a time -- an overrun is impossible), the
+ * absence of corruption, and DFA dying only when it walks unmapped regions.
+ * ⇒ AND IT SAYS WHY v96'S SWEEP MISSED IT: v96 swept cap and latency at LOW, MAPPED LBAs -- the
+ * slow-delivery case. The fast-delivery case was never in its test set, so cap=24 / latency=16 was
+ * tuned against the easy half of the workload.
+ * THIS RUN sweeps all THREE dataflow knobs at an LBA that is KNOWN to fail:
+ *   gSilMaxSect  command size   -- fewer bytes per command = less to overrun
+ *   PCI latency  bus-hold budget -- longer hold = more drain per grant
+ *   gSilFifoCfg  FIFO threshold  -- when the card starts draining (v91 derived it from cache-line size)
+ * Read-only, content-checked against a PIO reference. If any combination survives, DMA becomes viable
+ * everywhere and the throughput at that setting is the prize; if none does, DMA is not usable on this
+ * card for unmapped reads and PIO stays, which is a real answer too. */
+#ifndef SIL_DMA_TUNE
+#define SIL_DMA_TUNE 0
+#endif
+
 #ifndef SIL_LOG_LEVEL
 #define SIL_LOG_LEVEL 2
 #endif
@@ -1856,6 +1887,99 @@ OSStatus sil_disk_scan_and_add(short refNum)
               PApp(L," ***"); DWriteRaw(L);
             }
 
+#if SIL_DMA_TUNE
+            /* ---- v140: dataflow tuning at a KNOWN-FAILING LBA. READ-ONLY. ---- */
+            {
+                extern UInt32 gSilFifoCfg;
+                UInt32 tgt = 117220824UL;      /* failed in v134, v137 and v139 */
+                static const UInt32 caps[] = { 24UL, 16UL, 12UL, 8UL, 4UL, 2UL, 1UL };
+                static const UInt8  lats[] = { 16, 64, 128, 240 };
+                static const UInt32 fifos[] = { 0x0202UL, 0x0808UL, 0x1010UL, 0x1F1FUL };
+                const int nc = 7, nl = 4, nf = 4;
+                Ptr ref = NewPtrSysClear(24UL * 512UL);
+                Ptr got = NewPtrSysClear(24UL * 512UL);
+                int refOk = 0, ci, li, fi, bestCap = 0; UInt8 bestLat = 0; UInt32 bestFifo = 0, bestKbps = 0;
+                D1S("--- v140 DATAFLOW TUNE at a KNOWN-FAILING LBA (cap x latency x FIFO, read-only) ---");
+                { Str255 L; L[0]=0; PApp(L,"  target lba "); PAppN(L,(long)tgt);
+                  PApp(L,"  -- PIO reference FIRST, before any DMA disturbs the port"); DWriteRaw(L); }
+                if (!ref || !got) D1S("  (alloc failed -- skipped)");
+                else {
+                    /* ★ PIO reference BEFORE any DMA. v139 took its PIO save AFTER two failed DMA
+                     * reads + COMRESETs and the PIO read then failed -- so that failure said nothing
+                     * about PIO at that address. Order matters; take the clean reading first. */
+                    gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSilMaxSect = 24UL;
+                    refOk = disk_rw(p, tgt, 24UL, (UInt8 *)ref, 0);
+                    { Str255 L; L[0]=0; PApp(L,"  PIO reference read (undisturbed) = ");
+                      PApp(L, refOk ? "ok -- content oracle available" : "FAILED -- no oracle this run");
+                      DWriteRaw(L); }
+                    for (fi = 0; fi < nf; fi++) {
+                      for (li = 0; li < nl; li++) {
+                        for (ci = 0; ci < nc; ci++) {
+                            UInt32 n = caps[ci], k, t0, el; int ok = 0, same = 1;
+                            /* apply the three knobs, then re-program the port so they take effect */
+                            gSilFifoCfg = fifos[fi];
+                            (void)sil_pci_set_latency(lats[li]);
+                            sil_program_port_cfg(&gSil, p);
+                            gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0; gSil.dmaShorts = 0;
+                            gSilMaxSect = n;
+                            t0 = sil_usec_now();
+                            for (k = 0; k < 3UL; k++) {
+                                UInt32 i;
+                                for (i = 0; i < n * 512UL; i++) ((UInt8 *)got)[i] = 0;
+                                if (!disk_rw(p, tgt, n, (UInt8 *)got, 0)) {
+                                    (void)sil_port_linkup(&gSil, p);
+                                    sil_program_port_cfg(&gSil, p);
+                                    break;
+                                }
+                                ok++;
+                                if (refOk)
+                                    for (i = 0; i < n * 512UL; i++)
+                                        if (((UInt8 *)got)[i] != ((UInt8 *)ref)[i]) { same = 0; break; }
+                            }
+                            el = (UInt32)(sil_usec_now() - t0);
+                            if (ok == 3 && same) {
+                                UInt32 ms = el / 1000UL;
+                                UInt32 kb = (n * 3UL) / 2UL;
+                                UInt32 kbps = ms ? (kb * 1000UL) / ms : 0;
+                                Str255 L; L[0]=0;
+                                PApp(L,"  *** SURVIVES: cap="); PAppN(L,(long)n);
+                                PApp(L,"  latency="); PAppN(L,(long)lats[li]);
+                                PApp(L,"  fifo=0x"); PAppHex(L, fifos[fi]);
+                                PApp(L,"  3/3 content OK  "); PAppN(L,(long)kbps);
+                                PApp(L," KB/s ***"); DWriteRaw(L);
+                                if (n > (UInt32)bestCap) { bestCap = (int)n; bestLat = lats[li];
+                                                           bestFifo = fifos[fi]; bestKbps = kbps; }
+                            }
+                        }
+                      }
+                    }
+                    { Str255 L; L[0]=0;
+                      if (bestCap) {
+                          PApp(L,"  *** BEST SURVIVING CONFIG: cap="); PAppN(L,(long)bestCap);
+                          PApp(L," latency="); PAppN(L,(long)bestLat);
+                          PApp(L," fifo=0x"); PAppHex(L, bestFifo);
+                          PApp(L,"  "); PAppN(L,(long)bestKbps); PApp(L," KB/s ***"); DWriteRaw(L);
+                          D1S("  => DMA IS TUNABLE for the fast-delivery case; this config is the candidate.");
+                      } else {
+                          PApp(L,"  *** NO COMBINATION SURVIVED -- 28 configs, none passed 3/3 ***");
+                          DWriteRaw(L);
+                          D1S("  => the card cannot absorb this drive's unmapped-read burst at ANY of");
+                          D1S("     cap 1..24 x latency 16..240 x fifo 0x0202..0x1F1F. PIO stays, and");
+                          D1S("     that is a real answer: DMA is not viable on this card for these reads.");
+                      } }
+                }
+                if (got) DisposePtr(got);
+                if (ref) DisposePtr(ref);
+                /* restore the shipping dataflow config exactly */
+                gSilFifoCfg = 0x0202UL;
+                (void)sil_pci_set_latency(16);
+                gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
+                gSilMaxSect = kSilDmaMaxReq;
+                (void)sil_port_linkup(&gSil, p); sil_program_port_cfg(&gSil, p);
+                D1S("  (shipping dataflow config + PIO path restored before the mount)");
+            }
+#endif /* SIL_DMA_TUNE */
+
 #if SIL_DMA_MAPTEST
             /* ---- v138: address-vs-mapping, then bisect, then reproducibility ---- */
             {
@@ -1965,9 +2089,15 @@ OSStatus sil_disk_scan_and_add(short refNum)
                       else
                           PApp(L,"  *** DMA read after write succeeded but the CONTENT was wrong ***");
                       DWriteRaw(L);
-                      if (!restored)
-                          D1S("  ⚠⚠ RESTORE FAILED -- 24 blocks at the target still hold the test"
-                              " pattern. It is free space on an expendable volume; DFA will repair.");
+                      /* ★ v140: gate this on pioWrote. v139 printed "RESTORE FAILED -- 24 blocks
+                       * still hold the test pattern" when the PIO WRITE had never run, so nothing had
+                       * been written and nothing needed restoring. A warning that cries wolf about
+                       * user data is worse than no warning. */
+                      if (!pioWrote)
+                          D1S("  (no write was performed, so there is nothing to restore -- disk untouched)");
+                      else if (!restored)
+                          D1S("  ⚠⚠ RESTORE FAILED and a pattern WAS written -- 24 blocks at the target"
+                              " hold it. Free space on an expendable volume; DFA will repair.");
                     }
                 }
                 if (rd) DisposePtr(rd);

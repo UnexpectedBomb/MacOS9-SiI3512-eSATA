@@ -69,6 +69,12 @@ add_compile_definitions(SIL_DMA_BISECT=${SIL_DMA_BISECT})
 # Target is BEYOND the partition end so no filesystem data is at risk; save/restore via PIO, verified.
 set(SIL_DMA_MAPTEST 0 CACHE STRING "1 = address-vs-mapping test (+ bisect when address survives)")
 add_compile_definitions(SIL_DMA_MAPTEST=${SIL_DMA_MAPTEST})
+# v140: 1 = sweep cap x PCI-latency x FIFO-threshold at an LBA KNOWN to fail, read-only, content-checked
+# against an undisturbed PIO reference. v96 tuned these knobs at low MAPPED LBAs (slow delivery); the
+# fast-delivery case that actually truncates was never in its test set.
+set(SIL_DMA_TUNE 0 CACHE STRING "1 = dataflow tuning sweep at a known-failing LBA")
+add_compile_definitions(SIL_DMA_TUNE=${SIL_DMA_TUNE})
+message(STATUS "SiI3512: SIL_DMA_TUNE = ${SIL_DMA_TUNE}")
 message(STATUS "SiI3512: SIL_DMA_MAPTEST = ${SIL_DMA_MAPTEST}")
 message(STATUS "SiI3512: SIL_DMA_BISECT = ${SIL_DMA_BISECT}")
 message(STATUS "SiI3512: SIL_DMA_RELY = ${SIL_DMA_RELY}")
