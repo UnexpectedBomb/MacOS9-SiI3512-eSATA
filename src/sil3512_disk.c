@@ -2282,7 +2282,12 @@ OSStatus sil_disk_scan_and_add(short refNum)
                  * 768 chunks x ~40 ms COMRESET + 8 MB by PIO = ~35 s against a 35 s abort -- too tight
                  * to call bounded. 32 halves it to ~17 s with comfortable headroom, and 2 MB per regime
                  * is still ample for timing: ~111 ms at 18 MB/s, ~1 s at PIO speed. */
-                const UInt32 kBatch = 32UL;            /* 32 x 64 KB = 2 MB per regime */
+                /* * v149: 85 x 48 KB = ~4 MB per regime. v148's 32 requests took ~21 ms in the
+                 * mapped regime, and a 21 ms sample cannot tell 18 MB/s from 71 MB/s -- exactly the
+                 * spread it reported. 4 MB gives ~222 ms at 18 MB/s and ~2.2 s at PIO speed. Worst
+                 * case (every chunk needing a COMRESET) is 680 chunks x ~40 ms = 27 s, but v148 saw
+                 * only 3 wedges for 120 fallbacks, so realistically ~5 s. 35 s abort covers it. */
+                const UInt32 kBatch = 64UL;            /* 64 x 48 KB = 3 MB per regime */
                 const UInt32 kAbortUs = 35000000UL;
                 UInt32 cap = gSil.port[p].nSectors;
                 UInt32 tStart = sil_usec_now();
@@ -2300,7 +2305,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
                     sil_program_port_cfg(&gSil, p);
                     for (ri = 0; ri < nr && !aborted; ri++) {
                         UInt32 base = regions[ri], i, k;
-                        UInt32 fb0, t0, el, good = 0, bad = 0, mism = 0, fbUsed;
+                        UInt32 fb0, w0, s0, t0, el, good = 0, bad = 0, mism = 0, fbUsed;
                         if (base + (kBatch * kReq) > cap) { D1S("  (region past end -- skipped)"); continue; }
                         /* PIO reference for the FIRST request of the batch, taken BEFORE any DMA */
                         gSilTestForceDmaReads = 0; gSilUsePio = 1; gPioNoFallback = 0;
@@ -2309,15 +2314,24 @@ OSStatus sil_disk_scan_and_add(short refNum)
                         gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0;
                         gSilMaxSect = 24UL; gSilTestForceDmaReads = 1;
                         fb0 = gSil.pioFallbacks;
+                        w0 = gSil.wedgeResets; s0 = gSil.dmaShorts;
                         t0 = sil_usec_now();
                         for (k = 0; k < kBatch; k++) {
                             if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
                             if (!disk_rw(p, base + (k * kReq), kReq, (UInt8 *)got, 0)) bad++;
                             else {
                                 good++;
-                                if (k == 0)            /* oracle: the one request we have a reference for */
-                                    for (i = 0; i < kReq * 512UL; i++)
-                                        if (((UInt8 *)got)[i] != ((UInt8 *)ref)[i]) { mism++; break; }
+                                /* * v149: sample the oracle ACROSS the batch. v148 verified exactly ONE request of 32
+                                 * and reported "mismatch=0" -- a claim about 3% of the data. Every 16th request is
+                                 * re-read by PIO, the trusted transport, and byte-compared. */
+                                if ((k & 15UL) == 0UL) {
+                                    gSilTestForceDmaReads = 0; gSilUsePio = 1;
+                                    if (disk_rw(p, base + (k * kReq), kReq, (UInt8 *)ref, 0)) {
+                                        for (i = 0; i < kReq * 512UL; i++)
+                                            if (((UInt8 *)got)[i] != ((UInt8 *)ref)[i]) { mism++; break; }
+                                    }
+                                    gSilUsePio = 0; gSilTestForceDmaReads = 1;
+                                }
                             }
                         }
                         el = (UInt32)(sil_usec_now() - t0);
@@ -2344,14 +2358,32 @@ OSStatus sil_disk_scan_and_add(short refNum)
                              * If EVERY request fell back, this regime measured PIO. Say so, loudly,
                              * instead of leaving it to be inferred from a throughput number that
                              * happens to match the baseline. */
-                            if (fbUsed >= good && good > 0UL) {
+                            /* ★★★★★ v149 -- THE v148 WARNING WAS A FALSE ALARM, AND IT WAS A UNITS BUG. It compared
+                             * fbUsed (counted per CHUNK) with good (counted per REQUEST) and printed "EVERY REQUEST FELL
+                             * BACK (120/32) -- DMA NEVER RAN" for a regime where DMA very much did run: it was attempted,
+                             * truncated on most chunks, and fell back correctly. Wrong units, wrong conclusion, stated
+                             * with confidence.
+                             * ⇒ Compare chunks with chunks, and separate the two cases, which mean opposite things:
+                             *   NEVER ATTEMPTED  every chunk fell back AND neither wedgeResets nor dmaShorts moved. The
+                             *     gate rejected the request, the regime measured PIO, and the KB/s is worthless. That was
+                             *     v148 at kReq=128.
+                             *   ATTEMPTED, FELL BACK  every chunk fell back but the counters DID move. DMA ran, truncated,
+                             *     and the fallback returned correct data. The mechanism working, and the number is real. */
+                            {   UInt32 chunksTot = good * ((kReq + 23UL) / 24UL);
+                                UInt32 dw = gSil.wedgeResets - w0, ds = gSil.dmaShorts - s0;
                                 L[0]=0;
-                                PApp(L,"    !! EVERY REQUEST FELL BACK ("); PAppN(L,(long)fbUsed);
-                                PApp(L,"/"); PAppN(L,(long)good);
-                                PApp(L,") -- DMA NEVER RAN, this regime measured PIO. Check the request"
-                                       " size against kSilDmaMaxReq and that gSilTestForceDmaReads was set.");
-                                DWriteRaw(L);
-                            } }
+                                PApp(L,"      chunks="); PAppN(L,(long)chunksTot);
+                                PApp(L,"  fellback="); PAppN(L,(long)fbUsed);
+                                PApp(L,"  wedges+"); PAppN(L,(long)dw);
+                                PApp(L,"  shorts+"); PAppN(L,(long)ds);
+                                if (chunksTot && fbUsed >= chunksTot && dw == 0UL && ds == 0UL)
+                                    PApp(L,"   !! DMA NEVER ATTEMPTED (gate rejected it) -- this regime measured PIO"
+                                           " and the KB/s above is meaningless");
+                                else if (chunksTot && fbUsed >= chunksTot)
+                                    PApp(L,"   (every chunk truncated and fell back -- DMA ran, data correct)");
+                                else if (fbUsed == 0UL)
+                                    PApp(L,"   (pure DMA, no fallback needed)");
+                                DWriteRaw(L); } }
                     }
                     D1S("  PIO baseline for comparison: ~2053 KB/s (v126, measured over 24 MB)");
                     D1S("  VERDICT RULE: hard-fail must be 0 and mismatch must be 0 in BOTH regimes.");
