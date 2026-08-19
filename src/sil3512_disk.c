@@ -755,11 +755,37 @@ int gPioNoFallback = 0;
  * gSilUsePio remains the master override: set it to 1 and everything goes PIO exactly as v97-v128. */
 int gSilUsePio     = 0;   /* v129: DMA is the default, bounded by the gate below (v97-v128: was 1) */
 #define kSilDmaMaxReq  96UL   /* v128-measured single-chunk ceiling, in 512-byte blocks (48 KB) */
+
+/* ★★★★★ v130 -- PER-DIRECTION PROOF FLAGS. THIS EXISTS BECAUSE v129 CORRUPTED A USER'S VOLUME.
+ * WHAT HAPPENED: v128 swept single-chunk DMA and proved it correct to 96 blocks with a byte-compare
+ * oracle -- but every call in that sweep was disk_rw(..., 0), a READ. Not one DMA write was ever
+ * measured, at any size. v129's gate then read only gSilUsePio and nblocks, never isWrite, so it
+ * routed WRITES down a DMA path that had never moved a single verified byte. The user copied a 521 MB
+ * image onto the disk, copied it back, and hit a disk error near the end; the volume then had to be
+ * erased, and DFA could not read it afterwards.
+ * WHY THE INTERLOCK DID NOT CATCH IT: TEST 2 gates writes via gSilWriteEnabled, and it passed -- but
+ * TEST 2 calls sil_ata_write_pio EXPLICITLY. It certifies the PIO write path, which the gate then
+ * bypassed. "*** WRITES ENABLED (both self-tests passed) ***" was true and completely irrelevant.
+ * The project already knew DMA writes were dangerous: see the v43 note below -- writes once "DMA'd
+ * directly and empty-trash then crashed", which is why both directions stage symmetrically.
+ * ⇒ THE FIX IS NOT JUST "WRITES GO PIO". It is that the gate can no longer admit a transport nobody
+ * measured. Each direction carries an explicit flag naming the evidence for it, and a direction with
+ * no evidence is FORCED to PIO by construction. Flipping one of these to 1 is a deliberate, reviewable
+ * act that must cite a hardware run -- not something that happens by omission.
+ * ⚠ DO NOT SET kSilDmaWriteProven TO 1 UNTIL A RUN HAS BYTE-COMPARED DMA WRITES the way v128 did for
+ * reads: write a known pattern by DMA, read it back by PIO, compare, at every size up to the cap --
+ * and on an EXPENDABLE volume, because the failure mode is silent corruption of real data. */
+#define kSilDmaReadProven   1   /* v128: 6/6, byte-compared vs PIO, 8..96 blocks, 0 wedges, ~18 MB/s */
+#define kSilDmaWriteProven  0   /* NEVER MEASURED. v129 shipped this as "1" by omission -> corruption */
 /* Per-request decision, computed once at the top of disk_rw. The driver is synchronous -- one command
  * at a time, the invariant the shared staging buffer already relies on -- so a single static is safe
  * here, and it keeps the gate in ONE place instead of scattered size tests. */
 static int gPioThisReq = 1;
-static UInt32 gDmaReqs = 0, gPioReqs = 0;   /* census, reported at the end of the scan */
+static UInt32 gDmaReqs = 0, gPioReqs = 0;      /* read census  */
+static UInt32 gDmaWrites = 0, gPioWrites = 0;  /* write census -- split out at v130, because v129's
+                                                * single pair could not show that WRITES were the
+                                                * direction going down an unmeasured path */
+UInt32 gCensusBlk[6] = {0,0,0,0,0,0};          /* published as Gestalt 'Si3W'; live, not scan-only */
 /* v97: circuit-breaker + mount visibility. The mount has hung twice with ZERO instrumentation of its
  * own; these are memory-only counters (no File Manager) so they are safe at any level, and the probe
  * prints them after PBMountVol returns. */
@@ -871,8 +897,18 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     bchunk = gStageN;
     /* v129: the hybrid gate. Decided per REQUEST, before the chunk loop, because a DMA request that
      * needs more than one chunk is exactly what v127 proved wedges. */
-    gPioThisReq = (gSilUsePio || nblocks > kSilDmaMaxReq) ? 1 : 0;
-    if (gPioThisReq) gPioReqs++; else gDmaReqs++;
+    /* v130: the gate now asks THREE questions, and the direction one is the whole point. A transport
+     * with no measurement behind it is forced to PIO here, so no future size-tuning can accidentally
+     * re-enable it. See the proof flags above for the v129 volume corruption this prevents. */
+    gPioThisReq = (gSilUsePio
+                   || (isWrite ? !kSilDmaWriteProven : !kSilDmaReadProven)
+                   || nblocks > kSilDmaMaxReq) ? 1 : 0;
+    if (isWrite) { if (gPioThisReq) gPioWrites++; else gDmaWrites++; }
+    else         { if (gPioThisReq) gPioReqs++;   else gDmaReqs++;   }
+    /* keep the memory census live so it is readable after a Finder copy, not just after the scan */
+    gCensusBlk[0] = gDmaReqs;   gCensusBlk[1] = gPioReqs;
+    gCensusBlk[2] = gDmaWrites; gCensusBlk[3] = gPioWrites;
+    gCensusBlk[4] = gSil.wedgeResets; gCensusBlk[5] = gSil.dmaShorts;
     /* ★★★★★ v96: the measured hardware ceiling. See gSilMaxSect in sil3512.h -- the SATA link
      * outruns this card's drain to a shared 33 MHz PCI bus, so a command longer than the card's
      * bus-hold budget overruns the FIFO and truncates. Capping the COMMAND lets the FIFO drain
@@ -1890,10 +1926,28 @@ OSStatus sil_disk_scan_and_add(short refNum)
       PApp(L,"  dmaBroken="); PAppN(L,(long)gDmaBroken); DWriteRaw(L); }
     /* v129: how the hybrid gate actually split the traffic. If dmaReqs is ~0 the gate is admitting
      * nothing and the speedup is imaginary; if wedgeResets is nonzero it is admitting too much. */
-    { Str255 L; L[0]=0; PApp(L,"v129 hybrid census: dmaReqs="); PAppN(L,(long)gDmaReqs);
-      PApp(L,"  pioReqs="); PAppN(L,(long)gPioReqs);
-      PApp(L,"  gate=<="); PAppN(L,(long)kSilDmaMaxReq); PApp(L," blocks");
+    { Str255 L; L[0]=0; PApp(L,"v130 hybrid census (SCAN ONLY -- Finder I/O happens later): dmaRd=");
+      PAppN(L,(long)gDmaReqs); PApp(L,"  pioRd="); PAppN(L,(long)gPioReqs);
+      PApp(L,"  dmaWr="); PAppN(L,(long)gDmaWrites); PApp(L,"  pioWr="); PAppN(L,(long)gPioWrites);
+      PApp(L,"  gate=<="); PAppN(L,(long)kSilDmaMaxReq);
       PApp(L,"  cap="); PAppN(L,(long)gSilMaxSect); DWriteRaw(L); }
+    { Str255 L; L[0]=0;
+      PApp(L,"v130 transports: reads=");
+      PApp(L, kSilDmaReadProven ? "DMA<=96/PIO above" : "PIO only");
+      PApp(L,"  writes=");
+      PApp(L, kSilDmaWriteProven ? "DMA<=96/PIO above" : "PIO ONLY (DMA writes UNMEASURED)");
+      DWriteRaw(L); }
+    /* ★ v130: 'Si3W' -- the census in MEMORY, so it can be read AFTER a Finder copy. v129's census
+     * printed at scan end, before any real I/O, so the run that corrupted a volume produced a census
+     * describing six scan reads and nothing else. Read it with:  dm 'Si3W'  (dmaRd,pioRd,dmaWr,pioWr,
+     * wedgeResets,dmaShorts) or via the probe. A counter that stops before the interesting part is not
+     * a counter. */
+    { extern UInt32 gCensusBlk[6];
+      gCensusBlk[0] = gDmaReqs; gCensusBlk[1] = gPioReqs;
+      gCensusBlk[2] = gDmaWrites; gCensusBlk[3] = gPioWrites;
+      gCensusBlk[4] = gSil.wedgeResets; gCensusBlk[5] = gSil.dmaShorts;
+      if (NewGestaltValue('Si3W', (long)&gCensusBlk[0]) != noErr)
+          (void)SetGestaltValue('Si3W', (long)&gCensusBlk[0]); }
     D1Global("global block BASELINE (healthy, scan end):");
     { Str255 L; UInt32 off;   /* v77: SATA block baseline (SControl..SIEN..sfis) */
       for (off = 0x100; off < 0x160; off += 0x10) {
