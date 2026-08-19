@@ -1937,7 +1937,10 @@ OSStatus sil_disk_scan_and_add(short refNum)
                  * is locate 3 s + phase A 6 s + 4 caps x 3 failures x 3 s = 45 s, so the abort DOES
                  * bite when things fail badly -- which is exactly when we want to stop. A clean run
                  * finishes in ~2 s because successes cost ~1 ms each, so this costs nothing real. */
-                const UInt32 kAbortUs = 30000000UL;      /* 30 s hard stop, checked every attempt */
+                /* ★ v146 budget, counted longhand: locate 3 s + phase A 1x3 s + phase C 4 sizes x
+                 * 2 failures x 3 s = 24 s  ==>  30 s worst case. A 35 s abort leaves headroom without
+                 * letting a pathological run become a hang; a clean run is ~1 s (successes ~100 us). */
+                const UInt32 kAbortUs = 35000000UL;      /* 35 s hard stop, checked every attempt */
                 UInt32 tStart = sil_usec_now();
                 Ptr ref = NewPtrSysClear(24UL * 512UL);
                 Ptr got = NewPtrSysClear(24UL * 512UL);
@@ -2005,7 +2008,10 @@ OSStatus sil_disk_scan_and_add(short refNum)
                     gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0; gSil.dmaShorts = 0;
                     gSilMaxSect = 1UL;
                     phaseAok = 1;
-                    for (k = 0; k < 2UL; k++) {
+                    /* v146: ONE attempt. Phase A returned SURVIVES in v142, v144 and v145, so it is now
+                     * a cheap sanity check that DMA works at all this boot, not an open question. The
+                     * 3 s it frees goes to the multi-chunk test, which is this run's actual purpose. */
+                    for (k = 0; k < 1UL; k++) {
                         UInt32 i; int ok;
                         for (i = 0; i < 512UL; i++) ((UInt8 *)got)[i] = 0;
                         ok = disk_rw(p, tgt, 1UL, (UInt8 *)got, 0);
@@ -2087,9 +2093,26 @@ OSStatus sil_disk_scan_and_add(short refNum)
                          * usable there; 17/20 means it is not, at any speed. Bounded by construction:
                          * 4 caps x 3 failures x 3 s = 36 s worst case, under the 40 s abort, and
                          * successes cost ~1 ms each. */
+                        /* ★★★★★ v146 -- THE LAST BLOCKER: DOES MULTI-CHUNK DMA WORK AT A CAP THAT IS
+                         * INDIVIDUALLY RELIABLE? v145 settled the single-chunk question:
+                         *     cap=2  20/20 CLEAN   (at a FAILING lba -- the worst case)
+                         *     cap=8  19/20         (5% failure rate: unusable against DFA's millions of
+                         *                           reads, at any speed)
+                         * So cap=2 is trustworthy. But cap is the per-CHUNK size, and a request larger
+                         * than the cap becomes MULTI-CHUNK -- which v127 proved wedges and nobody has
+                         * diagnosed since. That leaves exactly two possibilities and no third:
+                         *   - gate DMA to requests <= 2 blocks (1 KB): almost no File Manager traffic is
+                         *     that small, so DMA serves nothing and the speedup is imaginary -- exactly
+                         *     the "gate admits nothing" case the census check exists to catch.
+                         *   - multi-chunk works, and a 128-block request becomes 64 chunks of 1 KB. At
+                         *     ~100 us per command that is ~6.4 ms against PIO's ~32 ms.
+                         * ⇒ FIX gSilMaxSect AT 2 and vary the REQUEST SIZE. caps[] is now a list of
+                         * request sizes and chunks = ceil(size/2). This asks v127's question at a
+                         * configuration we know is individually clean, which has never been possible.
+                         * If it wedges, the speed hunt is over and v133 stands. */
                         static const UInt8  lats[]  = { 128 };
                         static const UInt32 fifos[] = { 0x0202UL };
-                        static const UInt32 caps[]  = { 2UL, 8UL, 16UL, 24UL };
+                        static const UInt32 caps[]  = { 4UL, 8UL, 24UL, 64UL };   /* REQUEST sizes now */
                         int fi, li, ci, bestCap = 1; UInt8 bestLat = 16; UInt32 bestFifo = 0x0202UL;
                         UInt32 bestKbps = 0;
                         D1S("  PHASE B: escalating cap per latency; first failure ends that row.");
@@ -2108,13 +2131,13 @@ OSStatus sil_disk_scan_and_add(short refNum)
                                 gSilFifoCfg = fifos[fi]; (void)sil_pci_set_latency(lats[li]);
                                 sil_program_port_cfg(&gSil, p);
                                 gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0; gSil.dmaShorts = 0;
-                                gSilMaxSect = n;
+                                gSilMaxSect = 2UL;      /* v146: FIXED at the proven-clean chunk size */
                                 t0 = sil_usec_now();
                                 {   UInt32 good = 0, tried = 0, fails = 0;
-                                    for (k = 0; k < 20UL; k++) {
+                                    for (k = 0; k < 10UL; k++) {
                                         UInt32 i;
                                         if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
-                                        if (fails >= 3UL) break;      /* bounds the cost of a bad cap */
+                                        if (fails >= 2UL) break;      /* v146: 2, to fit the abort budget */
                                         for (i = 0; i < n * 512UL; i++) ((UInt8 *)got)[i] = 0;
                                         tried++;
                                         if (!disk_rw(p, tgt, n, (UInt8 *)got, 0)) {
@@ -2135,7 +2158,9 @@ OSStatus sil_disk_scan_and_add(short refNum)
                                 (void)sil_pci_set_latency(16);
                                 sil_program_port_cfg(&gSil, p);
                                 {   Str255 L; L[0]=0;
-                                    PApp(L,"      cap="); PAppN(L,(long)n);
+                                    PApp(L,"      request="); PAppN(L,(long)n);
+                                    PApp(L," blk = "); PAppN(L,(long)((n + 1UL) / 2UL));
+                                    PApp(L, ((n + 1UL) / 2UL) > 1UL ? " CHUNKS (MULTI)" : " chunk (single)");
                                     PApp(L,"  success "); PAppN(L,(long)gRateGood);
                                     PApp(L,"/"); PAppN(L,(long)gRateTried);
                                     PApp(L, ok2 ? "  CLEAN" : "  FAILURES PRESENT");
@@ -2143,7 +2168,13 @@ OSStatus sil_disk_scan_and_add(short refNum)
                                     DWriteRaw(L); }
                                 if (!ok2) break;                 /* row ends at the first unclean cap */
                                 maxOk = n;
-                                { UInt32 ms = el / 1000UL, kb = (n * 2UL) / 2UL;
+                                /* ★★★★★ v146 -- THE KB/s FORMULA WAS STALE AND UNDERSTATED BY 10x.
+                                 * It read (n*2)/2 = n, written when this loop did 2 reads; v145's loop
+                                 * does up to 20, so 20 KB of traffic printed as 2 KB and cap=2's real
+                                 * ~6.7-10 MB/s appeared as "1000 KB/s" -- which I nearly read as
+                                 * "slower than PIO" and used to close the investigation. Derive it from
+                                 * what was ACTUALLY transferred. */
+                                { UInt32 ms = el / 1000UL, kb = (n * gRateTried) / 2UL;
                                   UInt32 kbps = ms ? (kb * 1000UL) / ms : 0;
                                   if (n > (UInt32)bestCap) { bestCap = (int)n; bestLat = lats[li];
                                                              bestFifo = fifos[fi]; bestKbps = kbps; } }
