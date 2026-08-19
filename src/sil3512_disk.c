@@ -129,6 +129,27 @@ static void DLogOpen(void)
 #define SIL_DMA_SWEEP 0
 #endif
 
+/* ★★★★★ v132 -- SIL_HIGH_LBA: TEST THE END OF THE DISK, WHICH NOTHING HAS EVER TOUCHED.
+ * WHAT v131 SHOWED: with writes on PIO and DMA confined to task level, DFA STILL fails -- and the
+ * wording finally names the region. "Checking wrapper System file" -> "Unable to read from disk", and
+ * DFA Repair says "The HFS Wrapper partition is damaged" on a volume that was just freshly erased.
+ * HFS Wrapper means this volume is HFS+, and an HFS+ volume keeps its wrapper structures -- including
+ * the alternate MDB -- at the extreme END of the partition, around partCount-2.
+ * ⇒ THE NUMBER THAT MATTERS: the highest LBA this driver has EVER been proven at is 4,460,608, from
+ * TEST 2's "PAST 2 GiB" line. The disk is 234,179,424 blocks. The wrapper's end structures live ~52x
+ * beyond anything ever exercised. DFA is the only thing that reads there; the Finder never does. Three
+ * different transport configurations (v129 DMA both ways, v130 DMA reads any level, v131 DMA reads task
+ * level only) all failed IDENTICALLY -- which is what a defect that is not about transport looks like.
+ * So this ladder walks LBAs from the last proven one out to the final sectors, reading each by PIO and
+ * by DMA and byte-comparing the two. READ-ONLY: it cannot damage a volume even if everything fails.
+ * Outcomes: both transports fail high => a high-LBA addressing defect, present since the beginning and
+ * nothing to do with DMA. DMA fails where PIO succeeds => transport, and the ladder says at which LBA.
+ * Both succeed to the last sector => the fault is not raw addressing and the next suspect is the
+ * unaligned/odd-size path DFA uses. */
+#ifndef SIL_HIGH_LBA
+#define SIL_HIGH_LBA 0
+#endif
+
 #ifndef SIL_LOG_LEVEL
 #define SIL_LOG_LEVEL 2
 #endif
@@ -800,6 +821,7 @@ static UInt32 gDmaReqs = 0, gPioReqs = 0;      /* read census  */
 static UInt32 gDmaWrites = 0, gPioWrites = 0;  /* write census -- split out at v130, because v129's
                                                 * single pair could not show that WRITES were the
                                                 * direction going down an unmeasured path */
+static UInt32 gFailLogged = 0;   /* v132: bounded count of failure lines written */
 static UInt32 gPioByLevel = 0;   /* requests forced to PIO purely by the execution-level rule */
 UInt32 gCensusBlk[7] = {0,0,0,0,0,0,0};          /* published as Gestalt 'Si3W'; live, not scan-only */
 /* v97: circuit-breaker + mount visibility. The mount has hung twice with ZERO instrumentation of its
@@ -1720,6 +1742,58 @@ OSStatus sil_disk_scan_and_add(short refNum)
               PApp(L," ***"); DWriteRaw(L);
             }
 
+#if SIL_HIGH_LBA
+            /* ---- v132: the high-LBA ladder. See the header note above. READ-ONLY. ---- */
+            {
+                UInt32 cap = gSil.port[p].nSectors;
+                UInt32 tst[6]; int nt = 0, ti;
+                Ptr aB = NewPtrSysClear(8UL * 512UL);
+                Ptr bB = NewPtrSysClear(8UL * 512UL);
+                D1S("--- v132 HIGH-LBA LADDER (read-only; PIO vs DMA, byte-compared) ---");
+                { Str255 L; L[0]=0; PApp(L,"  device capacity = "); PAppN(L,(long)cap);
+                  PApp(L," blocks; highest LBA ever proven before this run = 4460608");
+                  DWriteRaw(L); }
+                if (!aB || !bB) D1S("  (alloc failed -- ladder skipped)");
+                else if (cap < 1000UL) D1S("  (capacity implausible -- ladder skipped)");
+                else {
+                    tst[nt++] = 4460608UL;        /* the last known-good LBA (TEST 2)        */
+                    tst[nt++] = cap / 4UL;
+                    tst[nt++] = cap / 2UL;
+                    tst[nt++] = cap - 1000UL;
+                    tst[nt++] = cap - 100UL;
+                    tst[nt++] = cap - 8UL;        /* the final 8 sectors of the device       */
+                    for (ti = 0; ti < nt; ti++) {
+                        UInt32 lb = tst[ti]; UInt32 i; int pok, dok, same = 1;
+                        if (lb + 8UL > cap) continue;
+                        for (i = 0; i < 8UL * 512UL; i++) { ((UInt8 *)aB)[i] = 0; ((UInt8 *)bB)[i] = 0; }
+                        gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0;
+                        pok = disk_rw(p, lb, 8UL, (UInt8 *)aB, 0);
+                        gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0; gSil.dmaShorts = 0;
+                        dok = disk_rw(p, lb, 8UL, (UInt8 *)bB, 0);
+                        if (pok && dok)
+                            for (i = 0; i < 8UL * 512UL; i++)
+                                if (((UInt8 *)aB)[i] != ((UInt8 *)bB)[i]) { same = 0; break; }
+                        { Str255 L; L[0]=0;
+                          PApp(L,"  lba "); PAppN(L,(long)lb);
+                          PApp(L,"  PIO="); PApp(L, pok ? "ok " : "FAIL");
+                          PApp(L,"  DMA="); PApp(L, dok ? "ok " : "FAIL");
+                          PApp(L,"  compare=");
+                          PApp(L, (pok && dok) ? (same ? "IDENTICAL" : "DIFFER") : "n/a");
+                          PApp(L,"  wedges="); PAppN(L,(long)gSil.wedgeResets);
+                          PApp(L,"  shorts="); PAppN(L,(long)gSil.dmaShorts);
+                          DWriteRaw(L); }
+                    }
+                    D1S("  READ THIS AS: both FAIL high = addressing defect, not DMA. DMA FAIL where");
+                    D1S("  PIO ok = transport. Both ok to the last sector = look at odd/unaligned sizes.");
+                }
+                if (bB) DisposePtr(bB);
+                if (aB) DisposePtr(aB);
+                gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
+                sil_program_port_cfg(&gSil, p);
+                D1S("  (transports restored: DMA reads task-level, PIO writes)");
+            }
+#endif /* SIL_HIGH_LBA */
+
 #if SIL_DMA_SWEEP
             /* ---- v128: the UDMA single-chunk ceiling sweep. See the header note above. ---- */
             {
@@ -2196,12 +2270,35 @@ static OSStatus disk_io(void *pbv, int isWrite)
       }
       ok = disk_rw(d->port, lba, nblk, (UInt8 *)pb->ioParam.ioBuffer, isWrite);
       gIoUsec = (UInt32)(sil_usec_now() - opT0); }
+    /* ★★★★★ v132 -- LOG EVERY FAILURE, NOT JUST THE FIRST 24 OPERATIONS. The existing trace stops at
+     * kSilLogFirstOps, so the read DFA actually fails on -- deep into a verify pass, thousands of ops
+     * in -- has been invisible in every run of this investigation. Three builds were reasoned about
+     * from a log that structurally could not contain the failure. Bounded at 12 so a failing volume
+     * cannot turn this into the 190 ms-per-line boot stall all over again.
+     * This prints the PER-REQUEST transport (gPioThisReq), the execution level and the LBA, which is
+     * precisely the tuple needed to tell a high-LBA addressing defect from a transport defect. */
+    if (ok <= 0 && gFailLogged < 12) {
+        Str255 M; M[0]=0; gFailLogged++;
+        PApp(M,"!! I/O FAILED #"); PAppN(M,(long)gFailLogged);
+        PApp(M, isWrite ? "  WRITE" : "  READ");
+        PApp(M,"  lba="); PAppN(M,(long)lba);
+        PApp(M,"  n="); PAppN(M,(long)nblk);
+        PApp(M,"  via "); PApp(M, gPioThisReq ? "PIO" : "DMA");
+        PApp(M,"  intLevel="); PAppN(M,(long)gSilIntLevel);
+        PApp(M,"  wide="); PAppN(M,(long)(pb->ioParam.ioPosMode & kUseWidePositioning ? 1 : 0));
+        PApp(M,"  ret="); PAppN(M,(long)ok);
+        PApp(M,"  wedges="); PAppN(M,(long)gSil.wedgeResets);
+        PApp(M,"  shorts="); PAppN(M,(long)gSil.dmaShorts);
+        DWriteRaw(M);
+    }
     if (gIoOps < kSilLogFirstOps) {
         Str255 M; M[0]=0;
         PApp(M, isWrite ? "  FM kW #" : "  FM kR #"); PAppN(M,(long)gIoOps);
         PApp(M," lba="); PAppN(M,(long)lba);
         PApp(M," n=");   PAppN(M,(long)nblk);
-        PApp(M," via "); PApp(M, gSilUsePio ? "PIO" : "DMA");
+        PApp(M," via "); PApp(M, gPioThisReq ? "PIO" : "DMA");   /* v132: the PER-REQUEST transport, not
+                                                                  * the global -- with the hybrid gate the
+                                                                  * global no longer says what was used */
         PApp(M," ret="); PAppN(M,(long)ok);
         PApp(M," usec="); PAppN(M,(long)gIoUsec);
         if (gIoUsec > 0 && nblk > 0) {

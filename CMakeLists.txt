@@ -49,6 +49,12 @@ add_compile_definitions(SIL_DMA_MEASURE=${SIL_DMA_MEASURE})
 # while the port was still in MDMA -- is still the real ceiling. Measurement only; PIO restored.
 set(SIL_DMA_SWEEP 0 CACHE STRING "1 = UDMA single-chunk ceiling sweep")
 add_compile_definitions(SIL_DMA_SWEEP=${SIL_DMA_SWEEP})
+# v132: 1 = read-only high-LBA ladder (PIO vs DMA, byte-compared) from the last proven LBA out to the
+# final sectors. Exists because the highest LBA ever proven is 4,460,608 on a 234,179,424-block disk,
+# and HFS+ keeps its wrapper structures at the very end -- where DFA fails and nothing else ever reads.
+set(SIL_HIGH_LBA 0 CACHE STRING "1 = high-LBA read ladder (read-only, safe)")
+add_compile_definitions(SIL_HIGH_LBA=${SIL_HIGH_LBA})
+message(STATUS "SiI3512: SIL_HIGH_LBA = ${SIL_HIGH_LBA}")
 message(STATUS "SiI3512: SIL_DMA_SWEEP = ${SIL_DMA_SWEEP}")
 message(STATUS "SiI3512: SIL_DMA_MEASURE = ${SIL_DMA_MEASURE}")
 message(STATUS "SiI3512: SIL_SELFTEST = ${SIL_SELFTEST}")
