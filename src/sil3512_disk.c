@@ -2265,7 +2265,19 @@ OSStatus sil_disk_scan_and_add(short refNum)
             {
                 extern UInt32 gSilFifoCfg;
                 extern int gSilTestForceDmaReads;
-                const UInt32 kReq = 128UL;             /* 64 KB -- a real File Manager request size */
+                /* ★★★★★ v148 -- 96, NOT 128, AND THIS IS WHY v147 MEASURED NOTHING. The gate contains
+                 *     || nblocks > kSilDmaMaxReq
+                 * with kSilDmaMaxReq = 96, so every 128-block (64 KB) request exceeded it and took the
+                 * PIO branch. v147 reported ok=32/32, fallbacks=32, mismatch=0 and 2058 KB/s in BOTH
+                 * regimes -- against a printed PIO baseline of 2053 KB/s, with wedgeResets=0 and
+                 * dmaShorts=0. DMA never ran once. The trap is documented at the gate in my own words
+                 * ("if a DMA experiment comes back unexpectedly clean, verify dmaShorts or wedgeResets
+                 * moved first") and I walked into it anyway.
+                 * 96 blocks = 48 KB is the gate's own limit and a realistic request size; at cap=24 that
+                 * is 4 chunks, which v146 proved works. Requests above 96 legitimately take PIO in
+                 * shipping -- that is what the gate is for -- so measuring at 96 measures the real
+                 * DMA path. */
+                const UInt32 kReq = 96UL;              /* 48 KB = kSilDmaMaxReq, the gate's own limit */
                 /* ★ v147: 32, not 64. Hand-computed pathological path (every chunk falling back) was
                  * 768 chunks x ~40 ms COMRESET + 8 MB by PIO = ~35 s against a 35 s abort -- too tight
                  * to call bounded. 32 halves it to ~17 s with comfortable headroom, and 2 MB per regime
@@ -2323,7 +2335,23 @@ OSStatus sil_disk_scan_and_add(short refNum)
                             PApp(L,"  mismatch="); PAppN(L,(long)mism);
                             if (ms) { PApp(L,"  "); PAppN(L,(long)((kb * 1000UL) / ms));
                                       PApp(L," KB/s"); }
-                            DWriteRaw(L); }
+                            DWriteRaw(L);
+                            /* ★★★★★ v148 -- MAKE THE INSTRUMENT SAY WHEN IT MEASURED NOTHING. v147
+                             * reported ok=32/32, mismatch=0 and 2058 KB/s in both regimes and looked
+                             * like a pass -- but fallbacks=32 of 32 requests, and wedgeResets and
+                             * dmaShorts were both 0, so DMA never ran: every request exceeded the gate
+                             * and took PIO. The evidence was all present and I still misread it.
+                             * If EVERY request fell back, this regime measured PIO. Say so, loudly,
+                             * instead of leaving it to be inferred from a throughput number that
+                             * happens to match the baseline. */
+                            if (fbUsed >= good && good > 0UL) {
+                                L[0]=0;
+                                PApp(L,"    !! EVERY REQUEST FELL BACK ("); PAppN(L,(long)fbUsed);
+                                PApp(L,"/"); PAppN(L,(long)good);
+                                PApp(L,") -- DMA NEVER RAN, this regime measured PIO. Check the request"
+                                       " size against kSilDmaMaxReq and that gSilTestForceDmaReads was set.");
+                                DWriteRaw(L);
+                            } }
                     }
                     D1S("  PIO baseline for comparison: ~2053 KB/s (v126, measured over 24 MB)");
                     D1S("  VERDICT RULE: hard-fail must be 0 and mismatch must be 0 in BOTH regimes.");
@@ -2460,7 +2488,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
                       if (!pioWrote)
                           D1S("  (no write was performed, so there is nothing to restore -- disk untouched)");
                       else if (!restored)
-                          D1S("  ⚠⚠ RESTORE FAILED and a pattern WAS written -- 24 blocks at the target"
+                          D1S("  !! RESTORE FAILED and a pattern WAS written -- 24 blocks at the target"
                               " hold it. Free space on an expendable volume; DFA will repair.");
                     }
                 }
@@ -2545,7 +2573,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
                     PApp(L,"  2^24="); PAppN(L,(long)16777216UL);
                     PApp(L,"  2^25="); PAppN(L,(long)33554432UL); DWriteRaw(L);
                     D1S("  (a power-of-two boundary implicates our arithmetic; anything else the drive)");
-                    D1S("  ⚠ bisection assumed monotonic -- every probe point above is printed so a");
+                    D1S("  !! bisection assumed monotonic -- every probe point above is printed so a");
                     D1S("    non-monotonic result is visible rather than hidden by the final answer."); }
                 }
                 if (dB) DisposePtr(dB);
@@ -2929,7 +2957,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
                               PApp(L,"% of PIO"); DWriteRaw(L);
                               L[0]=0;
                               if (fb[2] || fb[3])
-                                  PApp(L,"  ⚠ a DMA pass FELL BACK TO PIO -- the DMA number above is not a DMA number");
+                                  PApp(L,"  !! a DMA pass FELL BACK TO PIO -- the DMA number above is not a DMA number");
                               else if (bestDma > bestPio + (bestPio / 5UL))
                                   PApp(L,"  >>> DMA IS FASTER AND CORRECT -- worth making the default <<<");
                               else

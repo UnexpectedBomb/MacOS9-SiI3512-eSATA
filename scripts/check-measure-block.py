@@ -127,6 +127,26 @@ def main():
         else:
             ok(msgs, "%s = 0" % flag)
 
+    # ---- 5b. a block that FORCES DMA must not use request sizes the gate will reject ----------
+    # v147 measured PIO in both regimes and reported a triumphant 2058 KB/s: it forced DMA via
+    # gSilTestForceDmaReads but used kReq = 128 blocks, while the gate rejects anything above
+    # kSilDmaMaxReq (96). Every request took the PIO branch and DMA never ran. Mechanically checkable,
+    # so it is now checked.
+    m_gate = re.search(r'#define\s+kSilDmaMaxReq\s+(\d+)', src)
+    gate = int(m_gate.group(1)) if m_gate else None
+    if gate and "gSilTestForceDmaReads = 1" in blk:
+        too_big = []
+        for m in re.finditer(r'const UInt32 k(?:Req|Blocks|Size)\s*=\s*(\d+)UL', blk):
+            if int(m.group(1)) > gate:
+                too_big.append(int(m.group(1)))
+        if too_big:
+            fail(msgs, "this block forces DMA but uses request size(s) %s, above the gate's "
+                       "kSilDmaMaxReq=%d. The gate would send every such request to PIO and the run "
+                       "would measure PIO while reporting success (v147 did exactly this)."
+                       % (sorted(set(too_big)), gate))
+        else:
+            ok(msgs, "forced-DMA request sizes are within the gate (kSilDmaMaxReq=%d)" % gate)
+
     # ---- 6. worst-case runtime, from the actual loop bounds ---------------------------------
     DEADLINE_S = 3.0          # the DMA engine's hard deadline per failing attempt
     # ⚠ DO NOT SILENTLY DEFAULT A MISSING ARRAY TO 1. The v147 SIL_DMA_SHIP block uses a different
