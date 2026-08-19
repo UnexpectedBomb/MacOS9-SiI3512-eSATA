@@ -796,7 +796,25 @@ int gSilUsePio     = 0;   /* v129: DMA is the default, bounded by the gate below
  * ⚠ DO NOT SET kSilDmaWriteProven TO 1 UNTIL A RUN HAS BYTE-COMPARED DMA WRITES the way v128 did for
  * reads: write a known pattern by DMA, read it back by PIO, compare, at every size up to the cap --
  * and on an EXPENDABLE volume, because the failure mode is silent corruption of real data. */
-#define kSilDmaReadProven   1   /* v128: 6/6, byte-compared vs PIO, 8..96 blocks, 0 wedges, ~18 MB/s */
+/* ★★★★★ v133 -- READ DMA IS WITHDRAWN. v128's "6/6, byte-compared" was CORRECTNESS AT ONE ADDRESS, and
+ * I read it as reliability. It was six reads at one low LBA; DFA does millions across the whole disk.
+ * The v132 ladder produced exactly one genuine failure -- a DMA read at lba 58,610,412 with
+ * dmaShorts=1 -- and every "PIO=FAIL" line after it was collateral: the ladder never reset the engine
+ * between steps, so once that DMA wedged the drive everything inherited a wedged drive. The final
+ * beacon site=1 is the ENTRY READY-POLL, i.e. waiting for a drive that never came back, before any LBA
+ * was programmed. So: no addressing defect was ever demonstrated (PIO is now proven to 58.6M, 13x
+ * beyond anything previously tested), and the one real defect is a DMA short.
+ * That reconciles the whole series: v126 all-PIO is DFA-clean, while v129/v130/v131 each enabled DMA
+ * reads and each failed DFA identically -- a short wedges the drive, nothing recovers, the read errors
+ * and the volume leaves the desktop.
+ * ⚠ LIKELY MECHANISM, and it points at my own cap change: the v96 sweep chose cap=24 because "the SATA
+ * link outruns this card's drain to a shared 33 MHz PCI bus, so a command longer than the card's
+ * bus-hold budget overruns the FIFO and truncates" -- which is precisely a short transfer. v129 raised
+ * the cap to 96 on the strength of a six-read sample. A longer command has more opportunity to overrun,
+ * and 48 KB is four times the drain budget v96 measured.
+ * ⇒ Reads go back to PIO until a run demonstrates RELIABILITY -- sustained, across the device, with
+ * recovery between steps -- not correctness at a point. [[feedback_measure_every_direction_before_enabling]] */
+#define kSilDmaReadProven   0   /* was 1 in v129-v132; withdrawn -- correctness != reliability */
 #define kSilDmaWriteProven  0   /* NEVER MEASURED. v129 shipped this as "1" by omission -> corruption */
 /* ★★★★★ v131 -- EXECUTION LEVEL IS THE THIRD PROOF DIMENSION, and missing it is the SAME MISTAKE AS
  * v129 IN A DIFFERENT AXIS. v128's sweep ran entirely at TASK level, inside kOpen. v129/v130 then let
