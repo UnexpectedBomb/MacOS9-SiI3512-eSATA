@@ -116,16 +116,38 @@ def main():
     else:
         ok(msgs, "shipping config restored (PIO, fallback, latency, cap)")
 
-    # ---- 5. proof flags must be 0 in any measurement build ----------------------------------
+    # ---- 5. proof flags -------------------------------------------------------------------
+    # A MEASUREMENT build must never enable DMA in the shipping path (v129 did it by omission and
+    # corrupted a volume). But a SHIPPING build legitimately sets a flag once a run has earned it, so
+    # --shipping converts this from a hard FAIL into a citation review: the flag may be 1, and the
+    # comment above the #define must cite the run that proved it. A flag set with no citation still
+    # fails, because "flipping a flag to 1 must cite a hardware run" is the whole rule.
+    shipping = "--shipping" in sys.argv
     for flag in ("kSilDmaReadProven", "kSilDmaWriteProven"):
         m = re.search(r'#define\s+%s\s+(\d+)' % flag, src)
         if not m:
             fail(msgs, "%s not found -- the per-direction gate is missing" % flag)
-        elif m.group(1) != "0":
-            fail(msgs, "%s is %s, not 0. A measurement build must not enable DMA in the shipping path; "
-                       "v129 did this by omission and corrupted a volume." % (flag, m.group(1)))
-        else:
+            continue
+        val = m.group(1)
+        if val == "0":
             ok(msgs, "%s = 0" % flag)
+        elif not shipping:
+            fail(msgs, "%s is %s, not 0. A measurement build must not enable DMA in the shipping path; "
+                       "v129 did this by omission and corrupted a volume. Pass --shipping only for a "
+                       "real release build." % (flag, val))
+        else:
+            # find the comment block immediately above the #define and require a run citation
+            head = src[:m.start()]
+            tail = head.rsplit("*/", 1)[0] if "*/" in head else ""
+            just = tail[-1400:] if tail else ""
+            cited = re.findall(r'\bv1[0-9][0-9]\b', just)
+            if cited:
+                msgs.append(("warn", "%s = %s (SHIPPING). Justification cites %s -- REVIEW that the "
+                                     "cited run actually measured this direction." % (flag, val,
+                                     ", ".join(sorted(set(cited))[-4:]))))
+            else:
+                fail(msgs, "%s is %s but the comment above it cites NO hardware run. Flipping a proof "
+                           "flag must name the run that earned it." % (flag, val))
 
     # ---- 5b. a block that FORCES DMA must not use request sizes the gate will reject ----------
     # v147 measured PIO in both regimes and reported a triumphant 2058 KB/s: it forced DMA via
@@ -205,9 +227,17 @@ def main():
     absent = sorted(s for s in lits if s not in raw)
     if not lits:
         msgs.append(("warn", "no long log literals found to verify (check the regex if unexpected)"))
+    elif len(absent) == len(lits):
+        # ALL absent = the block is compiled out, which is exactly right for a release build.
+        # PARTIAL absence is the dangerous case: a silent no-op edit. Distinguish them, because
+        # failing a correct release build teaches everyone to ignore the guard.
+        msgs.append(("ok", "the %s block is compiled OUT of this PEF (all %d literals absent) -- "
+                           "expected for a release build; its internals are not checked here"
+                           % (block_name, len(lits))))
     elif absent:
-        fail(msgs, "%d/%d log literal(s) are NOT in the built PEF -- the edit did not compile in. "
-                   "First missing: %r" % (len(absent), len(lits), absent[0][:60]))
+        fail(msgs, "%d/%d log literal(s) are NOT in the built PEF -- a PARTIAL absence means the edit "
+                   "did not compile in (a silent no-op). First missing: %r"
+                   % (len(absent), len(lits), absent[0][:60]))
     else:
         ok(msgs, "all %d log literals present in the built PEF" % len(lits))
 

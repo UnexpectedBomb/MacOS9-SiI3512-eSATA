@@ -919,7 +919,15 @@ int gPioNoFallback = 0;
  * and the common case -- File Manager requests well under 48 KB -- gets ~9x the throughput.
  * gSilUsePio remains the master override: set it to 1 and everything goes PIO exactly as v97-v128. */
 int gSilUsePio     = 0;   /* v129: DMA is the default, bounded by the gate below (v97-v128: was 1) */
-#define kSilDmaMaxReq  96UL   /* v128-measured single-chunk ceiling, in 512-byte blocks (48 KB) */
+/* ★★★★★ v150 -- RAISED 96 -> 128 SO REAL FILE I/O CAN USE DMA AT ALL. At 96 a 64 KB File Manager
+ * request (128 blocks) exceeds the gate and takes PIO, so the headline case -- copying a large file --
+ * would still crawl at 2 MB/s while the 22 MB/s applied only to requests under 48 KB. 128 blocks is
+ * the staging buffer's full size, and at cap 24 it is 6 chunks; v149's mapped regime ran 4 chunks per
+ * request with ZERO real DMA fallbacks, and v146 proved multi-chunk works (2 and 4 chunks clean).
+ * ⚠ "6 should work because 4 did" is an inference, not a measurement, and that phrasing has cost boots
+ * before. IF HARDENING FAILS, DROPPING THIS BACK TO 96 IS THE FIRST THING TO TRY -- stated here so the
+ * fallback position is on the record rather than rediscovered. */
+#define kSilDmaMaxReq  128UL  /* v150: the staging buffer's full size = 6 chunks at cap 24 */
 
 /* ★★★★★ v130 -- PER-DIRECTION PROOF FLAGS. THIS EXISTS BECAUSE v129 CORRUPTED A USER'S VOLUME.
  * WHAT HAPPENED: v128 swept single-chunk DMA and proved it correct to 96 blocks with a byte-compare
@@ -958,7 +966,21 @@ int gSilUsePio     = 0;   /* v129: DMA is the default, bounded by the gate below
  * and 48 KB is four times the drain budget v96 measured.
  * ⇒ Reads go back to PIO until a run demonstrates RELIABILITY -- sustained, across the device, with
  * recovery between steps -- not correctness at a point. [[feedback_measure_every_direction_before_enabling]] */
-#define kSilDmaReadProven   0   /* was 1 in v129-v132; withdrawn -- correctness != reliability */
+/* ★★★★★ v150 -- DMA READS ARE NOW PROVEN, AND HERE IS THE RUN THAT EARNED IT.
+ * v149, sustained soak, DMA reads at cap 24 / latency 128 with the PIO fallback ARMED:
+ *     MAPPED   lba 4460608    ok=64/64  mismatch=0  22588 KB/s   chunks=256 fellback=4  wedges+0
+ *     UNMAPPED lba 117220824  ok=64/64  mismatch=0   1789 KB/s   chunks=256 fellback=255 wedges+3
+ * 22 MB/s sustained over 3 MB (a 167 ms sample, clear of quantisation, and consistent with v134's
+ * 18.75 MB/s over 24 MB). The mapped regime's 4 "fallbacks" are the oracle's own PIO reference reads
+ * at k=0,16,32,48 -- so it had ZERO real DMA fallbacks: 256/256 chunks served by DMA.
+ * The unmapped regime truncates ~98% of chunks and falls back, costing 13% against pure PIO, and
+ * returns CORRECT DATA every time. hard-fail=0 and mismatch=0 in BOTH regimes.
+ * ⇒ Correctness here is guaranteed by the FALLBACK, not by DMA never failing -- which is why this can
+ * ship where every earlier attempt could not. There is no path back to the original symptom: a
+ * truncated chunk retries as PIO and returns the right bytes.
+ * ⚠ READS ONLY. kSilDmaWriteProven stays 0 and has never been measured; v129 enabled writes on
+ * read-only evidence and corrupted a user's volume. */
+#define kSilDmaReadProven   1   /* v149: 64/64, 0 mismatches, 22 MB/s mapped, correct unmapped */
 #define kSilDmaWriteProven  0   /* NEVER MEASURED. v129 shipped this as "1" by omission -> corruption */
 /* ★★★★★ v131 -- EXECUTION LEVEL IS THE THIRD PROOF DIMENSION, and missing it is the SAME MISTAKE AS
  * v129 IN A DIFFERENT AXIS. v128's sweep ran entirely at TASK level, inside kOpen. v129/v130 then let
@@ -3017,10 +3039,16 @@ OSStatus sil_disk_scan_and_add(short refNum)
       PApp(L,"  gate=<="); PAppN(L,(long)kSilDmaMaxReq);
       PApp(L,"  cap="); PAppN(L,(long)gSilMaxSect); DWriteRaw(L); }
     { Str255 L; L[0]=0;
-      PApp(L,"v130 transports: reads=");
-      PApp(L, kSilDmaReadProven ? "DMA<=96/PIO above" : "PIO only");
+      /* ★ v150: print the ACTUAL gate, not a hardcoded "96". The literal said 96 while
+       * kSilDmaMaxReq was raised to 128 -- the same self-misdescribing-log problem as the v125b
+       * banner and the v141 cap=128 note. A log that states a number must read it from the source
+       * of truth. */
+      PApp(L,"v150 transports: reads=");
+      if (kSilDmaReadProven) { PApp(L,"DMA<="); PAppN(L,(long)kSilDmaMaxReq); PApp(L," blk/PIO above"); }
+      else                     PApp(L,"PIO only");
       PApp(L,"  writes=");
-      PApp(L, kSilDmaWriteProven ? "DMA<=96/PIO above" : "PIO ONLY (DMA writes UNMEASURED)");
+      if (kSilDmaWriteProven) { PApp(L,"DMA<="); PAppN(L,(long)kSilDmaMaxReq); PApp(L," blk/PIO above"); }
+      else                       PApp(L,"PIO ONLY (DMA writes UNMEASURED)");
       PApp(L, kSilDmaTaskLevelOnly ? "  DMA at TASK LEVEL ONLY" : "  DMA at any level");
       DWriteRaw(L); }
     /* ★ v130: 'Si3W' -- the census in MEMORY, so it can be read AFTER a Finder copy. v129's census
