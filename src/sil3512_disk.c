@@ -176,6 +176,34 @@ static void DLogOpen(void)
 #define SIL_DMA_RELY 0
 #endif
 
+/* ★★★★★ v135 -- SIL_DMA_BISECT: FIND THE DMA ADDRESS BOUNDARY, AND AUTOPSY THE FAILURE.
+ * WHAT v134 ESTABLISHED, cleanly: DMA reads are 400/400 with zero wedges and 18,750 KB/s at lba
+ * 4,460,608, and fail on operation ZERO -- deterministically, every region -- at 58,610,412 and above.
+ * 48/48 failures recovered, and not one content mismatch in the whole run. So DMA is fast and correct
+ * below some address and hard-broken above it, and the fault is neither marginal nor corrupting.
+ * THREE CANDIDATE CAUSES CHECKED AND ALL THREE WRONG, recorded so nobody re-checks them:
+ *   - a 32-bit lba*512 overflow at 8,388,608 sectors: there is no such multiply in the DMA path.
+ *   - the taskfile programming: structurally IDENTICAL to the PIO path, NSECT high byte included.
+ *   - impatience at the entry poll: backwards. The DMA entry poll passes 20000 to wait_not_busy,
+ *     whose parameter is MILLISECONDS -- 20 seconds -- while PIO passes TF_WAIT_MS (600 ms at task
+ *     level). DMA is thirty times MORE patient.
+ * ⚠ AND THAT LEAVES A CONTRADICTION I CANNOT EXPLAIN, WHICH IS WHY THIS RUN EXISTS RATHER THAN A FIX:
+ * region 2 took ~427 ms for twelve failed attempts PLUS twelve COMRESET recoveries, yet gTfSite ends
+ * at 1 -- the entry ready-poll -- and TF_SITE is only ever set inside the DMA path. Twelve 20-second
+ * timeouts do not fit in 427 ms. Either the poll is returning early for a reason that is not the clock,
+ * or the site value is not telling me where the failure was. Guessing which would be a fifth theory in
+ * a row, so instead: MEASURE. Every failure now records the elapsed microseconds of the attempt, the
+ * site reached, and the link/engine state, which distinguishes those cases outright.
+ * THE BISECT narrows (4460608, 58610412] to the exact boundary, because the number names the bug:
+ * 8,388,608 = 2^23 = the 4 GiB byte boundary; 16,777,216 = 2^24; 33,554,432 = 2^25. A non-power-of-two
+ * answer would point at the drive or its geometry instead of our arithmetic.
+ * ⚠ Bisection assumes the boundary is monotonic. It is consistent with v134 (one good region, four bad)
+ * but not proven, so the log prints every probe point and its verdict, not just the final answer.
+ * READ-ONLY throughout; PIO restored before the mount. */
+#ifndef SIL_DMA_BISECT
+#define SIL_DMA_BISECT 0
+#endif
+
 #ifndef SIL_LOG_LEVEL
 #define SIL_LOG_LEVEL 2
 #endif
@@ -1785,6 +1813,71 @@ OSStatus sil_disk_scan_and_add(short refNum)
                                        : "DISABLED -- volume mounts READ-ONLY (a self-test failed)");
               PApp(L," ***"); DWriteRaw(L);
             }
+
+#if SIL_DMA_BISECT
+            /* ---- v135: bisect the DMA address boundary + autopsy each failure. READ-ONLY. ---- */
+            {
+                const UInt32 kN = 24UL;
+                UInt32 lo = 4460608UL;        /* v134: 400/400 clean here            */
+                UInt32 hi = 58610412UL;       /* v134: failed on op 0 here           */
+                Ptr dB = NewPtrSysClear(kN * 512UL);
+                int step;
+                D1S("--- v135 DMA BOUNDARY BISECT + FAILURE AUTOPSY (read-only) ---");
+                if (!dB) D1S("  (alloc failed -- skipped)");
+                else {
+                  for (step = 0; step < 24 && (hi - lo) > 16UL; step++) {
+                    UInt32 mid = lo + ((hi - lo) / 2UL);
+                    int ok = 1, k;
+                    for (k = 0; k < 4 && ok; k++) {
+                        UInt32 t0, el; int dok;
+                        gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0; gSilMaxSect = kN;
+                        t0 = sil_usec_now();
+                        dok = disk_rw(p, mid, kN, (UInt8 *)dB, 0);
+                        el = (UInt32)(sil_usec_now() - t0);
+                        if (!dok) {
+                            extern UInt32 gTfSite;
+                            Str255 L; ok = 0;
+                            L[0]=0;
+                            PApp(L,"    AUTOPSY lba "); PAppN(L,(long)mid);
+                            PApp(L,"  tfSite="); PAppN(L,(long)gTfSite);
+                            PApp(L,"  elapsed_us="); PAppN(L,(long)el);
+                            PApp(L,"  SStatus=0x");
+                            PAppHex(L, sil_scr_read(&gSil, p, SIL_SCR_STATUS));
+                            PApp(L,"  SError=0x");
+                            PAppHex(L, sil_scr_read(&gSil, p, SIL_SCR_ERROR));
+                            PApp(L,"  bmSt=0x");
+                            PAppHex(L, (unsigned long)sil_r8(gSil.bar5,
+                                        kSilPort[p].bmdma + SIL_BMDMA_STATUS));
+                            PApp(L,"  shorts="); PAppN(L,(long)gSil.dmaShorts);
+                            PApp(L,"  wedges="); PAppN(L,(long)gSil.wedgeResets);
+                            DWriteRaw(L);
+                            (void)sil_port_linkup(&gSil, p);
+                            sil_program_port_cfg(&gSil, p);
+                            (void)sil_port_ready(&gSil, p);
+                        }
+                    }
+                    { Str255 L; L[0]=0; PApp(L,"  probe lba "); PAppN(L,(long)mid);
+                      PApp(L, ok ? "  -> OK" : "  -> FAIL"); DWriteRaw(L); }
+                    if (ok) lo = mid; else hi = mid;
+                  }
+                  { Str255 L; L[0]=0;
+                    PApp(L,"  *** BOUNDARY: highest OK = "); PAppN(L,(long)lo);
+                    PApp(L,"   lowest FAIL = "); PAppN(L,(long)hi); PApp(L," ***"); DWriteRaw(L);
+                    L[0]=0; PApp(L,"  for reference: 2^23="); PAppN(L,(long)8388608UL);
+                    PApp(L,"  2^24="); PAppN(L,(long)16777216UL);
+                    PApp(L,"  2^25="); PAppN(L,(long)33554432UL); DWriteRaw(L);
+                    D1S("  (a power-of-two boundary implicates our arithmetic; anything else the drive)");
+                    D1S("  ⚠ bisection assumed monotonic -- every probe point above is printed so a");
+                    D1S("    non-monotonic result is visible rather than hidden by the final answer."); }
+                }
+                if (dB) DisposePtr(dB);
+                gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
+                gSilMaxSect = kSilDmaMaxReq;
+                (void)sil_port_linkup(&gSil, p);
+                sil_program_port_cfg(&gSil, p);
+                D1S("  (link re-established + shipping PIO path restored before the mount)");
+            }
+#endif /* SIL_DMA_BISECT */
 
 #if SIL_DMA_RELY
             /* ---- v134: DMA reliability at cap=24, with recovery measured. READ-ONLY. ---- */

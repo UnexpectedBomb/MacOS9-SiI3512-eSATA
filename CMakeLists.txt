@@ -59,6 +59,11 @@ add_compile_definitions(SIL_HIGH_LBA=${SIL_HIGH_LBA})
 # which is why its cascade read as an addressing boundary). Read-only; PIO restored before the mount.
 set(SIL_DMA_RELY 0 CACHE STRING "1 = sustained DMA reliability + recovery measurement at cap=24")
 add_compile_definitions(SIL_DMA_RELY=${SIL_DMA_RELY})
+# v135: 1 = bisect the DMA address boundary between 4,460,608 (proven good) and 58,610,412 (proven
+# bad), with a per-failure autopsy (tfSite, elapsed us, SStatus, SError, BMDMA status). Read-only.
+set(SIL_DMA_BISECT 0 CACHE STRING "1 = bisect the DMA address boundary + autopsy failures")
+add_compile_definitions(SIL_DMA_BISECT=${SIL_DMA_BISECT})
+message(STATUS "SiI3512: SIL_DMA_BISECT = ${SIL_DMA_BISECT}")
 message(STATUS "SiI3512: SIL_DMA_RELY = ${SIL_DMA_RELY}")
 message(STATUS "SiI3512: SIL_HIGH_LBA = ${SIL_HIGH_LBA}")
 message(STATUS "SiI3512: SIL_DMA_SWEEP = ${SIL_DMA_SWEEP}")
