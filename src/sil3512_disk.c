@@ -1011,7 +1011,28 @@ int gSilUsePio     = 0;   /* v129: DMA is the default, bounded by the gate below
  * ⇒ DMA is confined to task level until a run measures it above task level. Same rule as the
  * direction flags: an unmeasured context gets the proven transport, by construction, not by intent.
  * [[feedback_measure_every_direction_before_enabling]] -- this is its execution-level corollary. */
-#define kSilDmaTaskLevelOnly 1  /* 0 only after a run proves DMA at gSilIntLevel 1 and 2 */
+/* ★★★★★ v152 -- THE LEVEL RESTRICTION IS WHY THE 22 MB/s NEVER APPEARED IN PRODUCTION, AND IT WAS
+ * BUILT ON A THEORY THAT WAS LATER DISPROVED.
+ * v151 confirmed the config took (cap=24, latency=128, gate<=128) and that TASK-LEVEL reads use DMA
+ * (census dmaRd=6, pioRd=0). Yet copying off the disk stayed at 2 MB/s. The transports line says why:
+ * "DMA at TASK LEVEL ONLY". The Finder's copies are ASYNCHRONOUS, so they arrive below task level and
+ * go to the Deferred Task (gSilIntLevel = 2) -- where this flag forces PIO. Every production read.
+ * ⇒ So my soaks measured task-level DMA at kOpen and shipped a driver that never uses task level for
+ * real I/O. That is the same "measured one context, enabled another" error as v129 (measured reads,
+ * enabled writes) and v131 (measured task level, enabled all levels), in a third guise.
+ * ⚠ AND THE JUSTIFICATION IS GONE. v131 added this because I hypothesised interrupt-level DMA caused
+ * the DFA failure. v137-v149 established the real cause -- FIFO truncation on fast unmapped reads,
+ * absorbed by the PIO fallback -- so the level restriction was a precaution against something else
+ * entirely. It was never shown to be necessary.
+ * ⇒ Level 2 is the DEFERRED TASK, which v115 chose precisely because it "runs after interrupt handling
+ * WITH INTERRUPTS ENABLED -- the context a polled PIO transfer actually needs". If polled PIO is safe
+ * there, a polled DMA with the same completion discipline is too. Level 1 is the genuinely dangerous
+ * one (bounded inline at hardware-interrupt level, where sil_port_linkup must not run because Delay()
+ * is task-only) and STAYS forbidden.
+ * ⚠ This is still an inference until measured, which is why v152 logs the transport AND the level of
+ * the first production operations. If they come back "via PIO intLevel=2" the fix did not take; if
+ * "via DMA intLevel=2" it did. No more guessing from throughput. */
+#define kSilDmaAllowDeferred 1  /* v152: DMA at gSilIntLevel 0 and 2; never at 1 */
 /* Per-request decision, computed once at the top of disk_rw. The driver is synchronous -- one command
  * at a time, the invariant the shared staging buffer already relies on -- so a single static is safe
  * here, and it keeps the gate in ONE place instead of scattered size tests. */
@@ -1032,6 +1053,7 @@ static UInt32 gDmaWrites = 0, gPioWrites = 0;  /* write census -- split out at v
  * DMA writes have never been measured and v129 corrupted a volume when they were enabled by omission. */
 int gSilTestForceDmaReads = 0;
 static UInt32 gRateGood = 0, gRateTried = 0;   /* v145: per-cap success rate, printed after restore */
+static UInt32 gProdLogged = 0;   /* v152: bounded production-op trace, survives gLogQuiet */
 static UInt32 gFailLogged = 0;   /* v132: bounded count of failure lines written */
 static UInt32 gPioByLevel = 0;   /* requests forced to PIO purely by the execution-level rule */
 UInt32 gCensusBlk[7] = {0,0,0,0,0,0,0};          /* published as Gestalt 'Si3W'; live, not scan-only */
@@ -1155,7 +1177,10 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
                    || (isWrite ? !kSilDmaWriteProven
                                : (gSilTestForceDmaReads ? 0 : !kSilDmaReadProven))
                    || nblocks > kSilDmaMaxReq
-                   || (kSilDmaTaskLevelOnly && gSilIntLevel != 0)) ? 1 : 0;
+                   /* v152: forbid DMA only at hardware-interrupt level (1). Level 2 is the deferred
+                    * task, which runs with interrupts enabled -- the context polled I/O wants. */
+                   || (gSilIntLevel == 1UL)
+                   || (!kSilDmaAllowDeferred && gSilIntLevel != 0)) ? 1 : 0;
     if (gPioThisReq && gSilIntLevel != 0) gPioByLevel++;   /* how often the level rule fired */
     /* ★★★★★ v138 -- HOW A MEASUREMENT BLOCK ACTUALLY SELECTS DMA, AND WHY THAT IS NOT OBVIOUS.
      * The proof flags above are both 0, so gPioThisReq is 1 for EVERY request and nothing here can ever
@@ -3070,7 +3095,8 @@ OSStatus sil_disk_scan_and_add(short refNum)
       PApp(L,"  writes=");
       if (kSilDmaWriteProven) { PApp(L,"DMA<="); PAppN(L,(long)kSilDmaMaxReq); PApp(L," blk/PIO above"); }
       else                       PApp(L,"PIO ONLY (DMA writes UNMEASURED)");
-      PApp(L, kSilDmaTaskLevelOnly ? "  DMA at TASK LEVEL ONLY" : "  DMA at any level");
+      PApp(L, kSilDmaAllowDeferred ? "  DMA at task+deferred (never at hw-interrupt)"
+                                   : "  DMA at TASK LEVEL ONLY");
       DWriteRaw(L); }
     /* ★ v130: 'Si3W' -- the census in MEMORY, so it can be read AFTER a Finder copy. v129's census
      * printed at scan end, before any real I/O, so the run that corrupted a volume produced a census
@@ -3318,6 +3344,35 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * cannot turn this into the 190 ms-per-line boot stall all over again.
      * This prints the PER-REQUEST transport (gPioThisReq), the execution level and the LBA, which is
      * precisely the tuple needed to tell a high-LBA addressing defect from a transport defect. */
+    /* ★★★★★ v152 -- LOG THE FIRST PRODUCTION OPERATIONS, TRANSPORT AND LEVEL, PAST gLogQuiet.
+     * v151's log contained NO per-op lines at all: the existing trace is gated on
+     * gIoOps < kSilLogFirstOps AND suppressed by gLogQuiet after kInitialize, so real Finder I/O has
+     * been completely invisible for this entire investigation. I diagnosed a 2 MB/s copy by inference
+     * from a scan-end census, which is exactly the "reasoned from a log that could not contain the
+     * failure" mistake I made at v132.
+     * 8 lines, unconditional, bounded -- enough to see the transport and execution level of real I/O
+     * without recreating the 190 ms-per-line boot stall. */
+    if (gProdLogged < 8UL) {
+        Str255 M; M[0]=0; gProdLogged++;
+        PApp(M,"PROD op#"); PAppN(M,(long)gProdLogged);
+        PApp(M, isWrite ? "  WRITE" : "  READ");
+        PApp(M,"  lba="); PAppN(M,(long)lba);
+        PApp(M,"  n="); PAppN(M,(long)nblk);
+        PApp(M,"  via "); PApp(M, gPioThisReq ? "PIO" : "DMA");
+        PApp(M,"  intLevel="); PAppN(M,(long)gSilIntLevel);
+        PApp(M,"  ret="); PAppN(M,(long)ok);
+        if (gPioThisReq) {          /* say WHICH gate term sent it to PIO */
+            PApp(M,"  why=");
+            if (gSilUsePio)                          PApp(M,"globalPIO");
+            else if (isWrite && !kSilDmaWriteProven) PApp(M,"writesUnproven");
+            else if (!isWrite && !kSilDmaReadProven) PApp(M,"readsUnproven");
+            else if (nblk > kSilDmaMaxReq)           PApp(M,"tooBig");
+            else if (gSilIntLevel == 1UL)            PApp(M,"hwIntLevel");
+            else if (gSilIntLevel != 0UL)            PApp(M,"deferredBlocked");
+            else                                     PApp(M,"unknown");
+        }
+        DWriteRaw(M);
+    }
     if (ok <= 0 && gFailLogged < 12) {
         Str255 M; M[0]=0; gFailLogged++;
         PApp(M,"!! I/O FAILED #"); PAppN(M,(long)gFailLogged);
