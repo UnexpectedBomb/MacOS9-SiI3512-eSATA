@@ -1908,7 +1908,20 @@ OSStatus sil_disk_scan_and_add(short refNum)
              * never left holding the shared 33 MHz bus at a long latency. ---- */
             {
                 extern UInt32 gSilFifoCfg;
-                UInt32 tgt = 117220824UL;      /* failed in v134, v137, v139 */
+                /* ★★★★★ v142 -- LOCATE A FAILING LBA, DO NOT ASSUME ONE. v141 hard-coded 117,220,824
+                 * because it failed in v134/v137/v139 -- but the drive has since been power-cycled and
+                 * DFA-verified, and the boundary is a property of the drive's FTL state, not of the
+                 * driver. If that LBA now succeeds, phase A prints SURVIVES and we conclude DMA is fine
+                 * on the strength of a target that is no longer in the failing region. The measurement
+                 * would read identically whether or not the hypothesis held, which is exactly the
+                 * failure mode check 3 exists to catch.
+                 * ⇒ So probe candidates and take the FIRST one that actually fails, and if NONE fail,
+                 * say so loudly: "the effect did not reproduce after the power cycle" is a major finding
+                 * in its own right, not a pass.
+                 * ⚠ ORDERING: the PIO reference for each candidate is taken BEFORE the DMA probe at that
+                 * candidate, so the oracle is never contaminated by a COMRESET. v139 took its PIO read
+                 * after two failed DMAs and the PIO read then failed, which told us nothing. */
+                UInt32 tgt = 0;
                 const UInt32 kAbortUs = 40000000UL;      /* 40 s hard stop, checked every attempt */
                 UInt32 tStart = sil_usec_now();
                 Ptr ref = NewPtrSysClear(24UL * 512UL);
@@ -1918,13 +1931,60 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 if (!ref || !got) D1S("  (alloc failed -- skipped)");
                 else {
                     UInt32 k;
-                    /* PIO reference FIRST, undisturbed by any DMA (the v139 ordering error) */
-                    gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSilMaxSect = 24UL;
-                    refOk = disk_rw(p, tgt, 1UL, (UInt8 *)ref, 0);
-                    { Str255 L; L[0]=0; PApp(L,"  PIO reference (1 sect, undisturbed) = ");
-                      PApp(L, refOk ? "ok" : "FAILED -- no oracle"); DWriteRaw(L); }
+                    UInt32 cap = gSil.port[p].nSectors;
+                    UInt32 cand[3]; int nCand = 0, di;
+                    cand[nCand++] = cap / 2UL;
+                    cand[nCand++] = (cap / 4UL) * 3UL;
+                    cand[nCand++] = cap - 4000UL;
+                    /* ★ v142 check-1 catch: IDENTIFY CAN FAIL, and nSectors is where the candidates
+                     * come from. The v141 boot logged "IDENTIFY failed (continuing on the LBA28 path)"
+                     * with drives added=0, so cap really can be 0 or nonsense here. Without this guard
+                     * every candidate is skipped, tgt stays 0, and the run prints "the effect did not
+                     * reproduce" -- a confident wrong answer instead of "we never had a capacity". */
+                    if (cap < 1000000UL) {
+                        Str255 L; L[0]=0;
+                        PApp(L,"  *** CAPACITY IMPLAUSIBLE (nSectors="); PAppN(L,(long)cap);
+                        PApp(L,") -- IDENTIFY probably failed. NOT a result: the tune run cannot"
+                               " choose targets and is skipped entirely. ***"); DWriteRaw(L);
+                        nCand = 0;
+                    }
+                    if (nCand) D1S("  LOCATE: probing high LBAs for one that still truncates under DMA ...");
+                    for (di = 0; di < nCand && !tgt; di++) {
+                        UInt32 lb = cand[di]; int pk, dk;
+                        if (lb + 24UL > cap) continue;
+                        if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
+                        /* PIO reference for THIS candidate, before any DMA touches it */
+                        gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSilMaxSect = 24UL;
+                        pk = disk_rw(p, lb, 24UL, (UInt8 *)ref, 0);
+                        /* now the DMA probe at the same LBA */
+                        gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0; gSil.dmaShorts = 0;
+                        dk = disk_rw(p, lb, 24UL, (UInt8 *)got, 0);
+                        { Str255 L; L[0]=0; PApp(L,"    candidate lba "); PAppN(L,(long)lb);
+                          PApp(L,"  PIO="); PApp(L, pk ? "ok" : "FAIL");
+                          PApp(L,"  DMA(24)="); PApp(L, dk ? "ok" : "FAIL");
+                          if (!dk) { PApp(L,"  remain=0x"); PAppHex(L, gSil.lastDmaRemain); }
+                          DWriteRaw(L); }
+                        if (!dk) {
+                            tgt = lb; refOk = pk;
+                            (void)sil_port_linkup(&gSil, p); sil_program_port_cfg(&gSil, p);
+                        }
+                    }
+                    if (!tgt && nCand) {
+                        D1S("  *** NO FAILING LBA FOUND -- DMA read 24 sectors successfully at every");
+                        D1S("      candidate. The truncation did NOT reproduce after the power cycle, so");
+                        D1S("      it is a function of drive state rather than a fixed property. Phase A");
+                        D1S("      and B are skipped: there is nothing failing left to tune against. ***");
+                    } else {
+                        Str255 L; L[0]=0; PApp(L,"  using failing lba "); PAppN(L,(long)tgt);
+                        PApp(L,"  (PIO oracle "); PApp(L, refOk ? "available" : "UNAVAILABLE");
+                        PApp(L,")"); DWriteRaw(L);
+                        /* re-take the 1-sector PIO reference at the chosen target for phase A */
+                        gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0;
+                        refOk = disk_rw(p, tgt, 1UL, (UInt8 *)ref, 0);
+                    }
 
                     /* ---- PHASE A: 512 bytes by DMA at the baseline config ---- */
+                    if (tgt && !aborted) {
                     gSilFifoCfg = 0x0202UL; (void)sil_pci_set_latency(16);
                     sil_program_port_cfg(&gSil, p);
                     gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0; gSil.dmaShorts = 0;
@@ -2005,6 +2065,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
                           if (bestKbps) { PApp(L,"  "); PAppN(L,(long)bestKbps); PApp(L," KB/s"); }
                           PApp(L," ***"); DWriteRaw(L); }
                     }
+                    }   /* end: only when a failing LBA was located */
                     if (aborted) D1S("  *** 40 s ABORT -- partial result above; config restored ***");
                 }
                 if (got) DisposePtr(got);
