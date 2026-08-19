@@ -777,6 +777,21 @@ int gSilUsePio     = 0;   /* v129: DMA is the default, bounded by the gate below
  * and on an EXPENDABLE volume, because the failure mode is silent corruption of real data. */
 #define kSilDmaReadProven   1   /* v128: 6/6, byte-compared vs PIO, 8..96 blocks, 0 wedges, ~18 MB/s */
 #define kSilDmaWriteProven  0   /* NEVER MEASURED. v129 shipped this as "1" by omission -> corruption */
+/* ★★★★★ v131 -- EXECUTION LEVEL IS THE THIRD PROOF DIMENSION, and missing it is the SAME MISTAKE AS
+ * v129 IN A DIFFERENT AXIS. v128's sweep ran entirely at TASK level, inside kOpen. v129/v130 then let
+ * DMA serve requests at ANY execution level, because the gate asked about direction and size and never
+ * about gSilIntLevel. Under v130 -- writes safely back on PIO -- DFA Verify still failed and DFA Repair
+ * still made the volume vanish, which is what a wedged read at interrupt level looks like.
+ * Two facts make interrupt-level DMA the prime suspect rather than a guess:
+ *   - kSilIntLevelMaxBlk (8 blocks) was sized as "~2 ms of blocked interrupts at the measured
+ *     1.9 MB/s" -- calibrated for PIO. It says nothing about a DMA engine we spin-wait on.
+ *   - the pre-op check logs "link down at INTERRUPT level -> no recovery, soft fail": at interrupt
+ *     level there IS no recovery path, so a wedge soft-fails the DEVICE. A device that soft-fails is a
+ *     volume that disappears from the desktop, which is precisely the reported symptom.
+ * ⇒ DMA is confined to task level until a run measures it above task level. Same rule as the
+ * direction flags: an unmeasured context gets the proven transport, by construction, not by intent.
+ * [[feedback_measure_every_direction_before_enabling]] -- this is its execution-level corollary. */
+#define kSilDmaTaskLevelOnly 1  /* 0 only after a run proves DMA at gSilIntLevel 1 and 2 */
 /* Per-request decision, computed once at the top of disk_rw. The driver is synchronous -- one command
  * at a time, the invariant the shared staging buffer already relies on -- so a single static is safe
  * here, and it keeps the gate in ONE place instead of scattered size tests. */
@@ -785,7 +800,8 @@ static UInt32 gDmaReqs = 0, gPioReqs = 0;      /* read census  */
 static UInt32 gDmaWrites = 0, gPioWrites = 0;  /* write census -- split out at v130, because v129's
                                                 * single pair could not show that WRITES were the
                                                 * direction going down an unmeasured path */
-UInt32 gCensusBlk[6] = {0,0,0,0,0,0};          /* published as Gestalt 'Si3W'; live, not scan-only */
+static UInt32 gPioByLevel = 0;   /* requests forced to PIO purely by the execution-level rule */
+UInt32 gCensusBlk[7] = {0,0,0,0,0,0,0};          /* published as Gestalt 'Si3W'; live, not scan-only */
 /* v97: circuit-breaker + mount visibility. The mount has hung twice with ZERO instrumentation of its
  * own; these are memory-only counters (no File Manager) so they are safe at any level, and the probe
  * prints them after PBMountVol returns. */
@@ -902,13 +918,16 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
      * re-enable it. See the proof flags above for the v129 volume corruption this prevents. */
     gPioThisReq = (gSilUsePio
                    || (isWrite ? !kSilDmaWriteProven : !kSilDmaReadProven)
-                   || nblocks > kSilDmaMaxReq) ? 1 : 0;
+                   || nblocks > kSilDmaMaxReq
+                   || (kSilDmaTaskLevelOnly && gSilIntLevel != 0)) ? 1 : 0;
+    if (gPioThisReq && gSilIntLevel != 0) gPioByLevel++;   /* how often the level rule fired */
     if (isWrite) { if (gPioThisReq) gPioWrites++; else gDmaWrites++; }
     else         { if (gPioThisReq) gPioReqs++;   else gDmaReqs++;   }
     /* keep the memory census live so it is readable after a Finder copy, not just after the scan */
     gCensusBlk[0] = gDmaReqs;   gCensusBlk[1] = gPioReqs;
     gCensusBlk[2] = gDmaWrites; gCensusBlk[3] = gPioWrites;
     gCensusBlk[4] = gSil.wedgeResets; gCensusBlk[5] = gSil.dmaShorts;
+    gCensusBlk[6] = gPioByLevel;
     /* ★★★★★ v96: the measured hardware ceiling. See gSilMaxSect in sil3512.h -- the SATA link
      * outruns this card's drain to a shared 33 MHz PCI bus, so a command longer than the card's
      * bus-hold budget overruns the FIFO and truncates. Capping the COMMAND lets the FIFO drain
@@ -1936,16 +1955,18 @@ OSStatus sil_disk_scan_and_add(short refNum)
       PApp(L, kSilDmaReadProven ? "DMA<=96/PIO above" : "PIO only");
       PApp(L,"  writes=");
       PApp(L, kSilDmaWriteProven ? "DMA<=96/PIO above" : "PIO ONLY (DMA writes UNMEASURED)");
+      PApp(L, kSilDmaTaskLevelOnly ? "  DMA at TASK LEVEL ONLY" : "  DMA at any level");
       DWriteRaw(L); }
     /* ★ v130: 'Si3W' -- the census in MEMORY, so it can be read AFTER a Finder copy. v129's census
      * printed at scan end, before any real I/O, so the run that corrupted a volume produced a census
      * describing six scan reads and nothing else. Read it with:  dm 'Si3W'  (dmaRd,pioRd,dmaWr,pioWr,
      * wedgeResets,dmaShorts) or via the probe. A counter that stops before the interesting part is not
      * a counter. */
-    { extern UInt32 gCensusBlk[6];
+    { extern UInt32 gCensusBlk[7];
       gCensusBlk[0] = gDmaReqs; gCensusBlk[1] = gPioReqs;
       gCensusBlk[2] = gDmaWrites; gCensusBlk[3] = gPioWrites;
       gCensusBlk[4] = gSil.wedgeResets; gCensusBlk[5] = gSil.dmaShorts;
+      gCensusBlk[6] = gPioByLevel;
       if (NewGestaltValue('Si3W', (long)&gCensusBlk[0]) != noErr)
           (void)SetGestaltValue('Si3W', (long)&gCensusBlk[0]); }
     D1Global("global block BASELINE (healthy, scan end):");

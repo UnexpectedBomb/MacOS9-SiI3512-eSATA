@@ -112,14 +112,14 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v130rdonly"
+#define SIL_DRIVER_VER    "v131tasklvl"
 /* ★★★ v110 -- A NUMERIC VERSION THAT THE HEALTH BLOCK ACTUALLY REPORTS. gHealth.ver was hard-coded to
  * the literal 104 in v104 and never bumped, so a v109 driver still reported 104 -- and when a MacsBug
  * dump of the health block arrived, I COULD NOT TELL WHICH BUILD HAD PRODUCED IT. The struct had grown
  * a csCode tail in v109, so the same bytes were consistent with two different layouts and the run's
  * central question stayed unanswered. ⚠ BUMP BOTH OF THESE TOGETHER. An instrument that cannot
  * identify its own build is only as trustworthy as my memory of what the user installed. */
-#define SIL_DRIVER_VERNUM 130
+#define SIL_DRIVER_VERNUM 131
 typedef struct { UInt32 cfgReg, space, phys, logical; } SilBarInfo;   /* v79 */
 long     sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut);  /* v79: all BARs' pairings */
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
