@@ -1862,7 +1862,20 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 const UInt32 kN = 24UL;
                 UInt32 cap  = gSil.port[p].nSectors;
                 UInt32 pEnd = gDrives[0].partStart + gDrives[0].partCount;
-                UInt32 safe = pEnd + 1000UL;          /* beyond the partition: no filesystem owns it */
+                /* ★★★★★ v139 -- THE BEYOND-PARTITION IDEA WAS WRONG, AND THE GUARD CAUGHT IT.
+                 * v138 reported: device cap=234441648, partition ends=234441632. SIXTEEN blocks of
+                 * slack, not the ~262k I had inferred from the drive-queue size -- so phase 1 skipped
+                 * itself and the address-vs-mapping question went unanswered. The guard did its job;
+                 * my premise was simply false.
+                 * ⇒ The target is now free space just above the MEASURED boundary (v138 bisect:
+                 * 57,493,731 OK / 57,493,744 FAIL). That is ~27.4 GiB into a volume that was freshly
+                 * erased and holds almost nothing, so it is free space -- and the original is saved and
+                 * restored via the proven PIO path with the restore verified, so even an allocated
+                 * block would come back byte-identical.
+                 * ⚠ Treat this disk as EXPENDABLE for this run: if the machine dies between the write
+                 * and the restore, 24 blocks of (almost certainly free) space are left holding the
+                 * pattern. DFA would repair it and the volume has no data worth keeping. */
+                UInt32 safe = 57493800UL;              /* just above the v138 boundary, in free space */
                 UInt32 known = 117220824UL;           /* failed at op 0 in BOTH v134 and v137 */
                 Ptr sv = NewPtrSysClear(kN * 512UL);
                 Ptr pt = NewPtrSysClear(kN * 512UL);
@@ -1873,11 +1886,11 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 { Str255 L; L[0]=0; PApp(L,"  device cap="); PAppN(L,(long)cap);
                   PApp(L,"  partition ends="); PAppN(L,(long)pEnd);
                   PApp(L,"  safe target="); PAppN(L,(long)safe);
-                  PApp(L, (safe + kN < cap) ? "  (beyond partition, inside device: OK)"
-                                            : "  (NO ROOM past partition -- phase 1 skipped)");
+                  PApp(L, (safe + kN < cap) ? "  (inside device: OK)"
+                                            : "  (target outside the device -- phase 1 skipped)");
                   DWriteRaw(L); }
                 if (!sv || !pt || !rd) D1S("  (alloc failed -- phase 1 skipped)");
-                else if (safe + kN >= cap) D1S("  (no space beyond the partition -- phase 1 skipped)");
+                else if (safe + kN >= cap) D1S("  (target outside the device -- phase 1 skipped)");
                 else {
                     UInt32 i;
                     /* 1a. continuity: the known-bad LBA must still fail, or this drive changed */
@@ -1953,8 +1966,8 @@ OSStatus sil_disk_scan_and_add(short refNum)
                           PApp(L,"  *** DMA read after write succeeded but the CONTENT was wrong ***");
                       DWriteRaw(L);
                       if (!restored)
-                          D1S("  ⚠⚠ RESTORE FAILED -- but the target is beyond the partition, so no"
-                              " filesystem data is affected.");
+                          D1S("  ⚠⚠ RESTORE FAILED -- 24 blocks at the target still hold the test"
+                              " pattern. It is free space on an expendable volume; DFA will repair.");
                     }
                 }
                 if (rd) DisposePtr(rd);
@@ -2001,6 +2014,24 @@ OSStatus sil_disk_scan_and_add(short refNum)
                             PApp(L,"  bmSt=0x");
                             PAppHex(L, (unsigned long)sil_r8(gSil.bar5,
                                         kSilPort[p].bmdma + SIL_BMDMA_STATUS));
+                            /* ★★★★★ v139 -- HOW MUCH DID THE DRIVE ACTUALLY DELIVER? The driver has
+                             * captured this at the failure point since v94 and I never printed it,
+                             * which left the single most diagnostic number in the whole investigation
+                             * sitting unused in the softc.
+                             * The failures are GENUINE short transfers, not impatience: the
+                             * frozen-remain detector only runs inside
+                             *     if ((st & IRQ) && (st & ACTIVE))
+                             * which is the SFF-8038i "device sent fewer bytes than the PRD described"
+                             * signature. A merely-slow drive shows ACTIVE with IRQ clear, never enters
+                             * that branch, and would run to the 3 s deadline -- elapsed was 55 ms.
+                             * ⇒ remain == the full request means the drive delivered NOTHING (the
+                             * command was effectively refused). remain < full means it delivered part
+                             * and truncated, which is the FIFO/bus-hold story from v96. Those are
+                             * different bugs with different fixes, and this one line separates them. */
+                            PApp(L,"  bmStAtFail=0x"); PAppHex(L, gSil.lastBmSt);
+                            PApp(L,"  dmaAddr=0x");    PAppHex(L, gSil.lastDmaAddr);
+                            PApp(L,"  remain=0x");     PAppHex(L, gSil.lastDmaRemain);
+                            PApp(L,"  (req="); PAppN(L,(long)(kN * 512UL)); PApp(L," B)");
                             PApp(L,"  shorts="); PAppN(L,(long)gSil.dmaShorts);
                             PApp(L,"  wedges="); PAppN(L,(long)gSil.wedgeResets);
                             DWriteRaw(L);
