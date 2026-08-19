@@ -928,6 +928,21 @@ int gSilUsePio     = 0;   /* v129: DMA is the default, bounded by the gate below
  * before. IF HARDENING FAILS, DROPPING THIS BACK TO 96 IS THE FIRST THING TO TRY -- stated here so the
  * fallback position is on the record rather than rediscovered. */
 #define kSilDmaMaxReq  128UL  /* v150: the staging buffer's full size = 6 chunks at cap 24 */
+/* ★★★★★ v151 -- THE CHUNK CAP IS NOT THE REQUEST GATE, AND CONFLATING THEM SHIPPED A BROKEN CONFIG.
+ * kSilDmaMaxReq is the largest REQUEST admitted to DMA. kSilDmaChunk is the largest SINGLE ATA
+ * COMMAND. They are different quantities and only the second one was ever validated.
+ * v150's shipping-config code said gSilMaxSect = kSilDmaMaxReq, so raising the gate 96 -> 128 silently
+ * raised the CHUNK CAP to 128 as well -- and 128 blocks is 65536 bytes, exactly the PRD 16-bit length
+ * overflow v128 measured at 0/6 FAILED. It also left latency at 16, which v142 proved supports only
+ * cap=2. So every 64 KB Finder request attempted DMA, truncated, and fell back to PIO. Five hardening
+ * tests passed and the 500 MB copy was slow because bulk I/O never used DMA at all.
+ * ⇒ The validated pair is cap 24 / latency 128 (v142's monotonic grid, v149's 64/64 at 22 MB/s with
+ * zero real fallbacks). Name them, use them, and never derive the cap from the gate again.
+ * ⚠ The one genuinely reassuring thing: correctness held through all five tests WHILE the driver was
+ * misconfigured into near-total fallback. The fallback absorbed a broken DMA config without a single
+ * wrong byte, which is the strongest evidence yet that the mechanism is sound. */
+#define kSilDmaChunk   24UL   /* v149-validated: largest single ATA command that does not truncate */
+#define kSilDmaLatency 128    /* v142-validated: PCI bus-hold that lets the FIFO drain */
 
 /* ★★★★★ v130 -- PER-DIRECTION PROOF FLAGS. THIS EXISTS BECAUSE v129 CORRUPTED A USER'S VOLUME.
  * WHAT HAPPENED: v128 swept single-chunk DMA and proved it correct to 96 blocks with a byte-compare
@@ -1791,11 +1806,17 @@ OSStatus sil_disk_scan_and_add(short refNum)
          * two chunks -- and multi-chunk DMA is precisely what v127 proved wedges. 96 is the v128
          * measured single-chunk ceiling, so every request the gate admits (<= 96 blocks) stays ONE
          * chunk. Change these two numbers together or not at all. */
-        gSilMaxSect = kSilDmaMaxReq;
-        (void)sil_pci_set_latency(16);
+        gSilMaxSect = kSilDmaChunk;                        /* v151: the VALIDATED cap, not the gate */
+        (void)sil_pci_set_latency(kSilDmaLatency);         /* v151: 128, not 16 */
         sil_program_port_cfg(&gSil, gDrives[0].port);
-        D1S("*** shipping config applied without the sweep: cap=96 sectors, latency=16 ***");
-        D1S("*** v129 HYBRID: DMA for requests <= 96 blocks (48 KB), PIO above ***");
+        /* ★ v151: print the values ACTUALLY set, read from the constants. The old text said
+         * "cap=96 sectors, latency=16" while the code set cap=128/latency=16 -- a log that lied about
+         * its own configuration, which is how the v150 misconfiguration survived a five-test
+         * hardening pass unnoticed. */
+        { Str255 L; L[0]=0; PApp(L,"*** shipping config: chunk cap=");
+          PAppN(L,(long)gSilMaxSect); PApp(L," sect, latency=");
+          PAppN(L,(long)kSilDmaLatency); PApp(L,", DMA gate=<=");
+          PAppN(L,(long)kSilDmaMaxReq); PApp(L," blk ***"); DWriteRaw(L); }
     }
     D1S("--- v87 SIZE LADDER (multi-chunk discriminator; bounce=32 blk) ---");
         if (!SIL_SELFTEST) D1S("  (skipped -- shipping build, SIL_SELFTEST=0)");
@@ -2276,7 +2297,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 gSilFifoCfg = 0x0202UL;
                 (void)sil_pci_set_latency(16);
                 gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
-                gSilMaxSect = kSilDmaMaxReq;
+                gSilMaxSect = kSilDmaChunk;   /* v151: restore the VALIDATED cap */
                 (void)sil_port_linkup(&gSil, p); sil_program_port_cfg(&gSil, p);
                 D1S("  (shipping dataflow config + PIO path restored)");
             }
@@ -2420,7 +2441,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 gSilFifoCfg = 0x0202UL;
                 (void)sil_pci_set_latency(16);
                 gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
-                gSilMaxSect = kSilDmaMaxReq;
+                gSilMaxSect = kSilDmaChunk;   /* v151: restore the VALIDATED cap */
                 (void)sil_port_linkup(&gSil, p); sil_program_port_cfg(&gSil, p);
                 D1S("  (override cleared; shipping PIO path restored before the mount)");
             }
@@ -2550,7 +2571,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 if (pt) DisposePtr(pt);
                 if (sv) DisposePtr(sv);
                 gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
-                gSilMaxSect = kSilDmaMaxReq;
+                gSilMaxSect = kSilDmaChunk;   /* v151: restore the VALIDATED cap */
                 (void)sil_port_linkup(&gSil, p); sil_program_port_cfg(&gSil, p);
                 D1S("  (PIO path restored after phase 1)");
             }
@@ -2632,7 +2653,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 }
                 if (dB) DisposePtr(dB);
                 gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
-                gSilMaxSect = kSilDmaMaxReq;
+                gSilMaxSect = kSilDmaChunk;   /* v151: restore the VALIDATED cap */
                 (void)sil_port_linkup(&gSil, p);
                 sil_program_port_cfg(&gSil, p);
                 D1S("  (link re-established + shipping PIO path restored before the mount)");
@@ -2749,7 +2770,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 if (rB) DisposePtr(rB);
                 if (dB) DisposePtr(dB);
                 gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
-                gSilMaxSect = kSilDmaMaxReq;
+                gSilMaxSect = kSilDmaChunk;   /* v151: restore the VALIDATED cap */
                 (void)sil_port_linkup(&gSil, p);
                 sil_program_port_cfg(&gSil, p);
                 D1S("  (link re-established + shipping PIO path restored before the mount)");
@@ -2888,7 +2909,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 if (refB) DisposePtr(refB);
                 /* ⚠ restore the shipping path, unconditionally, before anything mounts */
                 gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
-                gSilMaxSect = kSilDmaMaxReq;
+                gSilMaxSect = kSilDmaChunk;   /* v151: restore the VALIDATED cap */
                 sil_program_port_cfg(&gSil, p);
                 D1S("  (shipping PIO path + cap 24 restored -- this build only measures)");
             }

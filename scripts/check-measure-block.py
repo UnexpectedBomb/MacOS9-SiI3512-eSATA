@@ -39,6 +39,25 @@ def fail(msgs, m):
 def ok(msgs, m):
     msgs.append(("ok", m))
 
+def strip_comments(text):
+    """Blank out /* ... */ and // ... so a regex cannot match code that is only being DESCRIBED.
+    CLAUDE.md states this for the interrupt-level static audit -- "strip comments and string literals
+    first or function names inside comments create phantom edges" -- and this tool needs the same
+    discipline. It flagged v151 for "gSilMaxSect is assigned from kSilDmaMaxReq" when the only
+    remaining occurrence was a comment explaining the v150 bug we had just fixed."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2); j = n if j < 0 else j + 2
+            out.append(" " * (j - i)); i = j
+        elif text.startswith("//", i):
+            j = text.find("\n", i); j = n if j < 0 else j
+            out.append(" " * (j - i)); i = j
+        else:
+            out.append(text[i]); i += 1
+    return "".join(out)
+
+
 def enabled_block(src, name):
     """Return the text of the #if <name> ... #endif region, or None."""
     start = src.find("#if " + name + "\n")
@@ -109,7 +128,7 @@ def main():
     need = {"gSilUsePio = 1": "PIO restored",
             "gPioNoFallback = 0": "fallback re-armed",
             "sil_pci_set_latency(16)": "latency restored",
-            "gSilMaxSect = kSilDmaMaxReq": "cap restored"}
+            "gSilMaxSect = kSilDmaChunk": "cap restored"}
     missing = [d for k, d in need.items() if k not in blk]
     if missing:
         fail(msgs, "shipping config not fully restored in the block: missing %s" % ", ".join(missing))
@@ -168,6 +187,30 @@ def main():
                        % (sorted(set(too_big)), gate))
         else:
             ok(msgs, "forced-DMA request sizes are within the gate (kSilDmaMaxReq=%d)" % gate)
+
+    # ---- 5c. the shipping config must use the VALIDATED chunk cap, not the request gate --------
+    # v150 shipped gSilMaxSect = kSilDmaMaxReq. Raising the request gate 96 -> 128 therefore raised the
+    # CHUNK CAP to 128 too -- 65536 bytes, the PRD 16-bit overflow that v128 measured at 0/6 -- and left
+    # latency at 16. Every 64 KB request truncated and fell back to PIO, so five hardening tests passed
+    # while bulk I/O never used DMA. The cap and the gate are DIFFERENT quantities; only the cap was
+    # ever validated. Mechanically checkable, so check it.
+    m_rp = re.search(r'#define\s+kSilDmaReadProven\s+(\d+)', src)
+    if m_rp and m_rp.group(1) != "0":
+        code = strip_comments(src)   # comments DESCRIBE bugs; never match them
+        bad = []
+        if re.search(r'gSilMaxSect\s*=\s*kSilDmaMaxReq', code):
+            bad.append("gSilMaxSect is assigned from kSilDmaMaxReq (the REQUEST GATE) somewhere -- it "
+                       "must come from the validated chunk cap")
+        if not re.search(r'#define\s+kSilDmaChunk\s+\d+', src):
+            bad.append("no kSilDmaChunk constant -- the validated chunk cap is not named")
+        if re.search(r'sil_pci_set_latency\(\s*16\s*\)', code) and \
+           not re.search(r'sil_pci_set_latency\(kSilDmaLatency\)', code):
+            bad.append("the shipping config still sets latency 16; the validated value is 128")
+        if bad:
+            for bmsg in bad:
+                fail(msgs, "DMA reads are ENABLED but " + bmsg)
+        else:
+            ok(msgs, "shipping config uses the validated chunk cap and latency constants")
 
     # ---- 6. worst-case runtime, from the actual loop bounds ---------------------------------
     DEADLINE_S = 3.0          # the DMA engine's hard deadline per failing attempt
