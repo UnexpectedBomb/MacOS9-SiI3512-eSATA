@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""check-measure-block.py — an EXECUTABLE version of the pre-stage verification checklist.
+
+    check-measure-block.py <src/sil3512_disk.c> <built.pef> [--block SIL_DMA_TUNE]
+
+WHY THIS EXISTS. The checklist in [[feedback_second_verification_pass_before_every_build]] is prose,
+and prose gets forgotten between builds. v143 hung the user's machine by reintroducing PCI latency
+240 -- the exact value v141 had removed for causing the v140 hang -- and by writing to the log while
+that latency was live. Both are mechanically detectable: a literal in an array, and an ordering of
+two calls. "Be more careful" is not a mechanism; a script that refuses to pass is.
+
+Every check here maps to a REAL regression that cost a boot:
+
+  1. LATENCY CEILING          v140 (240) and v143 (192,240) hung; v141/v142 (max 128) did not. A
+                              192..240 clock bus-hold starves the shared 33 MHz bus that also carries
+                              the boot disk, so anything doing File Manager I/O crawls.
+  2. LOG WRITE WHILE HOT      the actual hang mechanism: 8 FSWrite+FlushVol calls executed while the
+                              card held the bus. This project measured FSWrite at ~190 ms/line under
+                              load and up to 30 s in the USB2 case.
+  3. WALL-CLOCK ABORT         v140 had none at all; kOpen blocks the boot, so an unbounded sweep is a
+                              hang by construction.
+  4. CONFIG RESTORED          v129 corrupted a volume partly because state was left changed; every
+                              measurement must put the shipping config back on every exit path.
+  5. PROOF FLAGS AT 0         a measurement build must never ship DMA enabled. v129 set a proof flag
+                              by omission and corrupted a user's volume.
+  6. STRINGS REACH THE PEF    a python replace where new == old printed "ok" and changed nothing; only
+                              `strings` on the built PEF caught it.
+
+Exit status 0 = safe to stage. Non-zero = do not stage.
+"""
+import re, subprocess, sys
+
+LATENCY_CEILING = 128
+WORST_CASE_LIMIT_S = 60
+
+def fail(msgs, m):
+    msgs.append(("FAIL", m))
+
+def ok(msgs, m):
+    msgs.append(("ok", m))
+
+def enabled_block(src, name):
+    """Return the text of the #if <name> ... #endif region, or None."""
+    start = src.find("#if " + name + "\n")
+    if start < 0:
+        return None
+    end = src.find("#endif /* " + name + " */", start)
+    if end < 0:
+        end = src.find("#endif", start)
+    return src[start:end]
+
+def main():
+    if len(sys.argv) < 3:
+        print(__doc__)
+        return 2
+    srcpath, pefpath = sys.argv[1], sys.argv[2]
+    block_name = "SIL_DMA_TUNE"
+    if "--block" in sys.argv:
+        block_name = sys.argv[sys.argv.index("--block") + 1]
+    src = open(srcpath, encoding="utf-8").read()
+    msgs = []
+
+    # ---- 1. latency ceiling, anywhere in the file -------------------------------------------
+    bad_lat = []
+    for m in re.finditer(r'sil_pci_set_latency\(\s*(\d+)\s*\)', src):
+        if int(m.group(1)) > LATENCY_CEILING:
+            bad_lat.append(int(m.group(1)))
+    for m in re.finditer(r'static const UInt8\s+lats\[\]\s*=\s*\{([^}]*)\}', src):
+        for v in re.findall(r'\d+', m.group(1)):
+            if int(v) > LATENCY_CEILING:
+                bad_lat.append(int(v))
+    if bad_lat:
+        fail(msgs, "PCI latency %s exceeds the ceiling of %d. v140 (240) and v143 (192,240) HUNG the "
+                   "machine; v141/v142 (max 128) did not." % (sorted(set(bad_lat)), LATENCY_CEILING))
+    else:
+        ok(msgs, "latency ceiling: nothing above %d" % LATENCY_CEILING)
+
+    blk = enabled_block(src, block_name)
+    if blk is None:
+        fail(msgs, "could not find the #if %s block in %s" % (block_name, srcpath))
+        report(msgs); return 1
+
+    # ---- 2. no File Manager log write while a raised latency is live -------------------------
+    events = [(m.start(), m.group(0)) for m in re.finditer(
+        r'sil_pci_set_latency\(lats\[[^\]]*\]\)|sil_pci_set_latency\(\s*16\s*\)|DWriteRaw|D1S|D1N|D1X', blk)]
+    hot, hot_writes = False, 0
+    for _, ev in events:
+        if ev.startswith("sil_pci_set_latency(lats"):
+            hot = True
+        elif ev.startswith("sil_pci_set_latency("):
+            hot = False
+        elif hot:
+            hot_writes += 1
+    if hot_writes:
+        fail(msgs, "%d File Manager log write(s) occur while a raised PCI latency is live. That is the "
+                   "v140/v143 hang mechanism: FSWrite+FlushVol on a starved bus." % hot_writes)
+    else:
+        ok(msgs, "no log write happens while latency is raised")
+
+    # ---- 3. a wall-clock abort must exist and be checked inside the innermost loop -----------
+    n_abort = len(re.findall(r'kAbortUs|kWallAbortUs', blk))
+    if n_abort < 2:
+        fail(msgs, "only %d wall-clock abort check(s) in the block. kOpen blocks the boot, so every "
+                   "phase needs one (v140 had zero and hung ~17 min)." % n_abort)
+    else:
+        ok(msgs, "wall-clock abort checked %d times" % n_abort)
+
+    # ---- 4. shipping config restored ---------------------------------------------------------
+    need = {"gSilUsePio = 1": "PIO restored",
+            "gPioNoFallback = 0": "fallback re-armed",
+            "sil_pci_set_latency(16)": "latency restored",
+            "gSilMaxSect = kSilDmaMaxReq": "cap restored"}
+    missing = [d for k, d in need.items() if k not in blk]
+    if missing:
+        fail(msgs, "shipping config not fully restored in the block: missing %s" % ", ".join(missing))
+    else:
+        ok(msgs, "shipping config restored (PIO, fallback, latency, cap)")
+
+    # ---- 5. proof flags must be 0 in any measurement build ----------------------------------
+    for flag in ("kSilDmaReadProven", "kSilDmaWriteProven"):
+        m = re.search(r'#define\s+%s\s+(\d+)' % flag, src)
+        if not m:
+            fail(msgs, "%s not found -- the per-direction gate is missing" % flag)
+        elif m.group(1) != "0":
+            fail(msgs, "%s is %s, not 0. A measurement build must not enable DMA in the shipping path; "
+                       "v129 did this by omission and corrupted a volume." % (flag, m.group(1)))
+        else:
+            ok(msgs, "%s = 0" % flag)
+
+    # ---- 6. worst-case runtime, from the actual loop bounds ---------------------------------
+    DEADLINE_S = 3.0          # the DMA engine's hard deadline per failing attempt
+    arrays = {}
+    for nm in ("lats", "fifos", "caps"):
+        m = re.search(r'static const \w+\s+%s\[\]\s*=\s*\{([^}]*)\}' % nm, blk)
+        arrays[nm] = len(re.findall(r'0x[0-9A-Fa-f]+|\d+', m.group(1))) if m else 1
+    reads = 2
+    m = re.search(r'for \(k = 0; k < (\d+)UL', blk)
+    if m:
+        reads = int(m.group(1))
+    combos = arrays["lats"] * arrays["fifos"] * arrays["caps"]
+    worst = combos * reads * DEADLINE_S
+    ok(msgs, "loop bounds: %d lats x %d fifos x %d caps x %d reads = %d attempts"
+             % (arrays["lats"], arrays["fifos"], arrays["caps"], reads, combos * reads))
+    if worst > WORST_CASE_LIMIT_S:
+        note = ("pathological worst case %.0f s exceeds %d s -- ACCEPTABLE ONLY IF the abort above "
+                "bounds it; confirm the abort is inside the innermost loop" % (worst, WORST_CASE_LIMIT_S))
+        msgs.append(("warn", note))
+    else:
+        ok(msgs, "pathological worst case %.0f s (limit %d s)" % (worst, WORST_CASE_LIMIT_S))
+
+    # ---- 7. every log literal in the block must reach the built PEF -------------------------
+    lits = set()
+    for m in re.finditer(r'(?:D1S|PApp)\(\s*(?:L\s*,\s*)?"((?:[^"\\]|\\.){8,})"', blk):
+        s = m.group(1)
+        if "%" in s or "\\" in s:
+            continue
+        lits.add(s)
+    try:
+        raw = subprocess.run(["strings", "-a", pefpath], capture_output=True, text=True,
+                             errors="replace").stdout
+    except FileNotFoundError:
+        raw = ""
+    absent = sorted(s for s in lits if s not in raw)
+    if not lits:
+        msgs.append(("warn", "no long log literals found to verify (check the regex if unexpected)"))
+    elif absent:
+        fail(msgs, "%d/%d log literal(s) are NOT in the built PEF -- the edit did not compile in. "
+                   "First missing: %r" % (len(absent), len(lits), absent[0][:60]))
+    else:
+        ok(msgs, "all %d log literals present in the built PEF" % len(lits))
+
+    return report(msgs)
+
+def report(msgs):
+    bad = 0
+    for kind, m in msgs:
+        if kind == "FAIL":
+            bad += 1
+            print("  FAIL  %s" % m)
+        elif kind == "warn":
+            print("  warn  %s" % m)
+        else:
+            print("  ok    %s" % m)
+    print()
+    if bad:
+        print("RESULT: %d CHECK(S) FAILED -- DO NOT STAGE THIS BUILD" % bad)
+        return 1
+    print("RESULT: all checks passed -- safe to stage")
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

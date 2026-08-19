@@ -1627,8 +1627,18 @@ OSStatus sil_disk_scan_and_add(short refNum)
             gSilXferMode = 3; gSilFifoCfg = 0x0202;       /* both proven harmless; keep them correct */
             gPioNoFallback = 1;                           /* DMA means DMA */
 
-            { Str255 L; L[0]=0; PApp(L,"latency ceiling probe: write 240 -> readback ");
-              PAppN(L,(long)sil_pci_set_latency(240));
+            { Str255 L; L[0]=0; PApp(L,"latency probe: write 128 -> readback ");
+              /* ★★★★★ v145 -- WAS 240, LOWERED TO 128, AND THIS IS NOT COSMETIC. This is the v96
+               * sweep's register-width probe: write a big value, read back what sticks. The exposure at
+               * the high value is microseconds here, not a whole sweep, so it is far less dangerous than
+               * v143 -- but a 192..240 clock bus-hold is what hung v140 and v143 by starving the shared
+               * 33 MHz bus during File Manager writes, and this block goes LIVE the moment anyone builds
+               * SIL_SELFTEST=1, which is precisely what a future dev investigation would do.
+               * We already know the answer the probe was looking for: 128 is sufficient (v142 proved it
+               * supports cap 24) and 240 is harmful. A register-width curiosity is not worth any hang
+               * risk. Found by scripts/check-measure-block.py, which flagged it in dead code before it
+               * could ever be built live. */
+              PAppN(L,(long)sil_pci_set_latency(128));
               PApp(L,"   write 128 -> "); PAppN(L,(long)sil_pci_set_latency(128));
               PApp(L,"  (granularity 16: v95 saw 8 read back as 0)"); DWriteRaw(L); }
 
