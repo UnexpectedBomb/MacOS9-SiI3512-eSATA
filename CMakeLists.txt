@@ -75,6 +75,11 @@ add_compile_definitions(SIL_DMA_MAPTEST=${SIL_DMA_MAPTEST})
 set(SIL_DMA_TUNE 0 CACHE STRING "1 = dataflow tuning sweep at a known-failing LBA")
 add_compile_definitions(SIL_DMA_TUNE=${SIL_DMA_TUNE})
 message(STATUS "SiI3512: SIL_DMA_TUNE = ${SIL_DMA_TUNE}")
+# v147: 1 = validate the SHIPPING candidate -- DMA reads primary, cap 24, latency 128, PIO fallback
+# ARMED -- in both the mapped and unmapped regimes, byte-compared. A pass means "ship it".
+set(SIL_DMA_SHIP 0 CACHE STRING "1 = shipping-candidate validation, fallback armed")
+add_compile_definitions(SIL_DMA_SHIP=${SIL_DMA_SHIP})
+message(STATUS "SiI3512: SIL_DMA_SHIP = ${SIL_DMA_SHIP}")
 message(STATUS "SiI3512: SIL_DMA_MAPTEST = ${SIL_DMA_MAPTEST}")
 message(STATUS "SiI3512: SIL_DMA_BISECT = ${SIL_DMA_BISECT}")
 message(STATUS "SiI3512: SIL_DMA_RELY = ${SIL_DMA_RELY}")

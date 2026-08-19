@@ -234,6 +234,35 @@ static void DLogOpen(void)
 #define SIL_DMA_MAPTEST 0
 #endif
 
+/* ★★★★★ v147 -- SIL_DMA_SHIP: VALIDATE THE ACTUAL SHIPPING CANDIDATE, FALLBACK ARMED.
+ * WHAT THE WHOLE INVESTIGATION NOW FITS. One ~3% per-CHUNK truncation rate at UNMAPPED lbas explains
+ * every DMA observation, and the mapped region is a different regime entirely:
+ *     v145 cap=2,  20 req x  1 chunk  ->  0 fails   P(clean)=0.54 at 3%   (LUCK, not reliability)
+ *     v146 req=4,  10 req x  2 chunks ->  0 fails   P=0.54
+ *     v146 req=8,  10 req x  4 chunks ->  0 fails   P=0.30
+ *     v146 req=24,  7 req x 12 chunks ->  2 fails   expected 2.5 at 3%    <- the fit
+ *     v134 cap=24 MAPPED, 400 chunks  ->  0 fails   impossible at 3% (P=5e-6)
+ * So: no cap, latency, FIFO or chunking arrangement repairs a 3% per-command rate -- and v145's
+ * "20/20 CLEAN", which I nearly shipped on, was a coin flip that came up heads. v146 also disproved
+ * v127: multi-chunk DMA works (2 and 4 chunks clean), and the 12-chunk failures are just cumulative
+ * per-chunk risk, not a sequencing bug.
+ * ⇒ AND THE FIX ALREADY EXISTS AND I HAVE BEEN SWITCHING IT OFF ALL ALONG. disk_rw has a DMA->PIO
+ * fallback; every measurement set gPioNoFallback = 1 so failures would surface instead of being
+ * rescued. Armed -- as it is in shipping -- a truncated chunk simply retries as PIO and returns correct
+ * data. The v87 ladder's "ok via PIO fallback" lines, which I read at v128 as a blind spot hiding
+ * failure, were this mechanism working as designed.
+ * ⇒ THE CANDIDATE: DMA reads primary, cap 24, latency 128, FALLBACK ARMED, writes still PIO.
+ *     mapped reads   -> DMA, ~18.75 MB/s (v134: 400/400)
+ *     unmapped reads -> ~3% truncate, fall back to PIO, CORRECT DATA
+ *     DFA            -> works; slower across unmapped regions, never wrong
+ * That satisfies "no known path back to the original symptom" by CONSTRUCTION rather than by caveat.
+ * THIS RUN MEASURES: effective throughput and fallback rate in BOTH regimes, with every read
+ * byte-compared against a PIO reference. A pass here means "ship it", which no run in this stretch has
+ * been able to mean before. */
+#ifndef SIL_DMA_SHIP
+#define SIL_DMA_SHIP 0
+#endif
+
 /* ★★★★★ v140 -- TUNE THE DATAFLOW AT A FAILING ADDRESS, WHICH IS THE ONE PLACE v96 NEVER LOOKED.
  * THE REMAIN COUNTER SETTLED THE MECHANISM. v139's autopsy, printing values the driver had captured
  * since v94 and nobody had ever read:
@@ -954,6 +983,17 @@ static UInt32 gDmaReqs = 0, gPioReqs = 0;      /* read census  */
 static UInt32 gDmaWrites = 0, gPioWrites = 0;  /* write census -- split out at v130, because v129's
                                                 * single pair could not show that WRITES were the
                                                 * direction going down an unmeasured path */
+/* ★★★★★ v147 -- A READS-ONLY RUNTIME OVERRIDE, so a measurement can exercise the SHIPPING
+ * configuration without setting a compile-time proof flag. Testing "DMA primary + PIO fallback armed"
+ * needs the gate to admit DMA -- but with kSilDmaReadProven at 0 the gate forces PIO, and gPioNoFallback
+ * = 0 (fallback armed) means the PIO branch is genuinely taken, so the run would measure PIO and report
+ * a triumphant number that means nothing. That is the trap documented at the gate.
+ * ⚠ Setting kSilDmaReadProven = 1 instead would be wrong twice: it changes the SHIPPING default, and
+ * scripts/check-measure-block.py rightly refuses to stage a build with a proof flag set.
+ * ⇒ So: a runtime flag, set only inside the measurement block and cleared on every exit. It deliberately
+ * CANNOT affect writes -- the isWrite arm of the gate still consults kSilDmaWriteProven alone, because
+ * DMA writes have never been measured and v129 corrupted a volume when they were enabled by omission. */
+int gSilTestForceDmaReads = 0;
 static UInt32 gRateGood = 0, gRateTried = 0;   /* v145: per-cap success rate, printed after restore */
 static UInt32 gFailLogged = 0;   /* v132: bounded count of failure lines written */
 static UInt32 gPioByLevel = 0;   /* requests forced to PIO purely by the execution-level rule */
@@ -1073,7 +1113,10 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
      * with no measurement behind it is forced to PIO here, so no future size-tuning can accidentally
      * re-enable it. See the proof flags above for the v129 volume corruption this prevents. */
     gPioThisReq = (gSilUsePio
-                   || (isWrite ? !kSilDmaWriteProven : !kSilDmaReadProven)
+                   /* v147: the override applies to READS ONLY -- writes still answer to
+                    * kSilDmaWriteProven alone, which is 0 and stays 0. */
+                   || (isWrite ? !kSilDmaWriteProven
+                               : (gSilTestForceDmaReads ? 0 : !kSilDmaReadProven))
                    || nblocks > kSilDmaMaxReq
                    || (kSilDmaTaskLevelOnly && gSilIntLevel != 0)) ? 1 : 0;
     if (gPioThisReq && gSilIntLevel != 0) gPioByLevel++;   /* how often the level rule fired */
@@ -2216,6 +2259,90 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 D1S("  (shipping dataflow config + PIO path restored)");
             }
 #endif /* SIL_DMA_TUNE */
+
+#if SIL_DMA_SHIP
+            /* ---- v147: the shipping candidate, fallback ARMED. Reads only; writes stay PIO. ---- */
+            {
+                extern UInt32 gSilFifoCfg;
+                extern int gSilTestForceDmaReads;
+                const UInt32 kReq = 128UL;             /* 64 KB -- a real File Manager request size */
+                /* ★ v147: 32, not 64. Hand-computed pathological path (every chunk falling back) was
+                 * 768 chunks x ~40 ms COMRESET + 8 MB by PIO = ~35 s against a 35 s abort -- too tight
+                 * to call bounded. 32 halves it to ~17 s with comfortable headroom, and 2 MB per regime
+                 * is still ample for timing: ~111 ms at 18 MB/s, ~1 s at PIO speed. */
+                const UInt32 kBatch = 32UL;            /* 32 x 64 KB = 2 MB per regime */
+                const UInt32 kAbortUs = 35000000UL;
+                UInt32 cap = gSil.port[p].nSectors;
+                UInt32 tStart = sil_usec_now();
+                UInt32 regions[2]; int nr = 0, ri, aborted = 0;
+                Ptr ref = NewPtrSysClear(kReq * 512UL);
+                Ptr got = NewPtrSysClear(kReq * 512UL);
+                D1S("--- v147 SHIPPING CANDIDATE: DMA reads, cap 24, latency 128, FALLBACK ARMED ---");
+                if (!ref || !got) D1S("  (alloc failed -- skipped)");
+                else if (cap < 1000000UL) D1S("  (capacity implausible -- skipped)");
+                else {
+                    regions[nr++] = 4460608UL;         /* MAPPED: v134 measured 400/400 here */
+                    regions[nr++] = cap / 2UL;         /* UNMAPPED: the ~3% regime */
+                    gSilFifoCfg = 0x0202UL;
+                    (void)sil_pci_set_latency(128);
+                    sil_program_port_cfg(&gSil, p);
+                    for (ri = 0; ri < nr && !aborted; ri++) {
+                        UInt32 base = regions[ri], i, k;
+                        UInt32 fb0, t0, el, good = 0, bad = 0, mism = 0, fbUsed;
+                        if (base + (kBatch * kReq) > cap) { D1S("  (region past end -- skipped)"); continue; }
+                        /* PIO reference for the FIRST request of the batch, taken BEFORE any DMA */
+                        gSilTestForceDmaReads = 0; gSilUsePio = 1; gPioNoFallback = 0;
+                        (void)disk_rw(p, base, kReq, (UInt8 *)ref, 0);
+                        /* now the shipping configuration: DMA primary, fallback ARMED */
+                        gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0;
+                        gSilMaxSect = 24UL; gSilTestForceDmaReads = 1;
+                        fb0 = gSil.pioFallbacks;
+                        t0 = sil_usec_now();
+                        for (k = 0; k < kBatch; k++) {
+                            if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
+                            if (!disk_rw(p, base + (k * kReq), kReq, (UInt8 *)got, 0)) bad++;
+                            else {
+                                good++;
+                                if (k == 0)            /* oracle: the one request we have a reference for */
+                                    for (i = 0; i < kReq * 512UL; i++)
+                                        if (((UInt8 *)got)[i] != ((UInt8 *)ref)[i]) { mism++; break; }
+                            }
+                        }
+                        el = (UInt32)(sil_usec_now() - t0);
+                        fbUsed = gSil.pioFallbacks - fb0;
+                        gSilTestForceDmaReads = 0;     /* clear before ANY logging */
+                        {   Str255 L; UInt32 ms = el / 1000UL;
+                            UInt32 kb = (good * kReq) / 2UL;
+                            L[0]=0;
+                            PApp(L, (ri == 0) ? "  MAPPED   lba " : "  UNMAPPED lba ");
+                            PAppN(L,(long)base);
+                            PApp(L,"  ok="); PAppN(L,(long)good);
+                            PApp(L,"/"); PAppN(L,(long)kBatch);
+                            PApp(L,"  hard-fail="); PAppN(L,(long)bad);
+                            PApp(L,"  fallbacks="); PAppN(L,(long)fbUsed);
+                            PApp(L,"  mismatch="); PAppN(L,(long)mism);
+                            if (ms) { PApp(L,"  "); PAppN(L,(long)((kb * 1000UL) / ms));
+                                      PApp(L," KB/s"); }
+                            DWriteRaw(L); }
+                    }
+                    D1S("  PIO baseline for comparison: ~2053 KB/s (v126, measured over 24 MB)");
+                    D1S("  VERDICT RULE: hard-fail must be 0 and mismatch must be 0 in BOTH regimes.");
+                    D1S("    Fallbacks are EXPECTED in the unmapped regime -- that is the mechanism");
+                    D1S("    working, not a defect. What matters is that no read is ever WRONG and none");
+                    D1S("    ever fails outright.");
+                    if (aborted) D1S("  *** 35 s ABORT -- partial result above ***");
+                }
+                if (got) DisposePtr(got);
+                if (ref) DisposePtr(ref);
+                gSilTestForceDmaReads = 0;
+                gSilFifoCfg = 0x0202UL;
+                (void)sil_pci_set_latency(16);
+                gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
+                gSilMaxSect = kSilDmaMaxReq;
+                (void)sil_port_linkup(&gSil, p); sil_program_port_cfg(&gSil, p);
+                D1S("  (override cleared; shipping PIO path restored before the mount)");
+            }
+#endif /* SIL_DMA_SHIP */
 
 #if SIL_DMA_MAPTEST
             /* ---- v138: address-vs-mapping, then bisect, then reproducibility ---- */

@@ -129,10 +129,23 @@ def main():
 
     # ---- 6. worst-case runtime, from the actual loop bounds ---------------------------------
     DEADLINE_S = 3.0          # the DMA engine's hard deadline per failing attempt
-    arrays = {}
+    # ⚠ DO NOT SILENTLY DEFAULT A MISSING ARRAY TO 1. The v147 SIL_DMA_SHIP block uses a different
+    # shape entirely (two regions x a batch count), so every array defaulted to 1 and this reported
+    # "2 attempts / 6 s worst case" for a block whose real pathological path is ~34 s. A guard that
+    # cannot parse the loop shape must SAY SO, not manufacture a reassuring number -- the same
+    # dangerous direction as the earlier first-match-wins bug.
+    arrays, missing_arrays = {}, []
     for nm in ("lats", "fifos", "caps"):
         m = re.search(r'static const \w+\s+%s\[\]\s*=\s*\{([^}]*)\}' % nm, blk)
-        arrays[nm] = len(re.findall(r'0x[0-9A-Fa-f]+|\d+', m.group(1))) if m else 1
+        if m:
+            arrays[nm] = len(re.findall(r'0x[0-9A-Fa-f]+|\d+', m.group(1)))
+        else:
+            arrays[nm] = 1
+            missing_arrays.append(nm)
+    if len(missing_arrays) == 3:
+        msgs.append(("warn", "CANNOT DETERMINE THE LOOP SHAPE -- none of lats[]/fifos[]/caps[] found in "
+                             "this block, so the worst case below is NOT a measurement. Compute it by "
+                             "hand and state it out loud before staging."))
     # ⚠ TAKE THE MAXIMUM read count in the block, not the first match. The first version of this
     # script matched phase A's "k < 2UL" and reported 8 attempts / 24 s while phase B was doing up to
     # 20 reads per cap -- a falsely LOW worst case, which is the v140 failure mode with a green light
