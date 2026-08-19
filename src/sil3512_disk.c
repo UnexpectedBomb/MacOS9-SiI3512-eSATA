@@ -204,6 +204,36 @@ static void DLogOpen(void)
 #define SIL_DMA_BISECT 0
 #endif
 
+/* ★★★★★ v138 -- IS THE DMA FAILURE ABOUT THE ADDRESS, OR ABOUT WHETHER THE BLOCK HAS EVER BEEN
+ * WRITTEN? This is the alternative hypothesis that a verification pass surfaced, and it must be killed
+ * before any bisect means anything.
+ * WHAT v137 SETTLED, and it disproved my own previous model: recovStatus came back 0x50 (BSY0/DRDY1,
+ * ERR CLEAR) on all 48 recoveries, and dmaShorts went 1 -> 12 per region once the entry poll stopped
+ * refusing. So ERR was NEVER latched, there were NO phantom failures, and all twelve failures per
+ * region are GENUINE short transfers at op 0. The timing corroborates independently: ~35 ms per failure
+ * in v134 (fast entry refusals) versus ~66 ms in v137 (full attempt: 30 ms frozen-remain detect +
+ * COMRESET). Cost per failure doubled exactly as it must when refusals become real attempts.
+ * ⇒ Which restores v132's reading for DMA: region 1 at lba 4,460,608 is 400/400 at 18,750 KB/s, and
+ * every region at 58,610,412 and above fails on its first operation. Deterministic, address-correlated,
+ * never corrupting.
+ * ⚠ BUT "ADDRESS-CORRELATED" IS NOT "ADDRESSING". Region 1 lies inside the written volume area; regions
+ * 2..5 are UNWRITTEN on a freshly-erased 120 GB disk. On a DRAM-less SSD -- and sil_ata_rw_dma's own v82
+ * comment says this drive stalls "once its FTL had real state" -- a mapped/unmapped boundary would look
+ * IDENTICAL to an address boundary, and would MOVE as the disk fills. A bisect cannot tell them apart;
+ * it would just converge on wherever the written data happens to end.
+ * ⇒ SO TEST IT DIRECTLY: take a high LBA that is KNOWN to fail, WRITE it via the proven PIO path, then
+ * read it by DMA. DMA succeeding at the same address it just failed at means MAPPING. Still failing
+ * means ADDRESSING. One measurement, no ambiguity.
+ * ⚠ WHERE THE WRITE GOES MATTERS. The target is chosen BEYOND THE PARTITION END (the device has ~262k
+ * blocks past partStart+partCount), so no filesystem owns those sectors and even a failed restore
+ * cannot damage the volume. The original content is saved and restored via PIO anyway, and the restore
+ * is verified. The pattern is stamped with its own LBA so a write landing at the WRONG address is
+ * caught -- the flaw in TEST 2, which writes each sector's own data back to itself and therefore cannot
+ * detect a mis-addressed write. */
+#ifndef SIL_DMA_MAPTEST
+#define SIL_DMA_MAPTEST 0
+#endif
+
 #ifndef SIL_LOG_LEVEL
 #define SIL_LOG_LEVEL 2
 #endif
@@ -1015,6 +1045,18 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
                    || nblocks > kSilDmaMaxReq
                    || (kSilDmaTaskLevelOnly && gSilIntLevel != 0)) ? 1 : 0;
     if (gPioThisReq && gSilIntLevel != 0) gPioByLevel++;   /* how often the level rule fired */
+    /* ★★★★★ v138 -- HOW A MEASUREMENT BLOCK ACTUALLY SELECTS DMA, AND WHY THAT IS NOT OBVIOUS.
+     * The proof flags above are both 0, so gPioThisReq is 1 for EVERY request and nothing here can ever
+     * choose DMA. Yet v134/v137's measurements really did run DMA -- provable, because dmaShorts went
+     * 1 -> 12 and that counter increments ONLY inside sil_ata_rw_dma. The reason is the dispatch below:
+     *     if ((gPioThisReq || gDmaBroken) && !gPioNoFallback) { ...PIO... }
+     * gPioNoFallback was introduced to disable the DMA->PIO RESCUE, but it also gates the PIO PRIMARY
+     * branch, so setting it to 1 makes execution fall through to DMA irrespective of this gate.
+     * ⇒ A measurement forces DMA with gPioNoFallback = 1 and forces PIO with gPioNoFallback = 0.
+     * ⚠ THIS IS A TRAP FOR ANY FUTURE MEASUREMENT. Set gSilUsePio = 0 alone and the reads are SILENTLY
+     * PIO -- and PIO succeeds everywhere, so the run would report "DMA is fine" and prove nothing. If a
+     * DMA experiment ever comes back unexpectedly clean, check this first: confirm dmaShorts or
+     * wedgeResets moved, which is the only positive evidence that the DMA engine was involved at all. */
     if (isWrite) { if (gPioThisReq) gPioWrites++; else gDmaWrites++; }
     else         { if (gPioThisReq) gPioReqs++;   else gDmaReqs++;   }
     /* keep the memory census live so it is readable after a Finder copy, not just after the scan */
@@ -1813,6 +1855,117 @@ OSStatus sil_disk_scan_and_add(short refNum)
                                        : "DISABLED -- volume mounts READ-ONLY (a self-test failed)");
               PApp(L," ***"); DWriteRaw(L);
             }
+
+#if SIL_DMA_MAPTEST
+            /* ---- v138: address-vs-mapping, then bisect, then reproducibility ---- */
+            {
+                const UInt32 kN = 24UL;
+                UInt32 cap  = gSil.port[p].nSectors;
+                UInt32 pEnd = gDrives[0].partStart + gDrives[0].partCount;
+                UInt32 safe = pEnd + 1000UL;          /* beyond the partition: no filesystem owns it */
+                UInt32 known = 117220824UL;           /* failed at op 0 in BOTH v134 and v137 */
+                Ptr sv = NewPtrSysClear(kN * 512UL);
+                Ptr pt = NewPtrSysClear(kN * 512UL);
+                Ptr rd = NewPtrSysClear(kN * 512UL);
+                int dmaKnown = 0, dmaBefore = 0, dmaAfter = 0, pioSave = 0, pioWrote = 0, restored = 0;
+                int patOk = 0;
+                D1S("--- v138 PHASE 1: ADDRESS or MAPPING? (write a failing LBA, then DMA-read it) ---");
+                { Str255 L; L[0]=0; PApp(L,"  device cap="); PAppN(L,(long)cap);
+                  PApp(L,"  partition ends="); PAppN(L,(long)pEnd);
+                  PApp(L,"  safe target="); PAppN(L,(long)safe);
+                  PApp(L, (safe + kN < cap) ? "  (beyond partition, inside device: OK)"
+                                            : "  (NO ROOM past partition -- phase 1 skipped)");
+                  DWriteRaw(L); }
+                if (!sv || !pt || !rd) D1S("  (alloc failed -- phase 1 skipped)");
+                else if (safe + kN >= cap) D1S("  (no space beyond the partition -- phase 1 skipped)");
+                else {
+                    UInt32 i;
+                    /* 1a. continuity: the known-bad LBA must still fail, or this drive changed */
+                    gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0; gSilMaxSect = kN;
+                    dmaKnown = disk_rw(p, known, kN, (UInt8 *)rd, 0);
+                    if (!dmaKnown) { (void)sil_port_linkup(&gSil, p); sil_program_port_cfg(&gSil, p); }
+                    /* 1b. baseline at the safe target, by DMA */
+                    gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0;
+                    dmaBefore = disk_rw(p, safe, kN, (UInt8 *)rd, 0);
+                    if (!dmaBefore) { (void)sil_port_linkup(&gSil, p); sil_program_port_cfg(&gSil, p); }
+                    /* 1c. save the original via the PROVEN transport */
+                    gSilUsePio = 1; gPioNoFallback = 0;
+                    pioSave = disk_rw(p, safe, kN, (UInt8 *)sv, 0);
+                    /* 1d. write an LBA-STAMPED pattern via PIO (a mis-addressed write is detectable) */
+                    if (pioSave) {
+                        for (i = 0; i < kN * 512UL; i += 4UL) {
+                            UInt32 v = safe ^ (i * 2654435761UL);
+                            ((UInt8 *)pt)[i+0] = (UInt8)(v >> 24); ((UInt8 *)pt)[i+1] = (UInt8)(v >> 16);
+                            ((UInt8 *)pt)[i+2] = (UInt8)(v >> 8);  ((UInt8 *)pt)[i+3] = (UInt8)v;
+                        }
+                        gSilUsePio = 1; gPioNoFallback = 0;
+                        pioWrote = disk_rw(p, safe, kN, (UInt8 *)pt, 1);
+                    }
+                    /* 1e. THE QUESTION: DMA-read the now-WRITTEN block at the same failing address */
+                    if (pioWrote) {
+                        for (i = 0; i < kN * 512UL; i++) ((UInt8 *)rd)[i] = 0;
+                        gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0;
+                        dmaAfter = disk_rw(p, safe, kN, (UInt8 *)rd, 0);
+                        if (!dmaAfter) { (void)sil_port_linkup(&gSil, p); sil_program_port_cfg(&gSil, p); }
+                        else {
+                            patOk = 1;
+                            for (i = 0; i < kN * 512UL; i++)
+                                if (((UInt8 *)rd)[i] != ((UInt8 *)pt)[i]) { patOk = 0; break; }
+                        }
+                    }
+                    /* 1f. restore + verify, always, via PIO */
+                    if (pioSave) {
+                        gSilUsePio = 1; gPioNoFallback = 0;
+                        if (disk_rw(p, safe, kN, (UInt8 *)sv, 1)) {
+                            for (i = 0; i < kN * 512UL; i++) ((UInt8 *)rd)[i] = 0;
+                            if (disk_rw(p, safe, kN, (UInt8 *)rd, 0)) {
+                                restored = 1;
+                                for (i = 0; i < kN * 512UL; i++)
+                                    if (((UInt8 *)rd)[i] != ((UInt8 *)sv)[i]) { restored = 0; break; }
+                            }
+                        }
+                    }
+                    { Str255 L; L[0]=0;
+                      PApp(L,"  known-bad lba "); PAppN(L,(long)known);
+                      PApp(L," DMA="); PApp(L, dmaKnown ? "ok" : "FAIL");
+                      PApp(L,"   safe lba DMA before write="); PApp(L, dmaBefore ? "ok" : "FAIL");
+                      DWriteRaw(L);
+                      L[0]=0;
+                      PApp(L,"  PIO save="); PApp(L, pioSave ? "ok" : "FAIL");
+                      PApp(L,"  PIO write="); PApp(L, pioWrote ? "ok" : "FAIL");
+                      PApp(L,"  DMA read AFTER write="); PApp(L, dmaAfter ? "ok" : "FAIL");
+                      PApp(L,"  pattern="); PApp(L, patOk ? "MATCHES" : "no/na");
+                      PApp(L,"  restore+verify="); PApp(L, restored ? "ok" : "FAILED");
+                      DWriteRaw(L);
+                      L[0]=0;
+                      if (!pioSave || !pioWrote)
+                          PApp(L,"  *** INCONCLUSIVE: the PIO write path did not run -- cannot judge ***");
+                      else if (!dmaBefore && dmaAfter && patOk)
+                          PApp(L,"  *** VERDICT: MAPPING, NOT ADDRESSING -- DMA works at this very LBA once"
+                                 " it has been written. A bisect would only find where the data ends. ***");
+                      else if (!dmaBefore && !dmaAfter)
+                          PApp(L,"  *** VERDICT: ADDRESSING -- writing the block did not help, so the"
+                                 " address itself is the problem. The bisect below is meaningful. ***");
+                      else if (dmaBefore)
+                          PApp(L,"  *** UNEXPECTED: DMA SUCCEEDED at a high LBA that failed twice before"
+                                 " -- the effect is not reproducible; treat all of it as suspect. ***");
+                      else
+                          PApp(L,"  *** DMA read after write succeeded but the CONTENT was wrong ***");
+                      DWriteRaw(L);
+                      if (!restored)
+                          D1S("  ⚠⚠ RESTORE FAILED -- but the target is beyond the partition, so no"
+                              " filesystem data is affected.");
+                    }
+                }
+                if (rd) DisposePtr(rd);
+                if (pt) DisposePtr(pt);
+                if (sv) DisposePtr(sv);
+                gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
+                gSilMaxSect = kSilDmaMaxReq;
+                (void)sil_port_linkup(&gSil, p); sil_program_port_cfg(&gSil, p);
+                D1S("  (PIO path restored after phase 1)");
+            }
+#endif /* SIL_DMA_MAPTEST */
 
 #if SIL_DMA_BISECT
             /* ---- v135: bisect the DMA address boundary + autopsy each failure. READ-ONLY. ---- */

@@ -63,6 +63,13 @@ add_compile_definitions(SIL_DMA_RELY=${SIL_DMA_RELY})
 # bad), with a per-failure autopsy (tfSite, elapsed us, SStatus, SError, BMDMA status). Read-only.
 set(SIL_DMA_BISECT 0 CACHE STRING "1 = bisect the DMA address boundary + autopsy failures")
 add_compile_definitions(SIL_DMA_BISECT=${SIL_DMA_BISECT})
+# v138: 1 = address-vs-mapping discriminator. Writes a KNOWN-FAILING high LBA via the proven PIO path
+# and then DMA-reads it. DMA succeeding at the same address means the boundary is mapped/unmapped (an
+# SSD FTL effect that moves as the disk fills), not addressing -- in which case a bisect is meaningless.
+# Target is BEYOND the partition end so no filesystem data is at risk; save/restore via PIO, verified.
+set(SIL_DMA_MAPTEST 0 CACHE STRING "1 = address-vs-mapping test (+ bisect when address survives)")
+add_compile_definitions(SIL_DMA_MAPTEST=${SIL_DMA_MAPTEST})
+message(STATUS "SiI3512: SIL_DMA_MAPTEST = ${SIL_DMA_MAPTEST}")
 message(STATUS "SiI3512: SIL_DMA_BISECT = ${SIL_DMA_BISECT}")
 message(STATUS "SiI3512: SIL_DMA_RELY = ${SIL_DMA_RELY}")
 message(STATUS "SiI3512: SIL_HIGH_LBA = ${SIL_HIGH_LBA}")
