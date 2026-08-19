@@ -2035,21 +2035,43 @@ OSStatus sil_disk_scan_and_add(short refNum)
                          * DMA is what v127 proved wedges. So either the gate drops to 24 (DMA only for
                          * <=12 KB requests) or the cap rises to 96. cap=24 was merely the top of v142's
                          * ladder, not a measured hardware limit, so measure the real one. */
-                        static const UInt8  lats[]  = { 128, 192, 240 };
+                        /* ★★★★★ v144 -- LATENCY IS CAPPED AT 128, PERMANENTLY, AND THE REASON IS A HANG
+                         * I CAUSED TWICE. Correlation across four builds is exact:
+                         *     v140  lats 16/64/128/240   -> HUNG
+                         *     v141  lats 16/64/128       -> fine
+                         *     v142  lats 16/64/128       -> fine
+                         *     v143  lats 128/192/240     -> HUNG
+                         * A PCI latency timer of 192..240 clocks lets this card hold the shared 33 MHz
+                         * bus for ~5.8..7.3 us per grant. The MDD's bus also carries the boot disk and
+                         * the USB2 card, so they starve -- and phase B writes to the LOG while that
+                         * setting is live. Every log line is FSWrite + FlushVol on the boot volume, which
+                         * this project has MEASURED at ~190 ms per line under load and up to 30 s in the
+                         * USB2 case. So the hang was never the DMA attempts: it was 8 File Manager writes
+                         * on a starved bus, and the 40 s abort could not help because the time was being
+                         * spent inside those writes while the abort is only checked between caps.
+                         * ⚠ THE DEEPER LESSON, which check 7 as written did not cover: I counted DMA
+                         * attempt time and assumed the REST of the machine ran at normal speed. A knob
+                         * that degrades the whole system also degrades the instrument measuring it. A
+                         * measurement must not depend on shared resources the knob affects.
+                         * ⇒ 128 is enough to answer the question anyway: v142 proved latency 128 supports
+                         * cap 24, and the ONLY open question is whether cap can go ABOVE 24 at that same
+                         * latency. 192/240 were never needed. One row, five caps, ten attempts. */
+                        static const UInt8  lats[]  = { 128 };
                         static const UInt32 fifos[] = { 0x0202UL };
-                        static const UInt32 caps[]  = { 24UL, 32UL, 48UL, 64UL, 96UL, 128UL };
+                        static const UInt32 caps[]  = { 24UL, 32UL, 48UL, 64UL, 96UL };
                         int fi, li, ci, bestCap = 1; UInt8 bestLat = 16; UInt32 bestFifo = 0x0202UL;
                         UInt32 bestKbps = 0;
                         D1S("  PHASE B: escalating cap per latency; first failure ends that row.");
-                        D1S("  ⚠ READ cap=128 SEPARATELY: 128 sect = 65536 B, and a single PRD entry");
-                        D1S("    encodes at most 65535 B (v128 saw 0/6 there). If 128 fails but 96");
-                        D1S("    passes, that is the PRD length field, NOT a bus-hold limit -- and 96");
-                        D1S("    is the useful answer anyway, since it equals kSilDmaMaxReq and the");
-                        D1S("    staging buffer holds 128 blocks.");
+                        D1S("  cap=128 is deliberately EXCLUDED: 128 sect = 65536 B and a single PRD");
+                        D1S("    entry encodes at most 65535 B, so v128 already saw 0/6 there for a");
+                        D1S("    reason that has nothing to do with bus-hold. 96 is the useful ceiling");
+                        D1S("    anyway -- it equals kSilDmaMaxReq, so gate and cap can align there.");
+                        D1S("  latency is FIXED at 128 and dropped back to 16 after every cap: 192/240");
+                        D1S("    starve the shared PCI bus and hung v140 and v143 during log writes.");
                         for (fi = 0; fi < 1 && !aborted; fi++) {
-                          for (li = 0; li < 3 && !aborted; li++) {
+                          for (li = 0; li < 1 && !aborted; li++) {
                             UInt32 maxOk = 1UL;
-                            for (ci = 0; ci < 6; ci++) {
+                            for (ci = 0; ci < 5; ci++) {
                                 UInt32 n = caps[ci]; int ok2 = 1; UInt32 t0, el;
                                 if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
                                 gSilFifoCfg = fifos[fi]; (void)sil_pci_set_latency(lats[li]);
@@ -2059,6 +2081,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
                                 t0 = sil_usec_now();
                                 for (k = 0; k < 2UL; k++) {
                                     UInt32 i;
+                                    if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
                                     for (i = 0; i < n * 512UL; i++) ((UInt8 *)got)[i] = 0;
                                     if (!disk_rw(p, tgt, n, (UInt8 *)got, 0)) {
                                         ok2 = 0; (void)sil_port_linkup(&gSil, p);
@@ -2066,6 +2089,13 @@ OSStatus sil_disk_scan_and_add(short refNum)
                                     }
                                 }
                                 el = (UInt32)(sil_usec_now() - t0);
+                                /* ★★★★★ v144 -- DROP THE LATENCY BACK BEFORE ANYTHING ELSE HAPPENS,
+                                 * ESPECIALLY BEFORE ANY LOG WRITE. Holding a high bus-hold across an
+                                 * FSWrite+FlushVol on the boot volume is what hung v140 and v143. Check
+                                 * 7 already said "restore inside the loop, not only at the end"; this is
+                                 * that rule actually implemented rather than merely written down. */
+                                (void)sil_pci_set_latency(16);
+                                sil_program_port_cfg(&gSil, p);
                                 if (!ok2) break;                 /* row ends at the first failure */
                                 maxOk = n;
                                 { UInt32 ms = el / 1000UL, kb = (n * 2UL) / 2UL;
