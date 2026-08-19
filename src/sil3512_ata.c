@@ -256,7 +256,30 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
          * latching present = 0 here strands the entire volume at offLinErr (-65) for the rest of the
          * session, before disk_io records so much as a ring entry. Only ever set the flag. */
         /* v114: same rule as the wedge handler -- no COMRESET at interrupt level, Delay() is task-only. */
-        if (!gSilIntLevel && sil_port_linkup(sc, port)) sc->port[port].present = 1;
+        /* ★★★★★ v136 -- WAIT FOR THE DEVICE, NOT JUST THE PHY. This is the root cause of the whole
+         * DMA investigation, and it was hiding in plain sight behind an early-out.
+         * tf_wait() returns 0 IMMEDIATELY when the taskfile status has ERR set -- it is not a timeout
+         * path. sil_port_linkup() returns as soon as SStatus DET reads 3 and clears SError, the
+         * SATA-side register; it neither waits for the device to finish its own reset nor clears the
+         * ATA device's ERR bit. So after ONE genuine failure the sequence was:
+         *     real short/stall -> COMRESET -> "recovered" -> next op reads ERR -> tf_wait returns 0 in
+         *     MICROSECONDS -> wedgeResets++ (no dmaShorts++) -> COMRESET -> still ERR -> repeat
+         * v134's numbers say exactly that: region 2 logged shorts+1 with wedges+12 in ~427 ms. One real
+         * failure and ELEVEN phantoms, each costing only a COMRESET. Eleven 20-second entry-poll
+         * timeouts could never fit in 427 ms, and that arithmetic is what exposed the early-out.
+         * ⚠ IT ALSO EXPLAINS v132's "PIO FAILS TOO", which I misread as a high-LBA addressing defect:
+         * PIO's wait_not_busy uses the SAME tf_wait with the SAME ERR early-out, so once a DMA short
+         * latched ERR, BOTH transports failed instantly at every address above it. There was never an
+         * addressing boundary. And it explains DFA killing the volume: one short mid-verify, then every
+         * read fails instantly and the medium looks gone.
+         * ⇒ wait_ready() is the v124 primitive built for precisely this ("link up, but the device would
+         * NOT answer IDENTIFY") -- BSY clear AND DRDY set AND not a floating-bus pattern. It existed and
+         * was called from exactly one place, the IDENTIFY path. Recovery now uses it too, so a recovery
+         * only claims success once the device is genuinely ready, which is also when it has cleared ERR. */
+        if (!gSilIntLevel && sil_port_linkup(sc, port)) {
+            sc->port[port].present = 1;
+            (void)wait_ready(sc, port, 2000);      /* let the device finish its reset + drop ERR */
+        }
         sc->wedgeResets++;
         return 0;
     }
@@ -419,7 +442,12 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
             /* ★★★ v114: sil_port_linkup calls sil_delay_ms -> Delay(), TASK LEVEL ONLY. At interrupt
              * level skip the COMRESET entirely and just fail this op soft -- a hung machine is far worse
              * than an unrecovered link, and the next task-level request will recover it properly. */
-            if (!gSilIntLevel && sil_port_linkup(sc, port)) sc->port[port].present = 1;
+            /* v136: same fix as the entry-poll site above -- wait for the DEVICE, not just the PHY,
+             * or the next op trips tf_wait's ERR early-out and reports a phantom failure. */
+            if (!gSilIntLevel && sil_port_linkup(sc, port)) {
+                sc->port[port].present = 1;
+                (void)wait_ready(sc, port, 2000);
+            }
             sc->wedgeResets++;
             sc->dmaShorts++;
             /* v94: a COMRESET may drop the FIFO threshold and the transfer mode. Re-apply both, or
