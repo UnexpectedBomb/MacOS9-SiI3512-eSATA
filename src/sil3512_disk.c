@@ -1888,95 +1888,135 @@ OSStatus sil_disk_scan_and_add(short refNum)
             }
 
 #if SIL_DMA_TUNE
-            /* ---- v140: dataflow tuning at a KNOWN-FAILING LBA. READ-ONLY. ---- */
+            /* ---- v141: dataflow tune, REDESIGNED so the decisive question is also the cheapest.
+             * ⚠ v140 HUNG THE MACHINE and it was my defect, twice over:
+             *   - 7 caps x 4 latencies x 4 fifos = 112 combinations, not the "28" I wrote in the log
+             *     string and the commit. x3 reads = 336 DMA attempts.
+             *   - NO WALL-CLOCK ABORT AT ALL. The v134 block had one (45 s); this block silently did
+             *     not. Each failing attempt costs up to the engine's 3 s hard deadline when IRQ never
+             *     asserts -- which extreme values like fifo 0x1F1F and latency 240 invite -- so the
+             *     worst case was ~17 minutes inside kOpen, which blocks the boot. The cursor kept
+             *     moving (VBL-drawn) while the event loop starved: keys and clicks dead at the
+             *     Keychain dialog.
+             * ⇒ PHASE A IS ONE DECISIVE, CHEAP QUESTION: can DMA read ONE sector (512 B) at a failing
+             * LBA, at the baseline config? If the card cannot absorb 512 bytes, no amount of cap or
+             * FIFO or latency tuning can help and the answer is settled in ~6 seconds. Only if that
+             * PASSES does phase B explore, escalating cap upward and stopping at the first failure.
+             * Extreme values are dropped: fifo 0x1F1F and latency 240 are the likeliest causes of an
+             * IRQ that never asserts, which is what made each failure cost 3 s instead of 50 ms.
+             * ⇒ AND THE CONFIG IS RESTORED ON EVERY EXIT PATH, including the abort, so the card is
+             * never left holding the shared 33 MHz bus at a long latency. ---- */
             {
                 extern UInt32 gSilFifoCfg;
-                UInt32 tgt = 117220824UL;      /* failed in v134, v137 and v139 */
-                static const UInt32 caps[] = { 24UL, 16UL, 12UL, 8UL, 4UL, 2UL, 1UL };
-                static const UInt8  lats[] = { 16, 64, 128, 240 };
-                static const UInt32 fifos[] = { 0x0202UL, 0x0808UL, 0x1010UL, 0x1F1FUL };
-                const int nc = 7, nl = 4, nf = 4;
+                UInt32 tgt = 117220824UL;      /* failed in v134, v137, v139 */
+                const UInt32 kAbortUs = 40000000UL;      /* 40 s hard stop, checked every attempt */
+                UInt32 tStart = sil_usec_now();
                 Ptr ref = NewPtrSysClear(24UL * 512UL);
                 Ptr got = NewPtrSysClear(24UL * 512UL);
-                int refOk = 0, ci, li, fi, bestCap = 0; UInt8 bestLat = 0; UInt32 bestFifo = 0, bestKbps = 0;
-                D1S("--- v140 DATAFLOW TUNE at a KNOWN-FAILING LBA (cap x latency x FIFO, read-only) ---");
-                { Str255 L; L[0]=0; PApp(L,"  target lba "); PAppN(L,(long)tgt);
-                  PApp(L,"  -- PIO reference FIRST, before any DMA disturbs the port"); DWriteRaw(L); }
+                int refOk = 0, aborted = 0, phaseAok = 0;
+                D1S("--- v141 DATAFLOW TUNE, bounded (40 s abort; phase A = 2 attempts) ---");
                 if (!ref || !got) D1S("  (alloc failed -- skipped)");
                 else {
-                    /* ★ PIO reference BEFORE any DMA. v139 took its PIO save AFTER two failed DMA
-                     * reads + COMRESETs and the PIO read then failed -- so that failure said nothing
-                     * about PIO at that address. Order matters; take the clean reading first. */
+                    UInt32 k;
+                    /* PIO reference FIRST, undisturbed by any DMA (the v139 ordering error) */
                     gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSilMaxSect = 24UL;
-                    refOk = disk_rw(p, tgt, 24UL, (UInt8 *)ref, 0);
-                    { Str255 L; L[0]=0; PApp(L,"  PIO reference read (undisturbed) = ");
-                      PApp(L, refOk ? "ok -- content oracle available" : "FAILED -- no oracle this run");
-                      DWriteRaw(L); }
-                    for (fi = 0; fi < nf; fi++) {
-                      for (li = 0; li < nl; li++) {
-                        for (ci = 0; ci < nc; ci++) {
-                            UInt32 n = caps[ci], k, t0, el; int ok = 0, same = 1;
-                            /* apply the three knobs, then re-program the port so they take effect */
-                            gSilFifoCfg = fifos[fi];
-                            (void)sil_pci_set_latency(lats[li]);
-                            sil_program_port_cfg(&gSil, p);
-                            gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0; gSil.dmaShorts = 0;
-                            gSilMaxSect = n;
-                            t0 = sil_usec_now();
-                            for (k = 0; k < 3UL; k++) {
-                                UInt32 i;
-                                for (i = 0; i < n * 512UL; i++) ((UInt8 *)got)[i] = 0;
-                                if (!disk_rw(p, tgt, n, (UInt8 *)got, 0)) {
-                                    (void)sil_port_linkup(&gSil, p);
-                                    sil_program_port_cfg(&gSil, p);
-                                    break;
-                                }
-                                ok++;
-                                if (refOk)
-                                    for (i = 0; i < n * 512UL; i++)
-                                        if (((UInt8 *)got)[i] != ((UInt8 *)ref)[i]) { same = 0; break; }
-                            }
-                            el = (UInt32)(sil_usec_now() - t0);
-                            if (ok == 3 && same) {
-                                UInt32 ms = el / 1000UL;
-                                UInt32 kb = (n * 3UL) / 2UL;
-                                UInt32 kbps = ms ? (kb * 1000UL) / ms : 0;
-                                Str255 L; L[0]=0;
-                                PApp(L,"  *** SURVIVES: cap="); PAppN(L,(long)n);
-                                PApp(L,"  latency="); PAppN(L,(long)lats[li]);
-                                PApp(L,"  fifo=0x"); PAppHex(L, fifos[fi]);
-                                PApp(L,"  3/3 content OK  "); PAppN(L,(long)kbps);
-                                PApp(L," KB/s ***"); DWriteRaw(L);
-                                if (n > (UInt32)bestCap) { bestCap = (int)n; bestLat = lats[li];
-                                                           bestFifo = fifos[fi]; bestKbps = kbps; }
-                            }
+                    refOk = disk_rw(p, tgt, 1UL, (UInt8 *)ref, 0);
+                    { Str255 L; L[0]=0; PApp(L,"  PIO reference (1 sect, undisturbed) = ");
+                      PApp(L, refOk ? "ok" : "FAILED -- no oracle"); DWriteRaw(L); }
+
+                    /* ---- PHASE A: 512 bytes by DMA at the baseline config ---- */
+                    gSilFifoCfg = 0x0202UL; (void)sil_pci_set_latency(16);
+                    sil_program_port_cfg(&gSil, p);
+                    gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0; gSil.dmaShorts = 0;
+                    gSilMaxSect = 1UL;
+                    phaseAok = 1;
+                    for (k = 0; k < 2UL; k++) {
+                        UInt32 i; int ok;
+                        for (i = 0; i < 512UL; i++) ((UInt8 *)got)[i] = 0;
+                        ok = disk_rw(p, tgt, 1UL, (UInt8 *)got, 0);
+                        if (!ok) {
+                            { Str255 L; L[0]=0; PApp(L,"    phase A attempt "); PAppN(L,(long)(k+1));
+                              PApp(L," FAILED  remain=0x"); PAppHex(L, gSil.lastDmaRemain);
+                              PApp(L,"  bmStAtFail=0x"); PAppHex(L, gSil.lastBmSt);
+                              PApp(L,"  (req=512 B)"); DWriteRaw(L); }
+                            phaseAok = 0;
+                            (void)sil_port_linkup(&gSil, p); sil_program_port_cfg(&gSil, p);
+                        } else if (refOk) {
+                            for (i = 0; i < 512UL; i++)
+                                if (((UInt8 *)got)[i] != ((UInt8 *)ref)[i]) { phaseAok = 0;
+                                    D1S("    phase A: read OK but CONTENT DIFFERS from PIO"); break; }
                         }
-                      }
+                        if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
                     }
                     { Str255 L; L[0]=0;
-                      if (bestCap) {
-                          PApp(L,"  *** BEST SURVIVING CONFIG: cap="); PAppN(L,(long)bestCap);
+                      PApp(L,"  *** PHASE A: single-sector DMA at a failing LBA = ");
+                      PApp(L, phaseAok ? "SURVIVES" : "TRUNCATES"); PApp(L," ***"); DWriteRaw(L); }
+                    if (!phaseAok) {
+                        D1S("  => The card cannot absorb even 512 bytes from this drive at an unmapped");
+                        D1S("     LBA. Cap, FIFO and latency tuning cannot fix a one-sector transfer, so");
+                        D1S("     DMA is NOT viable for these reads on this card. PIO stays. Phase B");
+                        D1S("     skipped -- there is nothing left for it to find.");
+                    }
+
+                    /* ---- PHASE B: only if a single sector works. Escalate cap; stop at first fail. ---- */
+                    if (phaseAok && !aborted) {
+                        static const UInt8  lats[]  = { 16, 64, 128 };
+                        static const UInt32 fifos[] = { 0x0202UL, 0x0808UL, 0x1010UL };
+                        static const UInt32 caps[]  = { 2UL, 4UL, 8UL, 16UL, 24UL };
+                        int fi, li, ci, bestCap = 1; UInt8 bestLat = 16; UInt32 bestFifo = 0x0202UL;
+                        UInt32 bestKbps = 0;
+                        D1S("  PHASE B: escalating cap per (fifo,latency); first failure ends that row.");
+                        for (fi = 0; fi < 3 && !aborted; fi++) {
+                          for (li = 0; li < 3 && !aborted; li++) {
+                            UInt32 maxOk = 1UL;
+                            for (ci = 0; ci < 5; ci++) {
+                                UInt32 n = caps[ci]; int ok2 = 1; UInt32 t0, el;
+                                if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
+                                gSilFifoCfg = fifos[fi]; (void)sil_pci_set_latency(lats[li]);
+                                sil_program_port_cfg(&gSil, p);
+                                gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0; gSil.dmaShorts = 0;
+                                gSilMaxSect = n;
+                                t0 = sil_usec_now();
+                                for (k = 0; k < 2UL; k++) {
+                                    UInt32 i;
+                                    for (i = 0; i < n * 512UL; i++) ((UInt8 *)got)[i] = 0;
+                                    if (!disk_rw(p, tgt, n, (UInt8 *)got, 0)) {
+                                        ok2 = 0; (void)sil_port_linkup(&gSil, p);
+                                        sil_program_port_cfg(&gSil, p); break;
+                                    }
+                                }
+                                el = (UInt32)(sil_usec_now() - t0);
+                                if (!ok2) break;                 /* row ends at the first failure */
+                                maxOk = n;
+                                { UInt32 ms = el / 1000UL, kb = (n * 2UL) / 2UL;
+                                  UInt32 kbps = ms ? (kb * 1000UL) / ms : 0;
+                                  if (n > (UInt32)bestCap) { bestCap = (int)n; bestLat = lats[li];
+                                                             bestFifo = fifos[fi]; bestKbps = kbps; } }
+                            }
+                            { Str255 L; L[0]=0; PApp(L,"    fifo=0x"); PAppHex(L, fifos[fi]);
+                              PApp(L,"  latency="); PAppN(L,(long)lats[li]);
+                              PApp(L,"  max working cap="); PAppN(L,(long)maxOk); DWriteRaw(L); }
+                          }
+                        }
+                        { Str255 L; L[0]=0;
+                          PApp(L,"  *** BEST: cap="); PAppN(L,(long)bestCap);
                           PApp(L," latency="); PAppN(L,(long)bestLat);
                           PApp(L," fifo=0x"); PAppHex(L, bestFifo);
-                          PApp(L,"  "); PAppN(L,(long)bestKbps); PApp(L," KB/s ***"); DWriteRaw(L);
-                          D1S("  => DMA IS TUNABLE for the fast-delivery case; this config is the candidate.");
-                      } else {
-                          PApp(L,"  *** NO COMBINATION SURVIVED -- 28 configs, none passed 3/3 ***");
-                          DWriteRaw(L);
-                          D1S("  => the card cannot absorb this drive's unmapped-read burst at ANY of");
-                          D1S("     cap 1..24 x latency 16..240 x fifo 0x0202..0x1F1F. PIO stays, and");
-                          D1S("     that is a real answer: DMA is not viable on this card for these reads.");
-                      } }
+                          if (bestKbps) { PApp(L,"  "); PAppN(L,(long)bestKbps); PApp(L," KB/s"); }
+                          PApp(L," ***"); DWriteRaw(L); }
+                    }
+                    if (aborted) D1S("  *** 40 s ABORT -- partial result above; config restored ***");
                 }
                 if (got) DisposePtr(got);
                 if (ref) DisposePtr(ref);
-                /* restore the shipping dataflow config exactly */
+                /* restore on EVERY exit path, including abort -- never leave the card on a long
+                 * PCI latency, which starves the shared bus and the boot disk */
                 gSilFifoCfg = 0x0202UL;
                 (void)sil_pci_set_latency(16);
                 gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
                 gSilMaxSect = kSilDmaMaxReq;
                 (void)sil_port_linkup(&gSil, p); sil_program_port_cfg(&gSil, p);
-                D1S("  (shipping dataflow config + PIO path restored before the mount)");
+                D1S("  (shipping dataflow config + PIO path restored)");
             }
 #endif /* SIL_DMA_TUNE */
 
