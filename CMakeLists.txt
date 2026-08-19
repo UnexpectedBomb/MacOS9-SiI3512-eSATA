@@ -54,6 +54,12 @@ add_compile_definitions(SIL_DMA_SWEEP=${SIL_DMA_SWEEP})
 # and HFS+ keeps its wrapper structures at the very end -- where DFA fails and nothing else ever reads.
 set(SIL_HIGH_LBA 0 CACHE STRING "1 = high-LBA read ladder (read-only, safe)")
 add_compile_definitions(SIL_HIGH_LBA=${SIL_HIGH_LBA})
+# v134: 1 = DMA reliability at cap=24 -- sustained ops across five LBA regions, fallback disabled,
+# sampled content oracle, and RECOVERY MEASURED after every failure (the piece v132's ladder lacked,
+# which is why its cascade read as an addressing boundary). Read-only; PIO restored before the mount.
+set(SIL_DMA_RELY 0 CACHE STRING "1 = sustained DMA reliability + recovery measurement at cap=24")
+add_compile_definitions(SIL_DMA_RELY=${SIL_DMA_RELY})
+message(STATUS "SiI3512: SIL_DMA_RELY = ${SIL_DMA_RELY}")
 message(STATUS "SiI3512: SIL_HIGH_LBA = ${SIL_HIGH_LBA}")
 message(STATUS "SiI3512: SIL_DMA_SWEEP = ${SIL_DMA_SWEEP}")
 message(STATUS "SiI3512: SIL_DMA_MEASURE = ${SIL_DMA_MEASURE}")

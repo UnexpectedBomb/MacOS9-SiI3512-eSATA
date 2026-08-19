@@ -150,6 +150,32 @@ static void DLogOpen(void)
 #define SIL_HIGH_LBA 0
 #endif
 
+/* ★★★★★ v134 -- SIL_DMA_RELY: DOES DMA SURVIVE SUSTAINED USE AT cap=24, AND DOES IT RECOVER?
+ * WHY THIS RUN EXISTS. v128 asked "is DMA correct?" and answered yes on six reads at one LBA. That is
+ * correctness at a point, and I shipped it as reliability. DFA then did millions of reads across the
+ * whole disk and broke, three builds in a row. This run asks the question I should have asked first.
+ * WHAT CHANGED FROM v128, deliberately, point by point:
+ *   cap=24 not 96   -- v96 chose 24 because "the SATA link outruns this card's drain to a shared
+ *                      33 MHz PCI bus, so a command longer than the card's bus-hold budget overruns
+ *                      the FIFO and truncates". Truncation IS a short transfer, and v132's one real
+ *                      failure was a short. 48 KB is four times that measured drain budget; I raised
+ *                      the cap to 96 on a six-read sample and this is the retraction.
+ *   sustained       -- thousands of ops, not six. A defect with a 1-in-1000 rate is invisible at n=6
+ *                      and fatal to a DFA pass.
+ *   many regions    -- low, quarter, half, three-quarter, end. One address proves one address.
+ *   RECOVERY MEASURED AS AN OUTCOME -- the part v132 lacked entirely. Its ladder cleared gDmaBroken
+ *                      but never reset the engine, so one wedge poisoned every later step and I read
+ *                      the cascade as a high-LBA addressing boundary. Wrong, and the retraction cost a
+ *                      build. Here each failure is followed by an EXPLICIT recovery whose success is
+ *                      logged, so "did it come back?" is data rather than inference.
+ * ⚠ THE VERDICT LOGIC IS THE POINT: rare shorts are survivable IF recovery works, and DMA is unusable
+ * if it does not, however rare they are. Both numbers are reported, and the log states which case it is.
+ * Bounded so it cannot hang a boot: per-region failure cap, global op cap, wall-clock abort.
+ * Reads only; writes stay PIO. Measurement only; the shipping PIO path is restored before the mount. */
+#ifndef SIL_DMA_RELY
+#define SIL_DMA_RELY 0
+#endif
+
 #ifndef SIL_LOG_LEVEL
 #define SIL_LOG_LEVEL 2
 #endif
@@ -1759,6 +1785,116 @@ OSStatus sil_disk_scan_and_add(short refNum)
                                        : "DISABLED -- volume mounts READ-ONLY (a self-test failed)");
               PApp(L," ***"); DWriteRaw(L);
             }
+
+#if SIL_DMA_RELY
+            /* ---- v134: DMA reliability at cap=24, with recovery measured. READ-ONLY. ---- */
+            {
+                UInt32 cap = gSil.port[p].nSectors;
+                const UInt32 kN = 24UL;            /* the v96 FIFO-drain-validated command size */
+                const UInt32 kOpsPerRegion = 400UL;
+                const UInt32 kMaxFailPerRegion = 12UL;
+                const UInt32 kWallAbortUs = 45000000UL;   /* 45 s hard stop */
+                UInt32 regions[5]; int nr = 0, ri;
+                UInt32 t00 = sil_usec_now();
+                Ptr dB = NewPtrSysClear(kN * 512UL);
+                Ptr rB = NewPtrSysClear(kN * 512UL);
+                UInt32 totOps = 0, totFail = 0, totRecOk = 0, totRecFail = 0, totMismatch = 0;
+                D1S("--- v134 DMA RELIABILITY @ cap=24 (sustained, recovery measured, READ-ONLY) ---");
+                if (!dB || !rB) D1S("  (alloc failed -- skipped)");
+                else if (cap < 100000UL) D1S("  (capacity implausible -- skipped)");
+                else {
+                    regions[nr++] = 4460608UL;
+                    regions[nr++] = cap / 4UL;
+                    regions[nr++] = cap / 2UL;
+                    regions[nr++] = (cap / 4UL) * 3UL;
+                    regions[nr++] = cap - (kOpsPerRegion * kN) - 64UL;
+                    for (ri = 0; ri < nr; ri++) {
+                        UInt32 base = regions[ri], op;
+                        UInt32 fails = 0, recOk = 0, recFail = 0, mism = 0;
+                        UInt32 s0 = gSil.dmaShorts, w0 = gSil.wedgeResets;
+                        UInt32 tr0 = sil_usec_now(), trEl;
+                        UInt32 firstFailLba = 0, firstFailOp = 0;
+                        for (op = 0; op < kOpsPerRegion; op++) {
+                            UInt32 lb = base + (op * kN);
+                            int dok;
+                            if (lb + kN > cap) break;
+                            if ((UInt32)(sil_usec_now() - t00) > kWallAbortUs) {
+                                D1S("  *** WALL-CLOCK ABORT -- stopping the reliability run ***");
+                                op = kOpsPerRegion; break;
+                            }
+                            /* DMA, cap 24, no rescue -- a failure must look like a failure */
+                            gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0; gSilMaxSect = kN;
+                            dok = disk_rw(p, lb, kN, (UInt8 *)dB, 0);
+                            totOps++;
+                            if (!dok) {
+                                if (!fails) { firstFailLba = lb; firstFailOp = op; }
+                                fails++; totFail++;
+                                /* ★ EXPLICIT RECOVERY, and we RECORD whether it worked. This is what
+                                 * v132 never did, which is why its cascade read as an address limit. */
+                                { int lu = sil_port_linkup(&gSil, p);
+                                  sil_program_port_cfg(&gSil, p);
+                                  if (lu && sil_port_ready(&gSil, p)) { recOk++; totRecOk++; }
+                                  else { recFail++; totRecFail++; } }
+                                if (fails >= kMaxFailPerRegion) {
+                                    D1S("  (region failure cap reached -- moving on)");
+                                    break;
+                                }
+                                continue;
+                            }
+                            /* content oracle, sampled: every 16th op also read by PIO and compared */
+                            if ((op & 15UL) == 0UL) {
+                                int pok; UInt32 i;
+                                gSilUsePio = 1; gPioNoFallback = 0;
+                                pok = disk_rw(p, lb, kN, (UInt8 *)rB, 0);
+                                if (pok)
+                                    for (i = 0; i < kN * 512UL; i++)
+                                        if (((UInt8 *)dB)[i] != ((UInt8 *)rB)[i]) { mism++; totMismatch++; break; }
+                            }
+                        }
+                        trEl = (UInt32)(sil_usec_now() - tr0);
+                        { Str255 L; UInt32 ms = trEl / 1000UL;
+                          UInt32 kb = (op * kN) / 2UL;
+                          L[0]=0; PApp(L,"  region base "); PAppN(L,(long)base);
+                          PApp(L,"  ops="); PAppN(L,(long)op);
+                          PApp(L,"  fail="); PAppN(L,(long)fails);
+                          PApp(L,"  recovered="); PAppN(L,(long)recOk);
+                          PApp(L,"/"); PAppN(L,(long)(recOk + recFail));
+                          PApp(L,"  mismatch="); PAppN(L,(long)mism);
+                          PApp(L,"  shorts+"); PAppN(L,(long)(gSil.dmaShorts - s0));
+                          PApp(L,"  wedges+"); PAppN(L,(long)(gSil.wedgeResets - w0));
+                          if (ms) { PApp(L,"  "); PAppN(L,(long)((kb * 1000UL) / ms)); PApp(L," KB/s"); }
+                          DWriteRaw(L);
+                          if (fails) { L[0]=0; PApp(L,"    first failure at lba ");
+                                       PAppN(L,(long)firstFailLba); PApp(L," (op ");
+                                       PAppN(L,(long)firstFailOp); PApp(L,")"); DWriteRaw(L); } }
+                    }
+                    { Str255 L; L[0]=0;
+                      PApp(L,"  TOTAL ops="); PAppN(L,(long)totOps);
+                      PApp(L,"  failures="); PAppN(L,(long)totFail);
+                      PApp(L,"  recovered="); PAppN(L,(long)totRecOk);
+                      PApp(L,"  unrecovered="); PAppN(L,(long)totRecFail);
+                      PApp(L,"  content mismatches="); PAppN(L,(long)totMismatch);
+                      DWriteRaw(L);
+                      L[0]=0;
+                      if (totMismatch)
+                          PApp(L,"  *** VERDICT: DMA returns WRONG DATA -- unusable at any rate ***");
+                      else if (totFail == 0)
+                          PApp(L,"  *** VERDICT: clean across every region -- cap=24 DMA looks RELIABLE ***");
+                      else if (totRecFail == 0)
+                          PApp(L,"  *** VERDICT: failures occur but EVERY ONE RECOVERED -- viable WITH retry ***");
+                      else
+                          PApp(L,"  *** VERDICT: failures that do NOT recover -- DMA unusable as it stands ***");
+                      DWriteRaw(L); }
+                }
+                if (rB) DisposePtr(rB);
+                if (dB) DisposePtr(dB);
+                gSilUsePio = 1; gPioNoFallback = 0; gDmaBroken = 0; gSil.dmaShorts = 0;
+                gSilMaxSect = kSilDmaMaxReq;
+                (void)sil_port_linkup(&gSil, p);
+                sil_program_port_cfg(&gSil, p);
+                D1S("  (link re-established + shipping PIO path restored before the mount)");
+            }
+#endif /* SIL_DMA_RELY */
 
 #if SIL_HIGH_LBA
             /* ---- v132: the high-LBA ladder. See the header note above. READ-ONLY. ---- */
