@@ -954,6 +954,7 @@ static UInt32 gDmaReqs = 0, gPioReqs = 0;      /* read census  */
 static UInt32 gDmaWrites = 0, gPioWrites = 0;  /* write census -- split out at v130, because v129's
                                                 * single pair could not show that WRITES were the
                                                 * direction going down an unmeasured path */
+static UInt32 gRateGood = 0, gRateTried = 0;   /* v145: per-cap success rate, printed after restore */
 static UInt32 gFailLogged = 0;   /* v132: bounded count of failure lines written */
 static UInt32 gPioByLevel = 0;   /* requests forced to PIO purely by the execution-level rule */
 UInt32 gCensusBlk[7] = {0,0,0,0,0,0,0};          /* published as Gestalt 'Si3W'; live, not scan-only */
@@ -1932,7 +1933,11 @@ OSStatus sil_disk_scan_and_add(short refNum)
                  * candidate, so the oracle is never contaminated by a COMRESET. v139 took its PIO read
                  * after two failed DMAs and the PIO read then failed, which told us nothing. */
                 UInt32 tgt = 0;
-                const UInt32 kAbortUs = 40000000UL;      /* 40 s hard stop, checked every attempt */
+                /* ★ v145: 30 s, down from 40. With the per-cap failure cap (3) the pathological path
+                 * is locate 3 s + phase A 6 s + 4 caps x 3 failures x 3 s = 45 s, so the abort DOES
+                 * bite when things fail badly -- which is exactly when we want to stop. A clean run
+                 * finishes in ~2 s because successes cost ~1 ms each, so this costs nothing real. */
+                const UInt32 kAbortUs = 30000000UL;      /* 30 s hard stop, checked every attempt */
                 UInt32 tStart = sil_usec_now();
                 Ptr ref = NewPtrSysClear(24UL * 512UL);
                 Ptr got = NewPtrSysClear(24UL * 512UL);
@@ -2066,9 +2071,25 @@ OSStatus sil_disk_scan_and_add(short refNum)
                          * ⇒ 128 is enough to answer the question anyway: v142 proved latency 128 supports
                          * cap 24, and the ONLY open question is whether cap can go ABOVE 24 at that same
                          * latency. 192/240 were never needed. One row, five caps, ten attempts. */
+                        /* ★★★★★ v145 -- MEASURE A FAILURE RATE, NOT A CEILING. v144 contradicted v142
+                         * at the same nominal config: latency 128 gave "max working cap=24" in v142 and
+                         * a first-attempt failure at cap=24 in v144. Both were n=2. A FIFO overrun is a
+                         * TIMING RACE, so pass/fail at n=2 is a coin flip and every "max working cap" I
+                         * have reported from two reads is noise. That is check 6 -- correctness is not
+                         * reliability -- which I wrote into the v143 commit and then designed v144 around
+                         * anyway.
+                         * The LATENCY TREND survives and is worth keeping: v142's nine points were
+                         * monotonic across three independent FIFO values (16 -> cap 2, 64 -> cap 8,
+                         * 128 -> cap 24), which does not happen by chance. It is the CEILING at a given
+                         * latency that is not a binary.
+                         * ⇒ So: up to 20 attempts per cap, stopping early after 3 failures, reporting
+                         * successes/attempts. A rate is decidable -- 20/20 at some cap means DMA is
+                         * usable there; 17/20 means it is not, at any speed. Bounded by construction:
+                         * 4 caps x 3 failures x 3 s = 36 s worst case, under the 40 s abort, and
+                         * successes cost ~1 ms each. */
                         static const UInt8  lats[]  = { 128 };
                         static const UInt32 fifos[] = { 0x0202UL };
-                        static const UInt32 caps[]  = { 24UL, 32UL, 48UL, 64UL, 96UL };
+                        static const UInt32 caps[]  = { 2UL, 8UL, 16UL, 24UL };
                         int fi, li, ci, bestCap = 1; UInt8 bestLat = 16; UInt32 bestFifo = 0x0202UL;
                         UInt32 bestKbps = 0;
                         D1S("  PHASE B: escalating cap per latency; first failure ends that row.");
@@ -2081,7 +2102,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
                         for (fi = 0; fi < 1 && !aborted; fi++) {
                           for (li = 0; li < 1 && !aborted; li++) {
                             UInt32 maxOk = 1UL;
-                            for (ci = 0; ci < 5; ci++) {
+                            for (ci = 0; ci < 4; ci++) {
                                 UInt32 n = caps[ci]; int ok2 = 1; UInt32 t0, el;
                                 if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
                                 gSilFifoCfg = fifos[fi]; (void)sil_pci_set_latency(lats[li]);
@@ -2089,14 +2110,21 @@ OSStatus sil_disk_scan_and_add(short refNum)
                                 gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0; gSil.dmaShorts = 0;
                                 gSilMaxSect = n;
                                 t0 = sil_usec_now();
-                                for (k = 0; k < 2UL; k++) {
-                                    UInt32 i;
-                                    if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
-                                    for (i = 0; i < n * 512UL; i++) ((UInt8 *)got)[i] = 0;
-                                    if (!disk_rw(p, tgt, n, (UInt8 *)got, 0)) {
-                                        ok2 = 0; (void)sil_port_linkup(&gSil, p);
-                                        sil_program_port_cfg(&gSil, p); break;
+                                {   UInt32 good = 0, tried = 0, fails = 0;
+                                    for (k = 0; k < 20UL; k++) {
+                                        UInt32 i;
+                                        if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
+                                        if (fails >= 3UL) break;      /* bounds the cost of a bad cap */
+                                        for (i = 0; i < n * 512UL; i++) ((UInt8 *)got)[i] = 0;
+                                        tried++;
+                                        if (!disk_rw(p, tgt, n, (UInt8 *)got, 0)) {
+                                            fails++;
+                                            (void)sil_port_linkup(&gSil, p);
+                                            sil_program_port_cfg(&gSil, p);
+                                        } else good++;
                                     }
+                                    gRateGood = good; gRateTried = tried;
+                                    ok2 = (fails == 0UL && good > 0UL) ? 1 : 0;
                                 }
                                 el = (UInt32)(sil_usec_now() - t0);
                                 /* ★★★★★ v144 -- DROP THE LATENCY BACK BEFORE ANYTHING ELSE HAPPENS,
@@ -2106,7 +2134,14 @@ OSStatus sil_disk_scan_and_add(short refNum)
                                  * that rule actually implemented rather than merely written down. */
                                 (void)sil_pci_set_latency(16);
                                 sil_program_port_cfg(&gSil, p);
-                                if (!ok2) break;                 /* row ends at the first failure */
+                                {   Str255 L; L[0]=0;
+                                    PApp(L,"      cap="); PAppN(L,(long)n);
+                                    PApp(L,"  success "); PAppN(L,(long)gRateGood);
+                                    PApp(L,"/"); PAppN(L,(long)gRateTried);
+                                    PApp(L, ok2 ? "  CLEAN" : "  FAILURES PRESENT");
+                                    if (!ok2) { PApp(L,"  remain=0x"); PAppHex(L, gSil.lastDmaRemain); }
+                                    DWriteRaw(L); }
+                                if (!ok2) break;                 /* row ends at the first unclean cap */
                                 maxOk = n;
                                 { UInt32 ms = el / 1000UL, kb = (n * 2UL) / 2UL;
                                   UInt32 kbps = ms ? (kb * 1000UL) / ms : 0;
@@ -2118,6 +2153,16 @@ OSStatus sil_disk_scan_and_add(short refNum)
                               PApp(L,"  max working cap="); PAppN(L,(long)maxOk); DWriteRaw(L); }
                           }
                         }
+                        /* ★★★★★ v145 -- NEVER PRINT AN INITIALISATION VALUE AS A RESULT. v144 printed
+                         * "max working cap=1" and "BEST: cap=1 latency=16" when NOTHING had passed:
+                         * maxOk starts at 1 and bestLat at 16, and the ladder began at cap=24 which
+                         * failed immediately, so neither was ever assigned. Those lines read exactly like
+                         * findings. If nothing passed, say so. */
+                        if (bestCap <= 1) {
+                            D1S("  *** NOTHING PASSED CLEANLY -- no cap achieved a zero-failure rate at");
+                            D1S("      latency 128. The values below are initialisers, not measurements,");
+                            D1S("      so there is no best config to report. DMA stays off. ***");
+                        } else
                         { Str255 L; L[0]=0;
                           PApp(L,"  *** BEST: cap="); PAppN(L,(long)bestCap);
                           PApp(L," latency="); PAppN(L,(long)bestLat);

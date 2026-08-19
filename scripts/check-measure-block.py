@@ -133,17 +133,26 @@ def main():
     for nm in ("lats", "fifos", "caps"):
         m = re.search(r'static const \w+\s+%s\[\]\s*=\s*\{([^}]*)\}' % nm, blk)
         arrays[nm] = len(re.findall(r'0x[0-9A-Fa-f]+|\d+', m.group(1))) if m else 1
-    reads = 2
-    m = re.search(r'for \(k = 0; k < (\d+)UL', blk)
-    if m:
-        reads = int(m.group(1))
+    # ⚠ TAKE THE MAXIMUM read count in the block, not the first match. The first version of this
+    # script matched phase A's "k < 2UL" and reported 8 attempts / 24 s while phase B was doing up to
+    # 20 reads per cap -- a falsely LOW worst case, which is the v140 failure mode with a green light
+    # on top. A guard must err toward overestimating. Early-outs (a per-cap failure cap, a row that
+    # ends at its first failure) are invisible here BY DESIGN: they are exactly the kind of reasoning
+    # that should be justified out loud rather than assumed by a script.
+    read_counts = [int(x) for x in re.findall(r'for \(k = 0; k < (\d+)UL', blk)]
+    reads = max(read_counts) if read_counts else 2
+    if len(set(read_counts)) > 1:
+        msgs.append(("warn", "read loops differ in this block (%s); using the largest, %d"
+                             % (sorted(set(read_counts)), reads)))
     combos = arrays["lats"] * arrays["fifos"] * arrays["caps"]
     worst = combos * reads * DEADLINE_S
     ok(msgs, "loop bounds: %d lats x %d fifos x %d caps x %d reads = %d attempts"
              % (arrays["lats"], arrays["fifos"], arrays["caps"], reads, combos * reads))
     if worst > WORST_CASE_LIMIT_S:
-        note = ("pathological worst case %.0f s exceeds %d s -- ACCEPTABLE ONLY IF the abort above "
-                "bounds it; confirm the abort is inside the innermost loop" % (worst, WORST_CASE_LIMIT_S))
+        note = ("naive worst case %.0f s exceeds %d s. This is only acceptable if an EXPLICIT bound "
+                "makes it unreachable -- a per-cap failure cap, a row that ends at its first failure, "
+                "and the wall-clock abort. State that bound out loud when staging; do not let a warn "
+                "read as a pass." % (worst, WORST_CASE_LIMIT_S))
         msgs.append(("warn", note))
     else:
         ok(msgs, "pathological worst case %.0f s (limit %d s)" % (worst, WORST_CASE_LIMIT_S))
