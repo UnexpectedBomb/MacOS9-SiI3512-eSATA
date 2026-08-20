@@ -90,7 +90,18 @@ int sil_port_linkup(sil_softc *sc, int port)
 static void sil_apply_rerr_quirk(sil_softc *sc, int port)
 {
     UInt32 before = sil_r32(sc->bar5, kSilPort[port].sfis_cfg);
-    sil_w32(sc->bar5, kSilPort[port].sfis_cfg, before & ~0x3UL);
+    /* ★ v156: RESTORED to Linux's exact semantics, read from sata_sil.c directly this time:
+     *     tmp = readl(mmio_base + sil_port[i].sfis_cfg);
+     *     if ((tmp & 0x3) != 0x01) continue;
+     *     writel(tmp & ~0x3, mmio_base + sil_port[i].sfis_cfg);
+     * i.e. rewrite ONLY the 0x01 pattern; any other value is left as found. My v153 "fix" made the
+     * write unconditional after calling the original conditional a defect -- the prior art says the
+     * conditional WAS the design. Harmless on this card either way (the field reads 0x00, so Linux
+     * skips and the unconditional write wrote the same value back -- v153b proved before==after on
+     * hardware), but there is no reason to differ from the reference driver on a register whose
+     * other bits' meaning we do not know. */
+    if ((before & 0x3UL) == 0x01UL)
+        sil_w32(sc->bar5, kSilPort[port].sfis_cfg, before & ~0x3UL);
     sc->sfisBefore[port] = before;
     sc->sfisAfter[port]  = sil_r32(sc->bar5, kSilPort[port].sfis_cfg);
 }

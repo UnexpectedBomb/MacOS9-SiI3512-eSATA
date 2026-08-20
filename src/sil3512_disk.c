@@ -262,6 +262,11 @@ static void DLogOpen(void)
 #ifndef SIL_DMA_SHIP
 #define SIL_DMA_SHIP 0
 #endif
+/* v156: single-command 64 KB DMA with the 31-bit PRD length from sata_sil.c (Large Block
+ * Transfer), control-first. See the block after SIL_DMA_SHIP and the long note in sil3512_os.c. */
+#ifndef SIL_DMA_PRD32
+#define SIL_DMA_PRD32 0
+#endif
 
 /* ★★★★★ v140 -- TUNE THE DATAFLOW AT A FAILING ADDRESS, WHICH IS THE ONE PLACE v96 NEVER LOOKED.
  * THE REMAIN COUNTER SETTLED THE MECHANISM. v139's autopsy, printing values the driver had captured
@@ -1920,11 +1925,15 @@ OSStatus sil_disk_scan_and_add(short refNum)
           PApp(L,"  after=0x"); PAppHex(L, gSil.sfisAfter[q]);
           /* ★ v154: say what the WRITE did, not just the end state. v153b printed "IN FORCE" when
            * before==after==...54 -- bits already clear, write a no-op, hypothesis dead -- and the label
-           * claimed a fix had landed. The self-misdescribing-log rule again (v125b banner, v150 gate). */
+           * claimed a fix had landed. The self-misdescribing-log rule again (v125b banner, v150 gate).
+           * v156: labels now match the restored Linux conditional -- only the 0x01 pattern is ever
+           * rewritten, so a skip on 0x02/0x03 is faithful behaviour, not a failure. */
           PApp(L, ((gSil.sfisBefore[q] & 0x3UL) == 0UL)
-                    ? "  ALREADY CLEAR (write was a no-op; errata was never the problem)"
-                    : (((gSil.sfisAfter[q] & 0x3UL) == 0UL) ? "  CLEARED by this write"
-                                                            : "  !! NOT APPLIED"));
+                    ? "  ALREADY CLEAR (no write needed; errata was never the problem)"
+                    : ((gSil.sfisBefore[q] & 0x3UL) == 0x01UL)
+                        ? (((gSil.sfisAfter[q] & 0x3UL) == 0UL) ? "  CLEARED by this write"
+                                                                : "  !! WRITE DID NOT TAKE")
+                        : "  left as found (not the 0x01 pattern Linux rewrites)");
           DWriteRaw(L);
       } }
     { Str255 L; L[0]=0; PApp(L,"*** shipping config: chunk cap=");
@@ -2560,6 +2569,119 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 D1S("  (override cleared; shipping PIO path restored before the mount)");
             }
 #endif /* SIL_DMA_SHIP */
+
+#if SIL_DMA_PRD32
+            /* ---- v156: THE 31-BIT PRD LENGTH, PROVEN OR BURIED IN ONE RUN. -------------------
+             * Linux sata_sil.c (read directly, not summarized, 2026-08-19) writes the FULL 32-bit
+             * byte count into the PRD length dword -- "Large Block Transfer ... chunks up to 2GB",
+             * SIL_DMA_BOUNDARY 0x7fffffff. Our builder masks & 0xFFFF per generic SFF-8038i, so
+             * v128's 128-block request wrote length ZERO and "the 64 KB PRD wall" was our encoding.
+             * THE QUESTION: does a single 128-block (64 KB) DMA command complete, byte-correct,
+             * with the 31-bit encoding -- at the validated latency 128?
+             * THE DISCRIMINATOR: the CONTROL phase runs the OLD encoding first and must FAIL
+             * (reproducing v128 in this build); then the SAME request with gSilPrd32=1 must pass
+             * 20/20 per region with a full-buffer PIO byte-compare every 4th read. Control passing
+             * voids the run; PRD32 failing with a failed control = the wall is real (FIFO/bus-hold)
+             * and the chunk-chain plan stands.
+             * BOUNDS (hand-counted): control 2 regions x 2 attempts x ~3.05 s worst = 12.2 s;
+             * PRD32 2 x 20 with a 3-consecutive-fail early-out = 18.3 s worst; oracles ~0.4 s;
+             * total ~31 s inside a 40 s hard abort. Config restored on EVERY exit, abort included. */
+            {
+                extern int gSilPrd32;
+                const UInt32 kReq = 128UL;             /* 64 KB: the exact v128 failure size */
+                const UInt32 kAbortUs = 40000000UL;
+                UInt32 cap2 = gSil.port[p].nSectors;
+                UInt32 tStart = sil_usec_now();
+                UInt32 regions[2]; int nr = 0, ri; int aborted = 0, ctrlOk = 0;
+                Ptr ref = NewPtrSysClear(kReq * 512UL);
+                Ptr got = NewPtrSysClear(kReq * 512UL);
+                D1S("--- v156 PRD32: single 128-blk DMA command, 31-bit PRD length (per sata_sil.c) ---");
+                if (!ref || !got) D1S("  (alloc failed -- skipped)");
+                else if (cap2 < 1000000UL) D1S("  (capacity implausible -- skipped)");
+                else {
+                    regions[nr++] = 4460608UL;         /* MAPPED   (v134: 400/400 clean here) */
+                    regions[nr++] = cap2 / 2UL;        /* UNMAPPED (the ~3% truncation regime) */
+                    (void)sil_pci_set_latency(kSilDmaLatency);   /* self-contained: the validated 128 */
+                    gSilFifoCfg = 0x0202UL; sil_program_port_cfg(&gSil, p);
+                    gSilMaxSect = 128UL;               /* let the request be ONE command, no chunking */
+                    gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0;   /* DMA means DMA */
+                    /* ---- phase A: CONTROL, the old 16-bit encoding. EXPECTED TO FAIL. ---- */
+                    gSilPrd32 = 0;
+                    for (ri = 0; ri < nr && !aborted; ri++) {
+                        UInt32 k, okN = 0;
+                        if (regions[ri] + 20UL * kReq > cap2) { D1S("  (region past end -- skipped)"); continue; }
+                        for (k = 0; k < 2UL; k++) {
+                            if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
+                            if (disk_rw(p, regions[ri] + k * kReq, kReq, (UInt8 *)got, 0)) okN++;
+                        }
+                        ctrlOk += (int)okN;
+                        { Str255 L; L[0]=0; PApp(L,"  CONTROL(16-bit len) ");
+                          PApp(L, ri ? "UNMAPPED" : "MAPPED  "); PApp(L," ok=");
+                          PAppN(L,(long)okN); PApp(L,"/2  (0 expected -- v128's mechanism)");
+                          DWriteRaw(L); }
+                    }
+                    /* the control leaves the engine wedged by design -- clean up before phase B */
+                    gDmaBroken = 0; gSil.dmaShorts = 0;
+                    if (!gSilIntLevel) { (void)sil_port_linkup(&gSil, p); sil_program_port_cfg(&gSil, p); }
+                    /* ---- phase B: the 31-bit encoding. THE EXPERIMENT. ---- */
+                    gSilPrd32 = 1;
+                    for (ri = 0; ri < nr && !aborted; ri++) {
+                        UInt32 base = regions[ri], k, okN = 0, badN = 0, mism = 0, consec = 0;
+                        if (base + 20UL * kReq > cap2) continue;   /* same bound as phase A */
+                        UInt32 w0 = gSil.wedgeResets, s0 = gSil.dmaShorts;
+                        UInt32 t0 = sil_usec_now(), el;
+                        for (k = 0; k < 20UL; k++) {
+                            if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
+                            if (!disk_rw(p, base + k * kReq, kReq, (UInt8 *)got, 0)) {
+                                badN++;
+                                if (++consec >= 3) { D1S("  (3 consecutive failures -- early out)"); break; }
+                                continue;
+                            }
+                            consec = 0; okN++;
+                            if ((k & 3UL) == 0UL) {    /* every 4th: full-buffer PIO byte-compare */
+                                UInt32 i2; int prdSave = gSilPrd32;
+                                gSilPrd32 = 0; gSilUsePio = 1; gPioNoFallback = 0;
+                                if (disk_rw(p, base + k * kReq, kReq, (UInt8 *)ref, 0)) {
+                                    for (i2 = 0; i2 < kReq * 512UL; i2++)
+                                        if (((UInt8 *)got)[i2] != ((UInt8 *)ref)[i2]) { mism++; break; }
+                                }
+                                gSilUsePio = 0; gPioNoFallback = 1; gSilPrd32 = prdSave;
+                            }
+                        }
+                        el = (UInt32)(sil_usec_now() - t0);
+                        { Str255 L; UInt32 ms = el / 1000UL; L[0]=0;
+                          PApp(L,"  PRD32   "); PApp(L, ri ? "UNMAPPED" : "MAPPED  ");
+                          PApp(L," ok="); PAppN(L,(long)okN); PApp(L,"/20  fail="); PAppN(L,(long)badN);
+                          PApp(L,"  mismatch="); PAppN(L,(long)mism);
+                          PApp(L,"  wedges+"); PAppN(L,(long)(gSil.wedgeResets - w0));
+                          PApp(L,"  shorts+"); PAppN(L,(long)(gSil.dmaShorts - s0));
+                          if (ms && okN) { PApp(L,"  "); PAppN(L,(long)((okN * 64UL * 1000UL) / ms));
+                                           PApp(L," KB/s"); }
+                          DWriteRaw(L); }
+                    }
+                    { Str255 L; L[0]=0; PApp(L,"  VERDICT RULE: control must FAIL 0/4");
+                      PApp(L, ctrlOk ? " -- !! CONTROL PASSED, RUN VOID (v128 not reproduced)"
+                                     : " (it did -- mechanism reproduced)");
+                      DWriteRaw(L); }
+                    D1S("    then PRD32 ok=20/20 mismatch=0 both regions = the 64 KB wall was our encoding;");
+                    D1S("    PRD32 failing too = the wall is real (FIFO/bus-hold) -- chunk-chain plan stands.");
+                    if (aborted) D1S("  *** 40 s ABORT -- partial result above; config restored ***");
+                }
+                if (got) DisposePtr(got);
+                if (ref) DisposePtr(ref);
+                /* restore the v155 SHIPPING posture on every exit -- and note this restore is to the
+                 * CURRENT constants, not a frozen idea of them: the SIL_DMA_SHIP block's stale
+                 * "restore to PIO" is exactly how v154 shipped a dead config. */
+                gSilPrd32 = 0;
+                gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0;
+                gSil.dmaShorts = 0; gSil.wedgeResets = 0; gSil.pioFallbacks = 0;
+                gSilMaxSect = kSilDmaChunk;
+                (void)sil_pci_set_latency(kSilDmaLatency);
+                if (!gSilIntLevel) { (void)sil_port_linkup(&gSil, p); }
+                sil_program_port_cfg(&gSil, p);
+                D1S("  (v155 shipping config restored: DMA<=128 task-level, cap 24, latency 128, PRD 16-bit)");
+            }
+#endif /* SIL_DMA_PRD32 */
 
 #if SIL_DMA_MAPTEST
             /* ---- v138: address-vs-mapping, then bisect, then reproducibility ---- */

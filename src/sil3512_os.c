@@ -39,6 +39,10 @@ sil_softc gSil;
  * entries => worst-case (one 4 KB page each) 1 MB / 2048 sectors per command. */
 #define SIL_PRD_ENTRIES  256
 #define SIL_PRD_EOT      0x80000000UL
+/* v156: PRD length encoding. 0 = the SFF-8038i 16-bit form (len & 0xFFFF; shipped v1-v155);
+ * 1 = the SiI Large-Block form Linux uses (full 31-bit byte count). Flipped only by the
+ * SIL_DMA_PRD32 experiment until a hardware run proves the 31-bit form. */
+int gSilPrd32 = 0;
 static struct { UInt8 *base; UInt32 basePhys; } gPRD;
 
 /* Conservative sectors-per-command the PRD table guarantees, assuming the
@@ -439,7 +443,18 @@ int sil_dma_prepare(void *buf, UInt32 len, int isWrite,
         UInt32 *p = (UInt32 *)gPRD.base;
         if (p == NULL) return 0;
         p[0] = sil_cpu_to_le32(gStage.phys);
-        p[1] = sil_cpu_to_le32((len & 0xFFFFUL) | SIL_PRD_EOT);   /* 0x10000 -> 0 == 64 KB, per spec */
+        /* ★★★★★ v156 -- THE 16-BIT MASK WAS OUR OWN WALL, says the prior art finally read directly.
+         * This line coded the generic SFF-8038i PRD ("byteCount in the low 16 bits, 0 means 64 KB").
+         * Linux's sata_sil.c writes the FULL 32-bit byte count -- sil_fill_sg does
+         * prd->flags_len = cpu_to_le32(sg_len) under SIL_DMA_BOUNDARY 0x7fffffff, with the comment
+         * that these controllers support "Large Block Transfer which allows transfer chunks up to
+         * 2GB". So the SiI length field is 31 bits wide, and v128's "128 blocks = 65536 B -> 0/6
+         * FAILED = the 16-bit PRD wrap" was this mask: 0x10000 & 0xFFFF = 0, the engine read a
+         * length of ZERO -- not a hardware wall, OUR encoding. gSilPrd32 selects the Linux encoding;
+         * the SIL_DMA_PRD32 experiment proves it on hardware before anything ships on it.
+         * (& 0x7FFFFFFF so a pathological len can never collide with the EOT bit.) */
+        p[1] = sil_cpu_to_le32((gSilPrd32 ? (len & 0x7FFFFFFFUL)
+                                          : (len & 0xFFFFUL)) | SIL_PRD_EOT);
         *prdPhysOut = gPRD.basePhys;
         *cookieOut  = NULL;                  /* nothing to unlock: wired for life */
         return 1;
@@ -466,8 +481,10 @@ int sil_dma_prepare(void *buf, UInt32 len, int isWrite,
         for (i = 0; i < count && nEnt < SIL_PRD_ENTRIES; i++) {
             UInt32 seg = (UInt32)tbl.physical[i].count;
             prd[nEnt * 2 + 0] = sil_cpu_to_le32((UInt32)tbl.physical[i].address);
-            /* byteCount in low 16 bits (0 => 64 KB); EOT set later on the last */
-            prd[nEnt * 2 + 1] = sil_cpu_to_le32(seg & 0xFFFF);
+            /* v156: same encoding switch as the fast path above -- Linux writes the full 31-bit
+             * count on this family (Large Block Transfer); the 16-bit form stays the default until
+             * the SIL_DMA_PRD32 experiment passes. EOT set later on the last entry. */
+            prd[nEnt * 2 + 1] = sil_cpu_to_le32(gSilPrd32 ? (seg & 0x7FFFFFFFUL) : (seg & 0xFFFF));
             resolved += seg;
             nEnt++;
         }

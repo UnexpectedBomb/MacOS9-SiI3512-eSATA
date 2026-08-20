@@ -135,15 +135,21 @@ def main():
         ok(msgs, "wall-clock abort checked %d times" % n_abort)
 
     # ---- 4. shipping config restored ---------------------------------------------------------
-    need = {"gSilUsePio = 1": "PIO restored",
-            "gPioNoFallback = 0": "fallback re-armed",
-            "sil_pci_set_latency(16)": "latency restored",
-            "gSilMaxSect = kSilDmaChunk": "cap restored"}
-    missing = [d for k, d in need.items() if k not in blk]
+    # ⚠ v156: this check used to REQUIRE `gSilUsePio = 1` and `sil_pci_set_latency(16)` -- the
+    # v147-era shipping config, frozen into the CHECKER. That is the very stale-restore disease that
+    # let v154 ship a dead config (the SIL_DMA_SHIP block "restoring" PIO over a DMA-shipping
+    # driver). The shipping posture changes across versions, so each key accepts the historical
+    # literal OR the current-constants form; what stays invariant is that SOME restore of each knob
+    # is present in the block.
+    need = {"transport restored": ["gSilUsePio = 1", "gSilUsePio = 0"],
+            "fallback re-armed":  ["gPioNoFallback = 0"],
+            "latency restored":   ["sil_pci_set_latency(16)", "sil_pci_set_latency(kSilDmaLatency)"],
+            "cap restored":       ["gSilMaxSect = kSilDmaChunk"]}
+    missing = [d for d, pats in need.items() if not any(k in blk for k in pats)]
     if missing:
         fail(msgs, "shipping config not fully restored in the block: missing %s" % ", ".join(missing))
     else:
-        ok(msgs, "shipping config restored (PIO, fallback, latency, cap)")
+        ok(msgs, "shipping config restored (transport, fallback, latency, cap)")
 
     # ---- 5. proof flags -------------------------------------------------------------------
     # A MEASUREMENT build must never enable DMA in the shipping path (v129 did it by omission and
@@ -315,9 +321,14 @@ def main():
     if shipping:
         MEASURE_FLAGS = ["SIL_SELFTEST", "SIL_DMA_MEASURE", "SIL_DMA_SWEEP", "SIL_HIGH_LBA",
                          "SIL_DMA_RELY", "SIL_DMA_BISECT", "SIL_DMA_MAPTEST", "SIL_DMA_TUNE",
-                         "SIL_DMA_SHIP"]
+                         "SIL_DMA_SHIP", "SIL_DMA_PRD32"]
         compiled_in = []
         for flg in MEASURE_FLAGS:
+            # A measurement ROM legitimately carries ITS OWN block -- the one named with --block --
+            # and no others. "--shipping --block X" therefore means: the shipping config plus exactly
+            # the X experiment. Without --block, no measurement block may be present at all.
+            if "--block" in sys.argv and flg == block_name:
+                continue
             region = enabled_block(src, flg)
             if not region:
                 continue

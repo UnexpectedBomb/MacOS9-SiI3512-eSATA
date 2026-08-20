@@ -80,6 +80,12 @@ message(STATUS "SiI3512: SIL_DMA_TUNE = ${SIL_DMA_TUNE}")
 set(SIL_DMA_SHIP 0 CACHE STRING "1 = shipping-candidate validation, fallback armed")
 add_compile_definitions(SIL_DMA_SHIP=${SIL_DMA_SHIP})
 message(STATUS "SiI3512: SIL_DMA_SHIP = ${SIL_DMA_SHIP}")
+
+# v156: single 128-blk DMA command with the 31-bit PRD length Linux's sata_sil.c uses
+# (Large Block Transfer). Control phase reproduces v128's 16-bit-encoding failure first.
+set(SIL_DMA_PRD32 0 CACHE STRING "1 = 31-bit PRD length experiment (control + oracle)")
+add_compile_definitions(SIL_DMA_PRD32=${SIL_DMA_PRD32})
+message(STATUS "SiI3512: SIL_DMA_PRD32 = ${SIL_DMA_PRD32}")
 message(STATUS "SiI3512: SIL_DMA_MAPTEST = ${SIL_DMA_MAPTEST}")
 message(STATUS "SiI3512: SIL_DMA_BISECT = ${SIL_DMA_BISECT}")
 message(STATUS "SiI3512: SIL_DMA_RELY = ${SIL_DMA_RELY}")
