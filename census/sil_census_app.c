@@ -1,0 +1,311 @@
+/* sil_census_app.c -- READ THE LIVE I/O CENSUS OUT OF A RUNNING SiI3512 DRIVER.
+ *
+ * ★★★★★ WHY THIS EXISTS. The entire speed investigation has been blind in the one place that
+ * matters: what the FINDER actually asks the driver for. Every number we have was produced by a
+ * measurement block inside kOpen, which chooses its own request sizes -- so "22 MB/s" described a
+ * regime the Finder may never enter. The production counters existed, but the only two ways to read
+ * them both cost a reboot:
+ *   - the driver log, gated by gLogQuiet (a SAFETY gate: disk_io is reachable from the deferred path,
+ *     so logging there is a File Manager call inside a File Manager call chain), and
+ *   - sil_disk_shutdown's census, which needs kClose -- and sil3512_os.c says in as many words that
+ *     "nothing in normal operation closes this driver (unmounting a volume does not)". Ejecting the
+ *     disk could never have produced it; only a clean Shut Down / Restart reaches kClose, and by then
+ *     you have to reboot again to read the file.
+ * The driver ALREADY publishes both counter blocks as Gestalt selectors, refreshed on every single
+ * op as pure memory stores:
+ *     'Si3H' -> &gHealth      (SilHealth: ioOps, ioBlocks, lastNblk, pioFallbacks, levels, ...)
+ *     'Si3W' -> &gCensusBlk[] (dmaRd, pioRd, dmaWr, pioWr, wedgeResets, dmaShorts, pioByLevel)
+ * So the answer has been sitting in RAM the whole time. This app reads it. No reboot, no ROM.
+ *
+ * ⚠ THIS APP IS DELIBERATELY INERT. It links NO driver sources, touches NO MMIO, installs nothing,
+ * opens no driver and mounts no volume -- two Gestalt reads and a pointer dereference behind a
+ * plausibility gate. It cannot perturb the very traffic it is measuring, and it cannot break a
+ * working mount. Running it is free; run it as often as you like.
+ *
+ * ⚠ THE COUNTERS ARE CUMULATIVE SINCE BOOT AND THERE IS NO RESET. The boot-time scan contributes a
+ * handful of ops (v153b: dmaRd=6), which is noise against any real copy. To read a specific copy,
+ * note the numbers before and subtract.
+ *
+ * HOW TO USE IT: copy a large file OFF the eSATA disk, then run this. The verdict block at the end
+ * names which of the three candidate bottlenecks is actually firing.
+ */
+#include <Gestalt.h>
+#include <Quickdraw.h>
+#include <Fonts.h>
+#include <Windows.h>
+#include <Menus.h>
+#include <TextEdit.h>
+#include <Dialogs.h>
+#include <Events.h>
+#include <Files.h>
+#include <Folders.h>
+#include <Script.h>
+#include <Resources.h>
+#include <Devices.h>
+
+#define kFontIDMonaco 4
+#define SIL_CENSUS_VER "c1"
+
+/* ★ MIRROR OF THE DRIVER'S HEALTH BLOCK -- sil3512_disk.c, the SilHealth typedef.
+ * ⚠ KEEP IN SYNC, FIELD FOR FIELD. This is a raw cast over driver memory: one inserted field and
+ * every value after it is silently wrong, which is worse than not reading it at all. Verified
+ * field-for-field against sil3512_disk.c:433-466 at v153. The magic is checked before anything is
+ * printed, and `ver` is PRINTED rather than gated on -- a version check that refuses a good read
+ * costs the run for nothing, while a printed version lets the reader spot drift. */
+#define SIL_HEALTH_MAGIC 0x53693348UL    /* 'Si3H' */
+typedef struct {
+    UInt32 magic, ver;
+    UInt32 inIo, inIoMax, reentryRefused;
+    UInt32 wedgeResets, dmaShorts, pioFallbacks, tfRefused, consecFail;
+    UInt32 ioOps, ioBlocks, writeEnabled, usePio, maxSect;
+    UInt32 lastLba, lastNblk, lastWasWrite, lastUsec;
+    UInt32 subBlockReqs, unalignedReqs;
+    UInt32 csCount;
+    UInt32 lastCsKind[8];
+    UInt32 lastCsP0[8];
+    UInt32 execLevel, execLevelMax, nonTaskOps;
+    UInt32 intTooBig;
+    UInt32 rejReason, rejCount, rejLba, rejNblk, rejWasWrite;
+    UInt32 deferQueued, deferBusyDrops;
+} SilHealthMirror;
+
+/* the gate the driver itself uses, and the chunk cap -- printed so the verdict can be read against
+ * the build that produced it rather than against whatever the source says today */
+#define kGateAsBuilt   128UL
+#define kChunkAsBuilt   24UL
+
+static void PCat(Str255 d, const char *s){ short l=d[0]; while(*s&&l<255)d[++l]=(unsigned char)*s++; d[0]=(unsigned char)l; }
+static void PCatDec(Str255 d, long v){ char t[12]; short n=0; unsigned long u;
+  if(v<0){ if(d[0]<255) d[++d[0]]='-'; u=(unsigned long)(-v); } else u=(unsigned long)v;
+  if(!u){ PCat(d,"0"); return; } while(u){ t[n++]=(char)('0'+(u%10)); u/=10; }
+  while(n>0&&d[0]<255) d[++d[0]]=t[--n]; }
+static void PCatHex(Str255 d, unsigned long v, int digits){ static const char h[]="0123456789ABCDEF";
+  int i; for(i=digits-1;i>=0;i--) if(d[0]<255) d[++d[0]]=(unsigned char)h[(v>>(i*4))&0xF]; }
+
+static short gLogRef=0, gLogVol=0;
+static Str255 gLines[120]; static short gN=0;
+
+static void LogOpen(void){ long dirID; FSSpec sp;
+  if(FindFolder(kOnSystemDisk,kSystemFolderType,kDontCreateFolder,&gLogVol,&dirID)!=noErr) return;
+  if(FSMakeFSSpec(gLogVol,dirID,"\pSiI3512 Census Log",&sp)==noErr) FSpDelete(&sp);
+  if(FSpCreate(&sp,'ttxt','TEXT',smSystemScript)!=noErr) return;
+  if(FSpOpenDF(&sp,fsRdWrPerm,&gLogRef)!=noErr) gLogRef=0; }
+static void Out(Str255 s){
+  if(gLogRef){ long len=s[0]; char cr='\r'; FSWrite(gLogRef,&len,&s[1]); len=1; FSWrite(gLogRef,&len,&cr); FlushVol(NULL,gLogVol); }
+  if(gN<120){ BlockMoveData(s,gLines[gN],(long)s[0]+1); gN++; } }
+static void Say(const char *s){ Str255 L; L[0]=0; PCat(L,s); Out(L); }
+/* label + one unsigned decimal */
+static void Say1(const char *s, unsigned long v){ Str255 L; L[0]=0; PCat(L,s); PCatDec(L,(long)v); Out(L); }
+
+/* MemTop (0x0108) bounds the read so a stale or garbage Gestalt pointer can never bus-error. Same
+ * gate the probe uses. A Gestalt value is just a long the driver wrote; if the driver is gone the
+ * selector can survive with a dangling pointer, so this is not paranoia. */
+#define kMemTop (*(volatile unsigned long*)0x0108L)
+static int PlausibleRead(unsigned long p, long n){
+  unsigned long top = kMemTop; if(top<0x00100000UL||top>0x80000000UL) top=0x80000000UL;
+  if(!p || (p&3)) return 0;
+  if(p>=0x00001000UL && (p+(unsigned long)n) <= top) return 1;
+  return 0; }
+
+int main(void)
+{
+    WindowPtr win; Rect bounds; EventRecord evt; short i,y;
+    long hAddr=0, wAddr=0;
+    SilHealthMirror *H = 0;
+    volatile UInt32 *W = 0;
+    UInt32 dmaRd=0,pioRd=0,dmaWr=0,pioWr=0,wedges=0,shorts=0,byLevel=0;
+    int haveH=0, haveW=0;
+
+    InitGraf(&qd.thePort); InitFonts(); InitWindows(); InitMenus();
+    TEInit(); InitDialogs(NULL); InitCursor();
+    LogOpen();
+
+    /* tall enough that the VERDICT is on screen without scrolling -- this app emits ~65 lines and a
+     * verdict you have to open a log file to read is a verdict that gets skipped */
+    bounds.left=8; bounds.top=40; bounds.right=8+660; bounds.bottom=40+700;
+    win=NewWindow(NULL,&bounds,"\pSiI3512 I/O Census " SIL_CENSUS_VER " - live production counters, read-only",
+                  true,documentProc,(WindowPtr)-1L,false,0);
+    if(win){ SetPort((GrafPtr)win); TextFont(kFontIDMonaco); TextSize(9); }
+
+    Say("=== SiI3512 LIVE I/O CENSUS " SIL_CENSUS_VER " (read-only; no MMIO, no install, no mount) ===");
+    Say("  Counters are CUMULATIVE SINCE BOOT. Boot scan contributes ~6 reads; a real copy dwarfs it.");
+    Say("");
+
+    /* ---- 'Si3H': the health block, refreshed on EVERY op ---- */
+    if (Gestalt('Si3H', &hAddr) != noErr || hAddr == 0) {
+        Say("!! Gestalt('Si3H') ABSENT.");
+        Say("   Either the driver never brought up this boot, or it predates v104.");
+        Say("   Check 'SiI3512 Driver Log' in the System Folder for a bring-up banner.");
+    } else if (!PlausibleRead((unsigned long)hAddr, (long)sizeof(SilHealthMirror))) {
+        Say("!! Gestalt('Si3H') points somewhere implausible -- refusing to dereference.");
+    } else {
+        H = (SilHealthMirror *)hAddr;
+        if (H->magic != SIL_HEALTH_MAGIC) {
+            Say("!! 'Si3H' magic mismatch -- layout is not the one this app mirrors. Not printing.");
+            H = 0;
+        } else haveH = 1;
+    }
+
+    /* ---- 'Si3W': the transport split ---- */
+    if (Gestalt('Si3W', &wAddr) == noErr && wAddr != 0
+        && PlausibleRead((unsigned long)wAddr, 7*4)) {
+        W = (volatile UInt32 *)wAddr;
+        dmaRd=W[0]; pioRd=W[1]; dmaWr=W[2]; pioWr=W[3]; wedges=W[4]; shorts=W[5]; byLevel=W[6];
+        haveW = 1;
+    } else {
+        Say("!! Gestalt('Si3W') absent or implausible -- no transport split available.");
+    }
+
+    if (haveH) {
+        Str255 L;
+        Say("--- driver identity ---");
+        Say1("  driver version (SIL_DRIVER_VERNUM) = ", H->ver);
+        L[0]=0; PCat(L,"  health block @ 0x"); PCatHex(L,(unsigned long)hAddr,8); Out(L);
+        Say("");
+        Say("--- THE HEADLINE: WHAT SIZE DOES THE FILE MANAGER ACTUALLY ASK FOR? ---");
+        Say1("  ioOps    (successful requests) = ", H->ioOps);
+        Say1("  ioBlocks (512-byte blocks moved, successful ops only) = ", H->ioBlocks);
+        if (H->ioOps > 0) {
+            UInt32 avg = H->ioBlocks / H->ioOps;
+            L[0]=0; PCat(L,"  ==> AVERAGE REQUEST = "); PCatDec(L,(long)avg);
+            PCat(L," blocks ("); PCatDec(L,(long)(avg/2)); PCat(L," KB)"); Out(L);
+            L[0]=0; PCat(L,"      the DMA request gate in this build admits <= ");
+            PCatDec(L,(long)kGateAsBuilt); PCat(L," blocks"); Out(L);
+            if (avg > kGateAsBuilt)
+                Say("      *** THE AVERAGE REQUEST EXCEEDS THE GATE -- bulk I/O is PRIMARY PIO ***");
+            else
+                Say("      (average is inside the gate, so the gate alone does not explain slow bulk I/O)");
+        } else Say("  (no successful ops recorded -- nothing has read this volume yet)");
+        Say("");
+        Say("--- the LAST request, in full ---");
+        Say1("  lastNblk (blocks) = ", H->lastNblk);
+        Say1("  lastLba           = ", H->lastLba);
+        Say1("  lastWasWrite      = ", H->lastWasWrite);
+        Say1("  lastUsec          = ", H->lastUsec);
+        if (H->lastUsec > 0 && H->lastNblk > 0) {
+            /* KB/s from blocks and microseconds. The obvious fold, blocks*500000/usec, overflows
+             * UInt32 at ~8590 blocks (4 MB) -- and we do not yet know how big the Finder's requests
+             * are, which is the entire point of this app, so the arithmetic must not assume they are
+             * small. Divide FIRST: KB = blocks/2, ms = usec/1000, KB/s = KB*1000/ms. That overflows
+             * only past 4 GB in one request. Sub-millisecond ops fall back to reporting usec alone
+             * rather than dividing by a zeroed ms. */
+            UInt32 kb = H->lastNblk / 2UL;
+            if (H->lastUsec >= 1000UL) {
+                L[0]=0; PCat(L,"  ==> that request ran at ");
+                PCatDec(L,(long)((kb * 1000UL) / (H->lastUsec / 1000UL)));
+                PCat(L," KB/s"); Out(L);
+            } else {
+                L[0]=0; PCat(L,"  ==> "); PCatDec(L,(long)kb);
+                PCat(L," KB in under 1 ms (too short to rate meaningfully)"); Out(L);
+            }
+        }
+        Say("");
+        Say("--- is DMA being ATTEMPTED and FAILING? ---");
+        Say1("  pioFallbacks (a DMA chunk gave up and PIO served it) = ", H->pioFallbacks);
+        Say1("  dmaShorts    (the engine delivered fewer bytes than the PRD) = ", H->dmaShorts);
+        Say1("  wedgeResets  = ", H->wedgeResets);
+        Say1("  tfRefused    = ", H->tfRefused);
+        Say1("  consecFail   = ", H->consecFail);
+        Say("");
+        Say("--- live configuration (what the driver is ACTUALLY set to right now) ---");
+        Say1("  usePio (1 = master PIO override on) = ", H->usePio);
+        Say1("  maxSect (the DMA CHUNK cap, in sectors) = ", H->maxSect);
+        Say1("  writeEnabled = ", H->writeEnabled);
+        Say("");
+        Say("--- execution level (does the Finder's async I/O arrive below task level?) ---");
+        Say1("  execLevel (last) = ", H->execLevel);
+        Say1("  execLevelMax     = ", H->execLevelMax);
+        Say1("  nonTaskOps       = ", H->nonTaskOps);
+        Say1("  intTooBig (refused: too big for hw-interrupt level) = ", H->intTooBig);
+        Say1("  deferQueued      = ", H->deferQueued);
+        Say1("  deferBusyDrops   = ", H->deferBusyDrops);
+        Say("");
+        Say("--- shape of the traffic / anything refused ---");
+        Say1("  subBlockReqs  = ", H->subBlockReqs);
+        Say1("  unalignedReqs = ", H->unalignedReqs);
+        Say1("  inIoMax (>1 proves concurrent entry) = ", H->inIoMax);
+        Say1("  reentryRefused = ", H->reentryRefused);
+        Say1("  rejCount  = ", H->rejCount);
+        Say1("  rejReason = ", H->rejReason);
+        Say("    (1 no-drive 2 media-absent 3 re-entry 4 int-too-big 5 sub-block 6 wr-prot");
+        Say("     7 unaligned-wr 8 breaker 9 link-down 10 the transfer itself failed)");
+        Say("");
+    }
+
+    if (haveW) {
+        Str255 L;
+        Say("--- TRANSPORT SPLIT ('Si3W') -- which path served each request ---");
+        Say1("  reads  via DMA = ", dmaRd);
+        Say1("  reads  via PIO = ", pioRd);
+        Say1("  writes via DMA = ", dmaWr);
+        Say1("  writes via PIO = ", pioWr);
+        Say1("  pioByLevel (forced to PIO purely by the execution-level rule) = ", byLevel);
+        Say1("  wedgeResets = ", wedges);
+        Say1("  dmaShorts   = ", shorts);
+        if (dmaRd + pioRd > 0) {
+            L[0]=0; PCat(L,"  ==> "); PCatDec(L,(long)((dmaRd * 100UL) / (dmaRd + pioRd)));
+            PCat(L,"% of READ requests took DMA"); Out(L);
+        }
+        Say("");
+    }
+
+    /* ---- THE VERDICT. Stated as a decision procedure so the run cannot come back ambiguous. ---- */
+    Say("=== VERDICT ===");
+    if (!haveH && !haveW) {
+        Say("  NO DATA. The driver is not publishing its counters -- see the 'Si3H' note above.");
+    } else if (haveH && H->ioOps == 0) {
+        Say("  NO PRODUCTION I/O YET. Copy a large file OFF the eSATA disk, then run this again.");
+    } else {
+        UInt32 avg = (haveH && H->ioOps) ? (H->ioBlocks / H->ioOps) : 0;
+        int gateBound   = (avg > kGateAsBuilt);
+        int truncating  = (haveH && H->dmaShorts > 3);
+        int levelBound  = (haveW && byLevel > 8);
+        int mostlyPio   = (haveW && (dmaRd + pioRd) > 32 && pioRd > dmaRd);
+
+        if (gateBound) {
+            Say("  (A) THE REQUEST-SIZE GATE IS THE BOTTLENECK.");
+            Say("      The File Manager asks for more blocks per request than the gate admits, so bulk");
+            Say("      reads never even attempt DMA -- they take PIO as the PRIMARY path. The chunk loop");
+            Say("      in disk_rw already splits any request into cap-sized ATA commands, so the gate is");
+            Say("      not protecting anything the loop does not already handle.");
+            Say("      NEXT: raise kSilDmaMaxReq well above the observed average request size.");
+        }
+        if (truncating) {
+            Say("  (B) DMA IS BEING ATTEMPTED AND TRUNCATING.");
+            Say("      dmaShorts is climbing, so the engine is short-transferring on real traffic and");
+            Say("      the PIO fallback is absorbing it -- correct, but at PIO speed. This is a TUNING");
+            Say("      problem (chunk cap / PCI latency / FIFO threshold), not a gate problem.");
+            Say("      NEXT: the unmapped-read regime differs from the mapped one v149 measured.");
+        }
+        if (levelBound) {
+            Say("  (C) THE EXECUTION-LEVEL RULE IS FIRING.");
+            Say("      Requests are arriving below task level and being forced to PIO by the level test.");
+        }
+        if (mostlyPio && !gateBound && !truncating && !levelBound) {
+            Say("  (D) MOSTLY PIO, BUT NOT FOR ANY OF THE THREE KNOWN REASONS.");
+            Say("      pioRd exceeds dmaRd while the average request fits the gate, dmaShorts is quiet");
+            Say("      and the level rule is not firing. Something else in the gate is selecting PIO --");
+            Say("      read gPioThisReq's terms against these numbers one at a time.");
+        }
+        if (!gateBound && !truncating && !levelBound && !mostlyPio) {
+            Say("  (E) DMA IS WINNING THE REQUESTS AND NOT FAILING.");
+            Say("      Most reads took DMA, nothing truncated, the level rule is quiet. If throughput is");
+            Say("      still poor then the cost is PER-COMMAND overhead, not transport selection:");
+            Say("      at a 24-sector chunk a large request is many back-to-back ATA commands, and the");
+            Say("      fix is a bigger chunk (PRD permitting) or fewer round trips -- not the gate.");
+        }
+    }
+    Say("");
+    Say("Log written to 'SiI3512 Census Log' in the System Folder.");
+    Say("=== end ===");
+
+    /* paint, then wait for a click or key */
+    if(win){ y=14; for(i=0;i<gN;i++){ MoveTo(6,y); DrawString(gLines[i]); y+=10; if(y>690) break; } }
+    for(;;){ if(WaitNextEvent(everyEvent,&evt,10,NULL)){
+        if(evt.what==mouseDown||evt.what==keyDown) break;
+        if(evt.what==updateEvt&&win){ BeginUpdate(win); y=14;
+            for(i=0;i<gN;i++){ MoveTo(6,y); DrawString(gLines[i]); y+=10; if(y>690) break; }
+            EndUpdate(win); } } }
+    if(gLogRef){ FSClose(gLogRef); FlushVol(NULL,gLogVol); }
+    return 0;
+}
