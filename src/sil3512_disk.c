@@ -565,7 +565,11 @@ void sil_disk_shutdown(void)
      * ⇒ TO READ THEM: mount, do the work, then EJECT the disk. The counters land in the log. */
     if (f) {
         Str255 L;
-        gLogQuiet = 0;                     /* legal at close; re-quieted below */
+        /* ★ v153 verification pass: DO NOT clear gLogQuiet here. The census below writes with
+         * FSWrite directly on `f`, so clearing it buys nothing -- and it would open a window in which
+         * any OTHER DWriteRaw-reachable path could fire during close. The whole reason the v152 logger
+         * was a latent hang is that gLogQuiet is a safety gate; re-opening it to write four lines I can
+         * write without it would be the same mistake wearing a different hat. */
         L[0]=0; PApp(L,"=== v153 PRODUCTION CENSUS (at close) ===");
         { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
         L[0]=0; PApp(L,"  task level   : DMA="); PAppN(L,(long)gLvl0Dma);
