@@ -91,6 +91,11 @@ message(STATUS "SiI3512: SIL_DMA_PRD32 = ${SIL_DMA_PRD32}")
 set(SIL_DMA_CURVE 0 CACHE STRING "1 = single-command size curve, both regimes")
 add_compile_definitions(SIL_DMA_CURVE=${SIL_DMA_CURVE})
 message(STATUS "SiI3512: SIL_DMA_CURVE = ${SIL_DMA_CURVE}")
+
+# v158: DMA-only throughput (oracle outside the timed window), fallback armed.
+set(SIL_DMA_THRU 0 CACHE STRING "1 = honest throughput: M1/M2/M3 mapped + U unmapped cost")
+add_compile_definitions(SIL_DMA_THRU=${SIL_DMA_THRU})
+message(STATUS "SiI3512: SIL_DMA_THRU = ${SIL_DMA_THRU}")
 message(STATUS "SiI3512: SIL_DMA_MAPTEST = ${SIL_DMA_MAPTEST}")
 message(STATUS "SiI3512: SIL_DMA_BISECT = ${SIL_DMA_BISECT}")
 message(STATUS "SiI3512: SIL_DMA_RELY = ${SIL_DMA_RELY}")

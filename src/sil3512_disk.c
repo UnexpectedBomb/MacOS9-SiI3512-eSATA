@@ -271,6 +271,10 @@ static void DLogOpen(void)
 #ifndef SIL_DMA_CURVE
 #define SIL_DMA_CURVE 0
 #endif
+/* v158: DMA-only throughput, oracle outside the timed window, fallback armed (production shape). */
+#ifndef SIL_DMA_THRU
+#define SIL_DMA_THRU 0
+#endif
 
 /* ★★★★★ v140 -- TUNE THE DATAFLOW AT A FAILING ADDRESS, WHICH IS THE ONE PLACE v96 NEVER LOOKED.
  * THE REMAIN COUNTER SETTLED THE MECHANISM. v139's autopsy, printing values the driver had captured
@@ -2788,6 +2792,113 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 D1S("  (curve done; v155 shipping config restored -- cap 24, latency 128, PRD 16-bit)");
             }
 #endif /* SIL_DMA_CURVE */
+
+#if SIL_DMA_THRU
+            /* ---- v158: HONEST THROUGHPUT -- THE ORACLE LEAVES THE TIMED WINDOW. -----------------
+             * v157's cells put the PIO byte-compare INSIDE the timing: three ~1.9 MB/s oracle reads
+             * per 10-read cell dominated every elapsed time, so every KB/s this project has printed
+             * from v149/v156/v157 was mostly ORACLE, not DMA. (sz=24 mapped: 20 ms elapsed, ~19 ms of
+             * it oracle PIO -- the ten DMA commands took ~1 ms.) Time the mechanism, not the oracle.
+             * WHAT THIS MEASURES (all fallback-ARMED = production shape, task level, 31-bit PRD):
+             *   M1  32 x 128-blk requests, maxSect=128 -> single 64 KB commands   (4 MB mapped)
+             *   M2  32 x 128-blk requests, maxSect=24  -> 6-chunk trains          (4 MB mapped)
+             *   M3  32 x  96-blk requests, maxSect=96  -> single 48 KB commands   (3 MB mapped)
+             *   U   6  x 128-blk requests, maxSect=128, UNMAPPED -> the per-event COST of the
+             *       fallback in production shape (mean + worst el, fallbacks counted)
+             * Oracle: AFTER each M phase, OUTSIDE timing, re-read first+last request PIO + memcmp.
+             * DECIDES: single commands vs chunk trains for bulk mapped reads, and whether the
+             * unmapped fallback cost is livable (vs plain PIO ~34 ms per 64 KB).
+             * BOUNDS (hand-counted): clean M phases ~0.2-1 s each; all-fallback M worst ~6.4 s each;
+             * U worst 6 x 3.05 s = 18.3 s; realistic total ~5-15 s, pathological capped by a 35 s
+             * hard abort checked in every request loop. v155 posture restored on EVERY exit. */
+            {
+                extern int gSilPrd32;
+                const UInt32 kAbortUs = 35000000UL;
+                UInt32 cap4 = gSil.port[p].nSectors;
+                UInt32 tStart = sil_usec_now();
+                int aborted = 0, ph;
+                Ptr ref = NewPtrSysClear(128UL * 512UL);
+                Ptr got = NewPtrSysClear(128UL * 512UL);
+                D1S("--- v158 THRU: DMA-only timing, oracle outside the window, fallback armed ---");
+                if (!ref || !got) D1S("  (alloc failed -- skipped)");
+                else if (cap4 < 1000000UL) D1S("  (capacity implausible -- skipped)");
+                else {
+                    /* phase table: {request blocks, maxSect, request count, unmapped?} */
+                    static const struct { UInt32 req, cap, n, unm; const char *tag; } PH[4] = {
+                        { 128UL, 128UL, 32UL, 0, "M1 single-64KB " },
+                        { 128UL,  24UL, 32UL, 0, "M2 chunk-train " },
+                        {  96UL,  96UL, 32UL, 0, "M3 single-48KB " },
+                        { 128UL, 128UL,  6UL, 1, "U  unmapped-cost" } };
+                    (void)sil_pci_set_latency(kSilDmaLatency);
+                    gSilFifoCfg = 0x0202UL; sil_program_port_cfg(&gSil, p);
+                    gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0;   /* PRODUCTION SHAPE */
+                    gSilPrd32 = 1;
+                    for (ph = 0; ph < 4 && !aborted; ph++) {
+                        UInt32 base = PH[ph].unm ? (cap4 / 2UL) : 4460608UL;
+                        UInt32 k, okN = 0, badN = 0, mism = 0;
+                        UInt32 fb0 = gSil.pioFallbacks, w0 = gSil.wedgeResets, s0 = gSil.dmaShorts;
+                        UInt32 sumUs = 0, maxUs = 0;
+                        if (base + PH[ph].n * PH[ph].req > cap4) continue;
+                        gSilMaxSect = PH[ph].cap;
+                        for (k = 0; k < PH[ph].n; k++) {
+                            UInt32 t0, el1;
+                            if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
+                            t0 = sil_usec_now();
+                            if (disk_rw(p, base + k * PH[ph].req, PH[ph].req, (UInt8 *)got, 0)) okN++;
+                            else badN++;
+                            el1 = (UInt32)(sil_usec_now() - t0);
+                            sumUs += el1; if (el1 > maxUs) maxUs = el1;
+                        }
+                        /* oracle AFTER the clock stops: first and last request, PIO, full compare */
+                        if (okN && !PH[ph].unm) {
+                            UInt32 lasts[2]; int oi;
+                            lasts[0] = base; lasts[1] = base + (PH[ph].n - 1UL) * PH[ph].req;
+                            for (oi = 0; oi < 2; oi++) {
+                                UInt32 i3; int prdSave = gSilPrd32;
+                                gSilPrd32 = 0; gSilUsePio = 1;
+                                if (disk_rw(p, lasts[oi], PH[ph].req, (UInt8 *)ref, 0)) {
+                                    /* got holds only the LAST request's data; compare that one */
+                                    if (oi == 1) {
+                                        for (i3 = 0; i3 < PH[ph].req * 512UL; i3++)
+                                            if (((UInt8 *)got)[i3] != ((UInt8 *)ref)[i3]) { mism++; break; }
+                                    }
+                                }
+                                gSilUsePio = 0; gSilPrd32 = prdSave;
+                            }
+                        }
+                        { Str255 L; UInt32 ms = sumUs / 1000UL;
+                          UInt32 kb = (okN + badN) ? ((okN + badN) * PH[ph].req) / 2UL : 0;
+                          L[0]=0; PApp(L,"  "); PApp(L, PH[ph].tag);
+                          PApp(L," ok="); PAppN(L,(long)okN); PApp(L,"/"); PAppN(L,(long)PH[ph].n);
+                          PApp(L,"  fb+"); PAppN(L,(long)(gSil.pioFallbacks - fb0));
+                          PApp(L,"  wedge+"); PAppN(L,(long)(gSil.wedgeResets - w0));
+                          PApp(L,"  short+"); PAppN(L,(long)(gSil.dmaShorts - s0));
+                          PApp(L,"  mism="); PAppN(L,(long)mism);
+                          if (ms) { PApp(L,"  "); PAppN(L,(long)((kb * 1000UL) / ms)); PApp(L," KB/s"); }
+                          PApp(L,"  worst-op="); PAppN(L,(long)(maxUs / 1000UL)); PApp(L," ms");
+                          DWriteRaw(L); }
+                        /* clean slate between phases so one phase's latches never shape the next */
+                        gDmaBroken = 0; gSil.dmaShorts = 0;
+                        if (badN && !gSilIntLevel) { (void)sil_port_linkup(&gSil, p); }
+                        sil_program_port_cfg(&gSil, p);
+                    }
+                    D1S("  READ IT AS: M1 vs M2 KB/s picks single commands or chunk trains for bulk;");
+                    D1S("    U's KB/s + worst-op is the production price of an unmapped stretch");
+                    D1S("    (plain PIO serves 64 KB in ~34 ms -- U must not be far above that).");
+                    if (aborted) D1S("  *** 35 s ABORT -- partial result above; config restored ***");
+                }
+                if (got) DisposePtr(got);
+                if (ref) DisposePtr(ref);
+                gSilPrd32 = 0;
+                gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0;
+                gSil.dmaShorts = 0; gSil.wedgeResets = 0; gSil.pioFallbacks = 0;
+                gSilMaxSect = kSilDmaChunk;
+                (void)sil_pci_set_latency(kSilDmaLatency);
+                if (!gSilIntLevel) { (void)sil_port_linkup(&gSil, p); }
+                sil_program_port_cfg(&gSil, p);
+                D1S("  (thru done; v155 shipping posture back -- cap 24, latency 128, PRD 16-bit)");
+            }
+#endif /* SIL_DMA_THRU */
 
 #if SIL_DMA_MAPTEST
             /* ---- v138: address-vs-mapping, then bisect, then reproducibility ---- */
