@@ -44,7 +44,7 @@
 #include <Devices.h>
 
 #define kFontIDMonaco 4
-#define SIL_CENSUS_VER "c1"
+#define SIL_CENSUS_VER "c2"
 
 /* ★ MIRROR OF THE DRIVER'S HEALTH BLOCK -- sil3512_disk.c, the SilHealth typedef.
  * ⚠ KEEP IN SYNC, FIELD FOR FIELD. This is a raw cast over driver memory: one inserted field and
@@ -239,7 +239,11 @@ int main(void)
         Say1("  reads  via PIO = ", pioRd);
         Say1("  writes via DMA = ", dmaWr);
         Say1("  writes via PIO = ", pioWr);
-        Say1("  pioByLevel (forced to PIO purely by the execution-level rule) = ", byLevel);
+        /* ⚠ c2: this counter is `gPioThisReq && gSilIntLevel != 0` in the driver -- PIO chosen BELOW
+         * TASK LEVEL for ANY reason, the size gate included. It is NOT "forced purely by the level
+         * rule"; the first census run mislabeled it that way and verdict (C) overstated the level rule
+         * on a copy whose bulk requests were gate-blocked anyway. */
+        Say1("  pioBelowTask (PIO chosen below task level, ANY reason incl. the size gate) = ", byLevel);
         Say1("  wedgeResets = ", wedges);
         Say1("  dmaShorts   = ", shorts);
         if (dmaRd + pioRd > 0) {
@@ -278,8 +282,10 @@ int main(void)
             Say("      NEXT: the unmapped-read regime differs from the mapped one v149 measured.");
         }
         if (levelBound) {
-            Say("  (C) THE EXECUTION-LEVEL RULE IS FIRING.");
-            Say("      Requests are arriving below task level and being forced to PIO by the level test.");
+            Say("  (C) MANY REQUESTS GO PIO BELOW TASK LEVEL.");
+            Say("      This counter includes gate-blocked bulk requests that happen to arrive async, so");
+            Say("      on its own it does NOT isolate the level rule. It isolates the level rule only");
+            Say("      when the average request FITS the gate and this still climbs.");
         }
         if (mostlyPio && !gateBound && !truncating && !levelBound) {
             Say("  (D) MOSTLY PIO, BUT NOT FOR ANY OF THE THREE KNOWN REASONS.");

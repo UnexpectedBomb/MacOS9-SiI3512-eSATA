@@ -1069,7 +1069,37 @@ int gSilUsePio     = 0;   /* v129: DMA is the default, bounded by the gate below
  * ⚠ This is still an inference until measured, which is why v152 logs the transport AND the level of
  * the first production operations. If they come back "via PIO intLevel=2" the fix did not take; if
  * "via DMA intLevel=2" it did. No more guessing from throughput. */
-#define kSilDmaAllowDeferred 1  /* v152: DMA at gSilIntLevel 0 and 2; never at 1 */
+/* ★★★★★ v154 -- REVERTED TO 0. THE v152 INFERENCE WAS WRONG, AND IT COST THE USER A FAILED COPY AND
+ * A "THERE IS A PROBLEM WITH THE DISK" ALERT.
+ * "If polled PIO is safe there, a polled DMA with the same completion discipline is too" -- the
+ * completion discipline IS the same, but the FAILURE discipline is not, and that is the half I did
+ * not audit. A PIO failure needs no COMRESET; a DMA short does. And BOTH wedge-recovery sites in
+ * sil3512_ata.c gate their COMRESET + wait_ready on `!gSilIntLevel` -- the v119 comment right below
+ * the level classification says so in as many words: "Both levels keep the recovery paths blocked --
+ * Delay() is illegal at deferred-task time too." So v152 sent DMA into a context where its one
+ * recovery path is structurally skipped. CLAUDE.md's rule -- re-run the reachability audit after
+ * moving ANY work between execution levels -- names exactly this, and I did not re-run it.
+ * WHAT HAPPENED (v153b, census-proven, every counter accounted for): a copy's small async reads ran
+ * DMA at level 2; one of 338 shorted (the known rare FIFO overrun); the handler stopped the engines,
+ * SKIPPED recovery, and returned -- leaving the device in aborted-command state: READY with ERR
+ * latched, instantly aborting every subsequent command. The next 4 ops (including the desktop-DB
+ * writes at the copy's tail) passed the entry poll and died in 13 us each -- rejReason=10,
+ * consecFail=3, wedgeResets STILL 1, which is what proves the entry polls passed and no further
+ * recovery was even attempted. The Finder saw the errors and flagged the volume.
+ * Why the short is PROVEN to have been at level 2: the fast-ERR cascade requires SKIPPED recovery;
+ * recovery skips only below task level; and DMA never runs at level 1. At level 0 the v136/v137
+ * recovery would have cleared it and the fallback would have absorbed the chunk invisibly -- as it
+ * did in every copy v133-v151.
+ * Why v152 itself survived: shorts run ~1 in ~340 small reads. It rolled the same dice and won --
+ * the v145 "20/20 CLEAN was luck" lesson, again.
+ * ⇒ THE COST OF THIS REVERT IS ZERO TODAY: bulk requests average 783 blocks (census), which exceeds
+ * the 128-block gate, so bulk I/O was PIO regardless -- deferred DMA was buying microseconds on
+ * metadata while carrying this bomb.
+ * ⇒ DO NOT SET THIS BACK TO 1 until the wedge-recovery sites in sil3512_ata.c are legal at level 2
+ * (Microseconds-based waits, bounded for a deferred task, or a queued task-level recovery) AND a run
+ * has measured a forced short at level 2 recovering cleanly. Until then, an unmeasured context gets
+ * the proven transport, by construction. [[feedback_no_partial_fixes_that_reproduce_the_symptom]] */
+#define kSilDmaAllowDeferred 0  /* v154: DMA at task level ONLY (v152's 1 = the failed-copy bomb) */
 /* Per-request decision, computed once at the top of disk_rw. The driver is synchronous -- one command
  * at a time, the invariant the shared staging buffer already relies on -- so a single static is safe
  * here, and it keeps the gate in ONE place instead of scattered size tests. */
@@ -1888,7 +1918,13 @@ OSStatus sil_disk_scan_and_add(short refNum)
           L[0]=0; PApp(L,"RERR_ON_DMA_ACT quirk port "); PAppN(L,(long)q);
           PApp(L,": sfis_cfg before=0x"); PAppHex(L, gSil.sfisBefore[q]);
           PApp(L,"  after=0x"); PAppHex(L, gSil.sfisAfter[q]);
-          PApp(L, ((gSil.sfisAfter[q] & 0x3UL) == 0UL) ? "  IN FORCE" : "  !! NOT APPLIED");
+          /* ★ v154: say what the WRITE did, not just the end state. v153b printed "IN FORCE" when
+           * before==after==...54 -- bits already clear, write a no-op, hypothesis dead -- and the label
+           * claimed a fix had landed. The self-misdescribing-log rule again (v125b banner, v150 gate). */
+          PApp(L, ((gSil.sfisBefore[q] & 0x3UL) == 0UL)
+                    ? "  ALREADY CLEAR (write was a no-op; errata was never the problem)"
+                    : (((gSil.sfisAfter[q] & 0x3UL) == 0UL) ? "  CLEARED by this write"
+                                                            : "  !! NOT APPLIED"));
           DWriteRaw(L);
       } }
     { Str255 L; L[0]=0; PApp(L,"*** shipping config: chunk cap=");
