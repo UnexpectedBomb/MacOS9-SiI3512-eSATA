@@ -114,7 +114,7 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v159l2r"
+#define SIL_DRIVER_VER    "v159b"
 /* ★★★ v110 -- A NUMERIC VERSION THAT THE HEALTH BLOCK ACTUALLY REPORTS. gHealth.ver was hard-coded to
  * the literal 104 in v104 and never bumped, so a v109 driver still reported 104 -- and when a MacsBug
  * dump of the health block arrived, I COULD NOT TELL WHICH BUILD HAD PRODUCED IT. The struct had grown

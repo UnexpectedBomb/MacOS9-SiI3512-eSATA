@@ -3872,7 +3872,7 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * A zero-length request is legitimate and still returns noErr; a NON-zero one never can. */
     if (nblk == 0) {
         pb->ioParam.ioActCount = 0;
-        gInIo--;
+        gInIo--; gSilIntLevel = 0;                         /* v159b: op-scoped, see the epilogue note */
         if (pb->ioParam.ioReqCount == 0) return noErr;     /* a genuine no-op */
         gSubBlockReqs++;                                   /* counted in the health block */
         REJOP(SIL_REJ_SUBBLOCK);
@@ -3911,7 +3911,7 @@ static OSStatus disk_io(void *pbv, int isWrite)
           iolog(lba, (short)(700 + gIoStage), IOLOG_DETAIL(nblk, ok,
                 pb->ioParam.ioPosMode & kUseWidePositioning, isWrite), gIoUsec);
           pb->ioParam.ioActCount = (ok > 0) ? (long)reqBytes : 0;
-          gInIo--;
+          gInIo--; gSilIntLevel = 0;         /* v159b: op-scoped, see the epilogue note */
           if (ok > 0) { gConsecFail = 0; gIoOps++; }
           return (ok > 0) ? noErr : (isWrite ? paramErr : ioErr);
       }
@@ -3979,6 +3979,14 @@ static OSStatus disk_io(void *pbv, int isWrite)
     if (ok <= 0)      DS(isWrite ? "kW< FAIL" : "kR< FAIL");   /* always log failures */
     else if (doLog)   DHex(isWrite ? "kW< OK " : "kR< OK ", (UInt8 *)pb->ioParam.ioBuffer, 16);
     gInIo--;                               /* v85 */
+    /* ★ v159b: the level is OP-SCOPED state -- put it back to 0 on the way out. Before v159 nothing
+     * read gSilIntLevel between ops, so a level-1 inline op leaving it stale was harmless. v159's
+     * level-aware linkup budget reads it from OUTSIDE ops too (rescan Control, remount_recover), and
+     * a stale 1 there would silently cut the link-train budget from 1.7 s to 250 ms. Found by the
+     * pre-boot verification pass, not by a wasted boot. (Rejection early-returns can still leave it
+     * stale; the only consequence is that same 250 ms budget on the next out-of-op linkup, which
+     * covers every link train ever observed -- noted, accepted.) */
+    gSilIntLevel = 0;
     /* v104: refresh the health block every op -- memory stores only, safe at any level. */
     gHealth.inIo = (UInt32)gInIo;          gHealth.inIoMax = (UInt32)gInIoMax;
     gHealth.reentryRefused = gReentryRefused;
