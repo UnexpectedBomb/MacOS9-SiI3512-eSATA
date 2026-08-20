@@ -1017,7 +1017,23 @@ int gSilUsePio     = 0;   /* v129: DMA is the default, bounded by the gate below
  *   - Linux (sata_sil.c, read directly) runs up to 65,535-sector commands on this chip; 128 sits
  *     500x inside the silicon's envelope. Our old caps were OUR bus phenomena, now measured.
  * kSilDmaLatency stays 128 (v142 grid; every clean run since). */
-#define kSilDmaChunk   128UL  /* v160: one staging buffer per command (v157/v158-validated; was 24) */
+/* ★★★★★ v161 -- BACK TO 24. v160's chunk 128 HUNG THE DESKTOP LOAD with the volume present (live
+ * cursor, boot volume icon only, Finder blocked; booted clean with the drive disconnected).
+ * THE MECHANISM, from data already in hand: requests <= 24 blocks issue IDENTICAL commands at either
+ * chunk setting (n = min(request, chunk)), so the change only touched requests ABOVE 24 blocks -- and
+ * on RECENTLY-WRITTEN data the SSD serves those from its cache at LINE RATE, the same delivery speed
+ * as the unmapped zeros, which the v157 curve measured killing 64 KB commands (~100% short) while
+ * 24-block commands survive it. The desktop DB and catalog are the hottest data on the volume and
+ * exactly what the Finder reads at desktop load: v160 turned each such read into a
+ * short+recover+fallback cycle. At chunk 24 the production short rate on real traffic was ~0.3%
+ * (v153b: dmaShorts=1 across a full desktop-load + 522 MB copy session) -- absorbed invisibly.
+ * ⇒ THE TRADE: 128 bought +17% on COLD bulk (85.3 vs 73.1 MB/s, v158 M1 vs M2) and a desktop grind
+ * on HOT data. Bulk copies now ride M2's measured 73.1 MB/s chunk trains. If the +17% is ever wanted
+ * back, the path is an ADAPTIVE chunk (drop to 24 on a short, climb on quiet), not a fixed 128.
+ * (v160's other three changes stay, each on its own proof: deferred DMA [v159b recovAtLvl2],
+ * retired gate [PIO-above was the slower DT residency], PRD32 default [dormant below 64 KB chunks,
+ * identical dwords -- kept for the adaptive future].) */
+#define kSilDmaChunk   24UL   /* v161: the hot-data-safe command size (v160's 128 ground the desktop) */
 #define kSilDmaLatency 128    /* v142-validated: PCI bus-hold that lets the FIFO drain */
 
 /* ★★★★★ v130 -- PER-DIRECTION PROOF FLAGS. THIS EXISTS BECAUSE v129 CORRUPTED A USER'S VOLUME.

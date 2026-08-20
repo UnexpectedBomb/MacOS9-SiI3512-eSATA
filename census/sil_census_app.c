@@ -44,7 +44,7 @@
 #include <Devices.h>
 
 #define kFontIDMonaco 4
-#define SIL_CENSUS_VER "c3"
+#define SIL_CENSUS_VER "c4"
 
 /* ★ MIRROR OF THE DRIVER'S HEALTH BLOCK -- sil3512_disk.c, the SilHealth typedef.
  * ⚠ KEEP IN SYNC, FIELD FOR FIELD. This is a raw cast over driver memory: one inserted field and
@@ -73,7 +73,7 @@ typedef struct {
  * the build that produced it rather than against whatever the source says today */
 /* c3 = the v160 shipping config: gate retired (65535), chunk = one staging buffer. */
 #define kGateAsBuilt   65535UL
-#define kChunkAsBuilt  128UL
+#define kChunkAsBuilt  24UL   /* v161 */
 
 static void PCat(Str255 d, const char *s){ short l=d[0]; while(*s&&l<255)d[++l]=(unsigned char)*s++; d[0]=(unsigned char)l; }
 static void PCatDec(Str255 d, long v){ char t[12]; short n=0; unsigned long u;
