@@ -321,7 +321,7 @@ def main():
     if shipping:
         MEASURE_FLAGS = ["SIL_SELFTEST", "SIL_DMA_MEASURE", "SIL_DMA_SWEEP", "SIL_HIGH_LBA",
                          "SIL_DMA_RELY", "SIL_DMA_BISECT", "SIL_DMA_MAPTEST", "SIL_DMA_TUNE",
-                         "SIL_DMA_SHIP", "SIL_DMA_PRD32"]
+                         "SIL_DMA_SHIP", "SIL_DMA_PRD32", "SIL_DMA_CURVE"]
         compiled_in = []
         for flg in MEASURE_FLAGS:
             # A measurement ROM legitimately carries ITS OWN block -- the one named with --block --
@@ -341,7 +341,17 @@ def main():
                 msgs.append(("warn", "%s region has no long literals to test -- cannot prove it "
                                      "absent from the PEF" % flg))
                 continue
-            if max(rl, key=len) in raw:
+            # ⚠ the probe literal must be UNIQUE to this region. v157's first guard run flagged
+            # SIL_DMA_PRD32 as compiled-in because its longest literal -- the config-restore line --
+            # was shared verbatim with the SIL_DMA_CURVE block that WAS compiled in. A literal that
+            # also appears elsewhere in the source proves nothing about this region.
+            outside = src.replace(region, "")
+            unique = [s for s in rl if s not in outside]
+            if not unique:
+                msgs.append(("warn", "%s region has no literal unique to it -- cannot prove it "
+                                     "absent from the PEF (give its log lines distinct text)" % flg))
+                continue
+            if max(unique, key=len) in raw:
                 compiled_in.append(flg)
         if compiled_in:
             fail(msgs, "SHIPPING PEF CARRIES MEASUREMENT BLOCK(S): %s. A measurement block's exit "

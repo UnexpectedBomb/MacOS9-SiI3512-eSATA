@@ -267,6 +267,10 @@ static void DLogOpen(void)
 #ifndef SIL_DMA_PRD32
 #define SIL_DMA_PRD32 0
 #endif
+/* v157: single-command size ladder x both regimes, 31-bit PRD (the knee + the throughput curve). */
+#ifndef SIL_DMA_CURVE
+#define SIL_DMA_CURVE 0
+#endif
 
 /* ★★★★★ v140 -- TUNE THE DATAFLOW AT A FAILING ADDRESS, WHICH IS THE ONE PLACE v96 NEVER LOOKED.
  * THE REMAIN COUNTER SETTLED THE MECHANISM. v139's autopsy, printing values the driver had captured
@@ -2682,6 +2686,108 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 D1S("  (v155 shipping config restored: DMA<=128 task-level, cap 24, latency 128, PRD 16-bit)");
             }
 #endif /* SIL_DMA_PRD32 */
+
+#if SIL_DMA_CURVE
+            /* ---- v157: THE SINGLE-COMMAND SIZE CURVE, BOTH REGIMES, 31-BIT PRD. ---------------
+             * v156 split the world in two: the 31-bit encoding is PROVEN (mapped 20/20 byte-clean at
+             * 64 KB) and the FIFO/bus-hold wall is REAL (unmapped 0/20 at 64 KB, vs ~3% at 24-sector
+             * chunks). Two numbers decide the shipping shape and neither exists yet:
+             *   1. the LARGEST ALWAYS-CLEAN single command in the UNMAPPED regime -- the knee between
+             *      24 blocks (~3%) and 128 (100%). Shipping past the knee turns DFA-style unmapped
+             *      workloads into fail-then-fallback grinders (the v131/v132 class).
+             *   2. the MAPPED throughput curve vs command size -- v156 measured ONE 128-blk command
+             *      at 6.9 MB/s while v149's 4x24 chunk trains hit 22 MB/s. If chunk trains beat big
+             *      single commands on this silicon, the chunk plan stays primary and PRD32 merely
+             *      removed a false ceiling. Measure, don't theorize.
+             * SHAPE: sizes {24,48,96,128} x {mapped, unmapped}, n=10 per cell, 3-consecutive-fail
+             * early-out, full-buffer PIO byte-compare every 4th ok read. 24 is the anchor cell tying
+             * this run to v149's validated config. gSilPrd32=1 throughout (for 24-blk requests the
+             * two encodings write identical dwords, so the anchor is still comparable).
+             * BOUNDS (hand-counted, worst path): a failing unmapped cell = 3 fails x ~3.05 s = 9.2 s;
+             * if unmapped 48/96/128 ALL fail out = 27.6 s; unmapped-24 ~4 s; four mapped cells ~1 s;
+             * oracles ~1 s. Worst ~34 s inside a 45 s hard abort. v155 posture restored on EVERY exit. */
+            {
+                extern int gSilPrd32;
+                static const UInt32 kSizes[4] = { 24UL, 48UL, 96UL, 128UL };
+                const UInt32 kAbortUs = 45000000UL;
+                UInt32 cap3 = gSil.port[p].nSectors;
+                UInt32 tStart = sil_usec_now();
+                UInt32 regions[2]; int nr = 0, ri, si; int aborted = 0;
+                Ptr ref = NewPtrSysClear(128UL * 512UL);
+                Ptr got = NewPtrSysClear(128UL * 512UL);
+                D1S("--- v157 CURVE: single-command size ladder x both regimes, 31-bit PRD ---");
+                if (!ref || !got) D1S("  (alloc failed -- skipped)");
+                else if (cap3 < 1000000UL) D1S("  (capacity implausible -- skipped)");
+                else {
+                    regions[nr++] = 4460608UL;         /* MAPPED   (v134/v149 anchor)            */
+                    regions[nr++] = cap3 / 2UL;        /* UNMAPPED (the truncation regime)       */
+                    (void)sil_pci_set_latency(kSilDmaLatency);
+                    gSilFifoCfg = 0x0202UL; sil_program_port_cfg(&gSil, p);
+                    gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0;   /* DMA means DMA */
+                    gSilPrd32 = 1;
+                    for (si = 0; si < 4 && !aborted; si++) {
+                        for (ri = 0; ri < nr && !aborted; ri++) {
+                            UInt32 sz = kSizes[si], base = regions[ri];
+                            UInt32 k, okN = 0, badN = 0, mism = 0, consec = 0;
+                            UInt32 w0 = gSil.wedgeResets, s0 = gSil.dmaShorts;
+                            UInt32 t0 = sil_usec_now(), el;
+                            if (base + 10UL * sz > cap3) continue;
+                            gSilMaxSect = sz;          /* one command per request, exactly sz    */
+                            for (k = 0; k < 10UL; k++) {
+                                if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
+                                if (!disk_rw(p, base + k * sz, sz, (UInt8 *)got, 0)) {
+                                    badN++;
+                                    if (++consec >= 3) break;   /* the cell's answer is NO */
+                                    continue;
+                                }
+                                consec = 0; okN++;
+                                if ((k & 3UL) == 0UL) {
+                                    UInt32 i2; int prdSave = gSilPrd32;
+                                    gSilPrd32 = 0; gSilUsePio = 1; gPioNoFallback = 0;
+                                    if (disk_rw(p, base + k * sz, sz, (UInt8 *)ref, 0)) {
+                                        for (i2 = 0; i2 < sz * 512UL; i2++)
+                                            if (((UInt8 *)got)[i2] != ((UInt8 *)ref)[i2]) { mism++; break; }
+                                    }
+                                    gSilUsePio = 0; gPioNoFallback = 1; gSilPrd32 = prdSave;
+                                }
+                            }
+                            el = (UInt32)(sil_usec_now() - t0);
+                            { Str255 L; UInt32 ms = el / 1000UL; L[0]=0;
+                              PApp(L,"  sz="); PAppN(L,(long)sz);
+                              PApp(L, ri ? " UNMAPPED" : " MAPPED  ");
+                              PApp(L," ok="); PAppN(L,(long)okN); PApp(L,"/10  fail="); PAppN(L,(long)badN);
+                              PApp(L,"  mismatch="); PAppN(L,(long)mism);
+                              PApp(L,"  wedges+"); PAppN(L,(long)(gSil.wedgeResets - w0));
+                              PApp(L,"  shorts+"); PAppN(L,(long)(gSil.dmaShorts - s0));
+                              if (ms && okN) { PApp(L,"  ");
+                                  PAppN(L,(long)((okN * sz * 500UL) / ms));   /* blk*0.5KB*1000/ms */
+                                  PApp(L," KB/s"); }
+                              DWriteRaw(L); }
+                            /* a failing cell leaves the engine wedged -- clean up before the next */
+                            if (badN) { gDmaBroken = 0; gSil.dmaShorts = 0;
+                                        if (!gSilIntLevel) { (void)sil_port_linkup(&gSil, p); }
+                                        sil_program_port_cfg(&gSil, p); }
+                        }
+                    }
+                    D1S("  READ IT AS: the largest UNMAPPED size with ok=10/10 = the shipping single-");
+                    D1S("    command ceiling; the MAPPED KB/s column vs v149's 22 MB/s chunk trains");
+                    D1S("    decides whether big commands or chunk trains carry bulk reads.");
+                    if (aborted) D1S("  *** 45 s ABORT -- partial result above; config restored ***");
+                }
+                if (got) DisposePtr(got);
+                if (ref) DisposePtr(ref);
+                /* restore the v155 SHIPPING posture on every exit (current constants, per the v154
+                 * stale-restore lesson) */
+                gSilPrd32 = 0;
+                gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0;
+                gSil.dmaShorts = 0; gSil.wedgeResets = 0; gSil.pioFallbacks = 0;
+                gSilMaxSect = kSilDmaChunk;
+                (void)sil_pci_set_latency(kSilDmaLatency);
+                if (!gSilIntLevel) { (void)sil_port_linkup(&gSil, p); }
+                sil_program_port_cfg(&gSil, p);
+                D1S("  (curve done; v155 shipping config restored -- cap 24, latency 128, PRD 16-bit)");
+            }
+#endif /* SIL_DMA_CURVE */
 
 #if SIL_DMA_MAPTEST
             /* ---- v138: address-vs-mapping, then bisect, then reproducibility ---- */

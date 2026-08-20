@@ -86,6 +86,11 @@ message(STATUS "SiI3512: SIL_DMA_SHIP = ${SIL_DMA_SHIP}")
 set(SIL_DMA_PRD32 0 CACHE STRING "1 = 31-bit PRD length experiment (control + oracle)")
 add_compile_definitions(SIL_DMA_PRD32=${SIL_DMA_PRD32})
 message(STATUS "SiI3512: SIL_DMA_PRD32 = ${SIL_DMA_PRD32}")
+
+# v157: single-command size ladder (24/48/96/128 blk) x mapped/unmapped, 31-bit PRD.
+set(SIL_DMA_CURVE 0 CACHE STRING "1 = single-command size curve, both regimes")
+add_compile_definitions(SIL_DMA_CURVE=${SIL_DMA_CURVE})
+message(STATUS "SiI3512: SIL_DMA_CURVE = ${SIL_DMA_CURVE}")
 message(STATUS "SiI3512: SIL_DMA_MAPTEST = ${SIL_DMA_MAPTEST}")
 message(STATUS "SiI3512: SIL_DMA_BISECT = ${SIL_DMA_BISECT}")
 message(STATUS "SiI3512: SIL_DMA_RELY = ${SIL_DMA_RELY}")
