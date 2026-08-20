@@ -354,7 +354,23 @@ def main():
             # SIL_DMA_PRD32 as compiled-in because its longest literal -- the config-restore line --
             # was shared verbatim with the SIL_DMA_CURVE block that WAS compiled in. A literal that
             # also appears elsewhere in the source proves nothing about this region.
-            outside = src.replace(region, "")
+            # ⚠ v160: remove each region INDIVIDUALLY. enabled_block concatenates multi-region flags
+            # with "\n", and replacing the concatenation removes NOTHING -- so every literal looked
+            # shared, the flag was skipped with a warn, and the "all regions absent" summary silently
+            # overcounted. A skipped test must never read as a pass.
+            outside = src
+            pos2 = 0
+            while True:
+                s2 = outside.find("#if " + flg + "\n", pos2)
+                if s2 < 0:
+                    break
+                e2 = outside.find("#endif /* " + flg + " */", s2)
+                if e2 < 0:
+                    e2 = outside.find("#endif", s2)
+                    if e2 < 0:
+                        e2 = len(outside)
+                outside = outside[:s2] + outside[e2:]
+                pos2 = s2 + 1
             unique = [s for s in rl if s not in outside]
             if not unique:
                 msgs.append(("warn", "%s region has no literal unique to it -- cannot prove it "

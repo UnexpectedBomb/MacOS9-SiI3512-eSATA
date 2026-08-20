@@ -981,7 +981,17 @@ int gSilUsePio     = 0;   /* v129: DMA is the default, bounded by the gate below
  * ⚠ "6 should work because 4 did" is an inference, not a measurement, and that phrasing has cost boots
  * before. IF HARDENING FAILS, DROPPING THIS BACK TO 96 IS THE FIRST THING TO TRY -- stated here so the
  * fallback position is on the record rather than rediscovered. */
-#define kSilDmaMaxReq  128UL  /* v150: the staging buffer's full size = 6 chunks at cap 24 */
+/* ★★★★★ v160 -- THE REQUEST GATE IS RETIRED (65535 = no request-size PIO demotion). Its two
+ * historical reasons are both dead: the v127 "multi-chunk wedges" fear was disproven (v146 2/4-chunk,
+ * v158 M2 6-chunk trains 32/32, M1 32 sequential single commands), and the v129-era "PIO above the
+ * gate keeps the proven transport" inverted once the census showed PIO-above is the SLOWER, LONGER
+ * deferred-task residency: a 482 KB request is ~240 ms of level-2 PIO today vs ~6 ms of DMA at
+ * v158's measured 85.3 MB/s. Every request is now DMA-eligible; pathology is governed where it
+ * actually lives -- per CHUNK, by the direction proof flags, the level rule (never at hw-interrupt),
+ * the armed fallback, and the v159 time-bounded latch. The chunk loop bounds every command at the
+ * staging buffer regardless of request size. Census (v153b/v155 boots): Finder copies average
+ * 783-964 blocks per request; nothing real approaches this bound. */
+#define kSilDmaMaxReq  65535UL /* v160: gate retired -- transport is governed per chunk (was 128) */
 /* ★★★★★ v151 -- THE CHUNK CAP IS NOT THE REQUEST GATE, AND CONFLATING THEM SHIPPED A BROKEN CONFIG.
  * kSilDmaMaxReq is the largest REQUEST admitted to DMA. kSilDmaChunk is the largest SINGLE ATA
  * COMMAND. They are different quantities and only the second one was ever validated.
@@ -995,7 +1005,19 @@ int gSilUsePio     = 0;   /* v129: DMA is the default, bounded by the gate below
  * ⚠ The one genuinely reassuring thing: correctness held through all five tests WHILE the driver was
  * misconfigured into near-total fallback. The fallback absorbed a broken DMA config without a single
  * wrong byte, which is the strongest evidence yet that the mechanism is sound. */
-#define kSilDmaChunk   24UL   /* v149-validated: largest single ATA command that does not truncate */
+/* ★★★★★ v160 -- THE CHUNK IS 128 (one full staging buffer per ATA command). The v149-era 24 was
+ * "the largest single command that does not truncate" measured with the 16-BIT PRD ENCODING and
+ * before latency 128 was standard. With the 31-bit encoding (v156 control-proven: the 64 KB wall was
+ * our length mask, not silicon) and latency 128:
+ *   - MAPPED: 128-blk single commands are 52/52 byte-clean across v157+v158, at 85.3 MB/s measured
+ *     DMA-only incl. the staging memcpy (v158 M1) -- and they BEAT cap-24 chunk trains (73.1).
+ *   - UNMAPPED: hostile at EVERY size (v157: even 24 fails ~30% under noFallback) -- so the chunk
+ *     size does not buy safety there; the armed fallback + v159 latch govern it, measured at 86 ms
+ *     worst per event at task level (v158 U) and 72 ms at level 2 (v159b harness).
+ *   - Linux (sata_sil.c, read directly) runs up to 65,535-sector commands on this chip; 128 sits
+ *     500x inside the silicon's envelope. Our old caps were OUR bus phenomena, now measured.
+ * kSilDmaLatency stays 128 (v142 grid; every clean run since). */
+#define kSilDmaChunk   128UL  /* v160: one staging buffer per command (v157/v158-validated; was 24) */
 #define kSilDmaLatency 128    /* v142-validated: PCI bus-hold that lets the FIFO drain */
 
 /* ★★★★★ v130 -- PER-DIRECTION PROOF FLAGS. THIS EXISTS BECAUSE v129 CORRUPTED A USER'S VOLUME.
@@ -1116,7 +1138,19 @@ int gSilUsePio     = 0;   /* v129: DMA is the default, bounded by the gate below
  * (Microseconds-based waits, bounded for a deferred task, or a queued task-level recovery) AND a run
  * has measured a forced short at level 2 recovering cleanly. Until then, an unmeasured context gets
  * the proven transport, by construction. [[feedback_no_partial_fixes_that_reproduce_the_symptom]] */
-#define kSilDmaAllowDeferred 0  /* v154: DMA at task level ONLY (v152's 1 = the failed-copy bomb) */
+/* ★★★★★ v160 -- BACK TO 1, WITH THE v154 CONTRACT SATISFIED IN FULL. The contract read: "DO NOT SET
+ * THIS BACK TO 1 until the wedge-recovery sites are legal at level 2 AND a run has measured a forced
+ * short at level 2 recovering cleanly." Both halves are now facts, not intentions:
+ *   1. LEGAL: v159 converted the one Delay() in the chain (linkup's 2 ms COMRESET assert) to a spin;
+ *      wait_ready/entry polls were always spins; both recovery sites gate `!= 1` with level-aware
+ *      budgets (250/500 ms at level 2). The scripted reachability audit walked 21 functions from the
+ *      level-2 set: no Delay, no File Manager, no allocators (commit f9a03e3).
+ *   2. MEASURED: the v159b harness forced 64 KB unmapped DMA reads inside a real DeferredTask;
+ *      two genuinely shorted and BOTH recovered AT LEVEL 2 (recovAtLvl2+2, the direct witness),
+ *      both ops served by the fallback, zero errors, worst-op 72 ms -- faster than the 86 ms
+ *      task-level recovery v158 measured.
+ * Level 1 (true hardware interrupt) stays forbidden, forever: spinning there blocks the world. */
+#define kSilDmaAllowDeferred 1  /* v160: DMA at levels 0 and 2 (v159b-proven); never at 1 */
 /* Per-request decision, computed once at the top of disk_rw. The driver is synchronous -- one command
  * at a time, the invariant the shared staging buffer already relies on -- so a single static is safe
  * here, and it keeps the gate in ONE place instead of scattered size tests. */

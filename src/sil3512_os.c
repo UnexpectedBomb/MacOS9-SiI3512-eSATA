@@ -40,9 +40,14 @@ sil_softc gSil;
 #define SIL_PRD_ENTRIES  256
 #define SIL_PRD_EOT      0x80000000UL
 /* v156: PRD length encoding. 0 = the SFF-8038i 16-bit form (len & 0xFFFF; shipped v1-v155);
- * 1 = the SiI Large-Block form Linux uses (full 31-bit byte count). Flipped only by the
- * SIL_DMA_PRD32 experiment until a hardware run proves the 31-bit form. */
-int gSilPrd32 = 0;
+ * 1 = the SiI Large-Block form Linux uses (full 31-bit byte count).
+ * ★★★★★ v160 -- DEFAULT 1, AND WITH kSilDmaChunk=128 THIS IS MANDATORY, NOT PREFERENCE: a 128-block
+ * chunk is exactly 65536 bytes, where the 16-bit form writes a length of ZERO (the v128 0/6 failure,
+ * control-reproduced in v156). Hardware record for the 31-bit form: v156 20/20, v157 40/40, v158
+ * 96/96 mapped byte-clean; unmapped shorts identical in kind to the 16-bit era and governed by the
+ * fallback. For every length < 65536 the two forms write IDENTICAL dwords, so all small-transfer
+ * behavior is bit-for-bit the same as every boot since v1. =0 remains selectable for controls. */
+int gSilPrd32 = 1;
 static struct { UInt8 *base; UInt32 basePhys; } gPRD;
 
 /* Conservative sectors-per-command the PRD table guarantees, assuming the
