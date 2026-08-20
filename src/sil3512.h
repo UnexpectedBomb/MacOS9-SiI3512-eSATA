@@ -114,14 +114,14 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v158thru"
+#define SIL_DRIVER_VER    "v159l2r"
 /* ★★★ v110 -- A NUMERIC VERSION THAT THE HEALTH BLOCK ACTUALLY REPORTS. gHealth.ver was hard-coded to
  * the literal 104 in v104 and never bumped, so a v109 driver still reported 104 -- and when a MacsBug
  * dump of the health block arrived, I COULD NOT TELL WHICH BUILD HAD PRODUCED IT. The struct had grown
  * a csCode tail in v109, so the same bytes were consistent with two different layouts and the run's
  * central question stayed unanswered. ⚠ BUMP BOTH OF THESE TOGETHER. An instrument that cannot
  * identify its own build is only as trustworthy as my memory of what the user installed. */
-#define SIL_DRIVER_VERNUM 158
+#define SIL_DRIVER_VERNUM 159
 typedef struct { UInt32 cfgReg, space, phys, logical; } SilBarInfo;   /* v79 */
 long     sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut);  /* v79: all BARs' pairings */
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
@@ -129,7 +129,8 @@ OSStatus sil_find_node(void *outRegEntryID);  /* find node by vendor/device ID; 
 OSStatus sil_os_open(void);
 OSStatus sil_os_close(void);
 OSStatus sil_os_finalize(void);
-void     sil_delay_ms(UInt32 ms);            /* ⚠ 16.7 ms GRANULARITY (Delay); link-up/reset ONLY */
+void     sil_delay_ms(UInt32 ms);            /* ⚠ 16.7 ms GRANULARITY (Delay); TASK LEVEL ONLY */
+void     sil_spin_ms(UInt32 ms);             /* v159: bounded Microseconds spin; legal at ANY level */
 UInt32   sil_usec_now(void);                 /* v98: wrapping microsecond counter; use DIFFERENCES */
 /* v113: CurrentExecutionLevel(). 0 = kTaskLevel. Anything else means this driver MUST NOT SPIN -- its
  * tf_wait poll has a 600 ms budget, which below task level stops the machine outright (no fault, so no

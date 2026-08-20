@@ -275,6 +275,10 @@ static void DLogOpen(void)
 #ifndef SIL_DMA_THRU
 #define SIL_DMA_THRU 0
 #endif
+/* v159: forced-short-at-level-2 recovery harness + the latch time-bound proof. */
+#ifndef SIL_DMA_L2R
+#define SIL_DMA_L2R 0
+#endif
 
 /* ★★★★★ v140 -- TUNE THE DATAFLOW AT A FAILING ADDRESS, WHICH IS THE ONE PLACE v96 NEVER LOOKED.
  * THE REMAIN COUNTER SETTLED THE MECHANISM. v139's autopsy, printing values the driver had captured
@@ -1132,6 +1136,12 @@ static UInt32 gDmaWrites = 0, gPioWrites = 0;  /* write census -- split out at v
  * CANNOT affect writes -- the isWrite arm of the gate still consults kSilDmaWriteProven alone, because
  * DMA writes have never been measured and v129 corrupted a volume when they were enabled by omission. */
 int gSilTestForceDmaReads = 0;
+/* v159: harness-only override letting the L2R block exercise DMA at deferred level while the
+ * SHIPPING flag (kSilDmaAllowDeferred) stays 0. Same pattern as gSilTestForceDmaReads: a live
+ * global with no live setter is inert in a release build. */
+int gSilTestAllowDeferredDma = 0;
+static UInt32 gDmaShortsRun = 0;    /* v159: the CURRENT run of shorts; reset by any clean DMA chunk */
+static UInt32 gDmaBrokenAtUs = 0;   /* v159: when the latch fired, for the 2 s self-probe */
 static UInt32 gRateGood = 0, gRateTried = 0;   /* v145: per-cap success rate, printed after restore */
 static UInt32 gFailLogged = 0;   /* v132: bounded count of failure lines written */
 static UInt32 gPioByLevel = 0;   /* requests forced to PIO purely by the execution-level rule */
@@ -1243,6 +1253,12 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     UInt32 chunk  = (prdCap < cmdCap) ? prdCap : cmdCap;
     UInt32 bchunk;
     if (!gStageP) { gStageP = sil_stage_buf(); gStageN = sil_stage_bytes() / 512UL; }
+    /* ★ v159: the 2 s self-probe. A latched gDmaBroken now expires: the next request after 2 s
+     * retries DMA with a fresh 3-short budget. During a genuine storm this costs one ~80 ms probe
+     * per 2 s of PIO (~4%); after the storm it restores DMA immediately. See the latch note below. */
+    if (gDmaBroken && (UInt32)(sil_usec_now() - gDmaBrokenAtUs) > 2000000UL) {
+        gDmaBroken = 0; gDmaShortsRun = 0;
+    }
     if (!gStageP) return 0;                       /* v88: no staging buffer, no DMA */
     bchunk = gStageN;
     /* v129: the hybrid gate. Decided per REQUEST, before the chunk loop, because a DMA request that
@@ -1259,7 +1275,11 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
                    /* v152: forbid DMA only at hardware-interrupt level (1). Level 2 is the deferred
                     * task, which runs with interrupts enabled -- the context polled I/O wants. */
                    || (gSilIntLevel == 1UL)
-                   || (!kSilDmaAllowDeferred && gSilIntLevel != 0)) ? 1 : 0;
+                   /* v159: gSilTestAllowDeferredDma lets ONLY the L2R harness open level 2 while the
+                    * shipping flag stays 0 -- the harness must exercise the path before any build
+                    * ships it (the v154 contract). No live setter exists in a release build. */
+                   || ((!kSilDmaAllowDeferred && !gSilTestAllowDeferredDma)
+                       && gSilIntLevel != 0)) ? 1 : 0;
     if (gPioThisReq && gSilIntLevel != 0) gPioByLevel++;   /* how often the level rule fired */
     /* ★★★★★ v138 -- HOW A MEASUREMENT BLOCK ACTUALLY SELECTS DMA, AND WHY THAT IS NOT OBVIOUS.
      * The proof flags above are both 0, so gPioThisReq is 1 for EVERY request and nothing here can ever
@@ -1390,9 +1410,20 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
             if (!isWrite && !gPioNoFallback
                 && sil_ata_read_pio(&gSil, port, lba, (UInt16)n, gStageP)) {
                 gSil.pioFallbacks++;
-                if (gSil.dmaShorts >= 3 && !gDmaBroken) {
-                    gDmaBroken = 1;      /* three strikes: stop attempting DMA reads this session */
-                    D1S("*** DMA reads latched OFF -- serving reads in PIO (slow but correct) ***");
+                /* ★★★★★ v159 -- THE LATCH IS TIME-BOUNDED NOW, AND COUNTS A RUN, NOT A LIFETIME.
+                 * The old test was `gSil.dmaShorts >= 3` -- CUMULATIVE and PERMANENT: three shorts
+                 * anywhere in a session (v157 measured unmapped shorts as an EXPECTED ~30%/command
+                 * event, not a fault) killed DMA until reboot. [[feedback_guards_must_not_latch]]:
+                 * a latching guard that downgrades the device is the prime suspect for its own
+                 * symptom. Now: gDmaShortsRun counts the CURRENT run of shorts (any DMA success
+                 * resets it, end of the chunk loop), and the latch self-clears after 2 s (top of
+                 * disk_rw), costing one ~80 ms probe per 2 s during a storm (~4% over pure PIO)
+                 * and restoring full DMA speed the moment the storm ends. gSil.dmaShorts stays
+                 * cumulative -- it is telemetry, and resetting it corrupted no counter this way. */
+                gDmaShortsRun++;
+                if (gDmaShortsRun >= 3 && !gDmaBroken) {
+                    gDmaBroken = 1; gDmaBrokenAtUs = sil_usec_now();
+                    D1S("*** DMA reads OFF (short run) -- PIO now, self-probe in 2 s ***");
                 }
                 sil_dma_complete(ck, bytes);
                 BlockMoveData(gStageP, buf, (long)bytes);
@@ -1411,6 +1442,7 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
         }
         sil_dma_complete(ck, bytes);
         if (!isWrite) BlockMoveData(gStageP, buf, (long)bytes);      /* staging -> FM buffer */
+        gDmaShortsRun = 0;       /* v159: a clean DMA chunk ends the short run (see the latch note) */
         lba += n; buf += bytes; nblocks -= n;
     }
     gIoStage = 9;                /* v67: completed OK */
@@ -1510,6 +1542,46 @@ OSStatus sil_disk_rescan(short refNum)
     gRescanFound = (UInt32)found; gRescanBound = (UInt32)rebound;
     return (rebound > 0) ? noErr : (OSStatus)offLinErr;
 }
+
+#if SIL_DMA_L2R
+/* ---- v159: THE LEVEL-2 RECOVERY HARNESS. ----------------------------------------------------
+ * The v154 contract: deferred-level DMA stays off "until the recovery sites are legal at level 2
+ * AND a run has measured a forced short at level 2 recovering cleanly". The first half is v159's
+ * spin conversion; this is the second half. A DeferredTask -- installed from kOpen at task level,
+ * drained by the next interrupt -- runs three 128-block DMA reads against the UNMAPPED region,
+ * which v157 measured shorting ~100% at this size. Each short must now: COMRESET + linkup +
+ * wait_ready AT LEVEL 2 (gRecovAtLvl2 counts exactly that), then the armed fallback serves the
+ * chunk and the op SUCCEEDS. Expected: ok=3/3, wedge+3, short+3, recovAtLvl2+3, zero errors.
+ * ⚠ THE DT MUST NOT TOUCH THE FILE MANAGER (the iron rule) -- and during kOpen gLogQuiet is 0, so
+ * disk_rw's own D1S failure lines WOULD reach FSWrite from level 2. The harness therefore sets
+ * gLogQuiet=1 around the DT and restores it before its own task-level logging. Results travel in
+ * statics. The DT's buffer is NewPtrSysClear = system heap, which OS 9's VM never pages, so the
+ * level-2 BlockMoveData into it cannot fault. */
+#include <OSUtils.h>   /* DTInstall / DeferredTask (os.c's defer machinery uses the same) */
+static volatile UInt32 gL2Rdone = 0;
+static UInt32 gL2Rok = 0, gL2Rfails = 0, gL2RsumUs = 0, gL2RmaxUs = 0;
+static int    gL2Rport = 0;
+static Ptr    gL2RbufP = 0;
+static DeferredTask    gL2RDT;
+static DeferredTaskUPP gL2RUPP = 0;
+static pascal void sil_l2r_proc(long dtParam)
+{
+    UInt32 k, base = (UInt32)dtParam;
+    extern UInt32 gSilInDeferred;
+    gSilInDeferred = 1; gSilIntLevel = 2;      /* exactly what the production DT sets */
+    gSilTestAllowDeferredDma = 1;              /* open level 2 for THIS task only */
+    for (k = 0; k < 3UL; k++) {
+        UInt32 t0 = sil_usec_now(), el;
+        if (disk_rw(gL2Rport, base + k * 128UL, 128UL, (UInt8 *)gL2RbufP, 0)) gL2Rok++;
+        else gL2Rfails++;
+        el = (UInt32)(sil_usec_now() - t0);
+        gL2RsumUs += el; if (el > gL2RmaxUs) gL2RmaxUs = el;
+    }
+    gSilTestAllowDeferredDma = 0;
+    gSilIntLevel = 0; gSilInDeferred = 0;
+    gL2Rdone = 1;
+}
+#endif /* SIL_DMA_L2R */
 
 OSStatus sil_disk_scan_and_add(short refNum)
 {
@@ -2899,6 +2971,86 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 D1S("  (thru done; v155 shipping posture back -- cap 24, latency 128, PRD 16-bit)");
             }
 #endif /* SIL_DMA_THRU */
+
+#if SIL_DMA_L2R
+            /* ---- v159: drive the level-2 recovery harness (proc + rationale above scan_and_add).
+             * PHASE 1: forced shorts at level 2 -- recovery must complete THERE (recovAtLvl2 +3).
+             * PHASE 2: the latch time-bound -- phase 1's third short latches gDmaBroken; after a
+             * 2.2 s task-level spin one mapped read must go DMA again (witness: pioFallbacks does
+             * NOT move; a still-latched read would take PIO-primary and increment it).
+             * BOUNDS: DT ops are spin-bounded (linkup 250 ms + ready 500 ms + PIO ~34 ms per short,
+             * ~1 s worst per op x3); the task-level wait times out at 15 s; phase 2 adds 2.2 s + one
+             * op. Worst ~18 s, typical ~6 s. v155 posture restored on every exit. */
+            {
+                extern int gSilPrd32;
+                extern UInt32 gRecovAtLvl2;
+                const UInt32 kAbortUs = 15000000UL;
+                UInt32 cap5 = gSil.port[p].nSectors;
+                UInt32 base = cap5 / 2UL;
+                D1S("--- v159 L2R: forced shorts at DEFERRED level; recovery must run at level 2 ---");
+                gL2RbufP = NewPtrSysClear(128UL * 512UL);
+                if (!gL2RbufP) D1S("  (alloc failed -- skipped)");
+                else if (cap5 < 1000000UL) D1S("  (capacity implausible -- skipped)");
+                else {
+                    UInt32 w0 = gSil.wedgeResets, s0 = gSil.dmaShorts;
+                    UInt32 r0 = gRecovAtLvl2,     f0 = gSil.pioFallbacks;
+                    (void)sil_pci_set_latency(kSilDmaLatency);
+                    gSilFifoCfg = 0x0202UL; sil_program_port_cfg(&gSil, p);
+                    gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0;
+                    gSilPrd32 = 1; gSilMaxSect = 128UL; gL2Rport = p;
+                    if (gL2RUPP == 0) gL2RUPP = NewDeferredTaskUPP(sil_l2r_proc);  /* task level: legal */
+                    gL2Rdone = 0; gL2Rok = 0; gL2Rfails = 0; gL2RsumUs = 0; gL2RmaxUs = 0;
+                    gL2RDT.qLink = 0; gL2RDT.qType = dtQType; gL2RDT.dtFlags = 0;
+                    gL2RDT.dtAddr = gL2RUPP; gL2RDT.dtParam = (long)base; gL2RDT.dtReserved = 0;
+                    gLogQuiet = 1;              /* the DT must not reach FSWrite (iron rule) */
+                    if (DTInstall(&gL2RDT) != noErr) {
+                        gLogQuiet = 0;
+                        D1S("  !! DTInstall failed -- harness skipped");
+                    } else {
+                        UInt32 t0 = sil_usec_now();
+                        while (!gL2Rdone && (UInt32)(sil_usec_now() - t0) <= kAbortUs)
+                            ;                   /* interrupts stay on; the next VBL drains the DT */
+                        gLogQuiet = 0;          /* back at task level: logging legal again */
+                        { Str255 L; L[0]=0;
+                          PApp(L,"  PHASE 1 (level 2): ");
+                          if (!gL2Rdone) PApp(L,"!! DT NEVER FINISHED (15 s) -- ");
+                          PApp(L,"ok="); PAppN(L,(long)gL2Rok); PApp(L,"/3  fail=");
+                          PAppN(L,(long)gL2Rfails);
+                          PApp(L,"  wedge+"); PAppN(L,(long)(gSil.wedgeResets - w0));
+                          PApp(L,"  short+"); PAppN(L,(long)(gSil.dmaShorts - s0));
+                          PApp(L,"  fb+"); PAppN(L,(long)(gSil.pioFallbacks - f0));
+                          PApp(L,"  recovAtLvl2+"); PAppN(L,(long)(gRecovAtLvl2 - r0));
+                          PApp(L,"  worst-op="); PAppN(L,(long)(gL2RmaxUs / 1000UL)); PApp(L," ms");
+                          DWriteRaw(L); }
+                        { Str255 L; L[0]=0;
+                          PApp(L, (gL2Rok == 3UL && (gRecovAtLvl2 - r0) >= 1UL)
+                                    ? "  PHASE 1 VERDICT: recovery COMPLETED at level 2; ops served by fallback"
+                                    : "  PHASE 1 VERDICT: !! NOT PROVEN -- do not enable deferred DMA");
+                          DWriteRaw(L); }
+                        /* ---- PHASE 2: the latch must self-clear and the next read must go DMA. */
+                        { UInt32 fbBefore; int wasBroken = gDmaBroken; Str255 L;
+                          sil_spin_ms(2200);
+                          fbBefore = gSil.pioFallbacks;
+                          (void)disk_rw(p, 4460608UL, 128UL, (UInt8 *)gL2RbufP, 0);
+                          L[0]=0; PApp(L,"  PHASE 2 (latch probe): latched-after-phase1=");
+                          PAppN(L,(long)wasBroken);
+                          PApp(L,"  probe went "); PApp(L, (gSil.pioFallbacks == fbBefore)
+                                                              ? "DMA (fb unchanged)" : "!! PIO (still latched)");
+                          PApp(L,"  broken-now="); PAppN(L,(long)gDmaBroken);
+                          DWriteRaw(L); }
+                    }
+                }
+                if (gL2RbufP) { DisposePtr(gL2RbufP); gL2RbufP = 0; }
+                gSilPrd32 = 0;
+                gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0; gDmaShortsRun = 0;
+                gSil.dmaShorts = 0; gSil.wedgeResets = 0; gSil.pioFallbacks = 0;
+                gSilMaxSect = kSilDmaChunk;
+                (void)sil_pci_set_latency(kSilDmaLatency);
+                if (!gSilIntLevel) { (void)sil_port_linkup(&gSil, p); }
+                sil_program_port_cfg(&gSil, p);
+                D1S("  (l2r done; v155 shipping posture back -- cap 24, latency 128, PRD 16-bit)");
+            }
+#endif /* SIL_DMA_L2R */
 
 #if SIL_DMA_MAPTEST
             /* ---- v138: address-vs-mapping, then bisect, then reproducibility ---- */

@@ -59,14 +59,23 @@ def strip_comments(text):
 
 
 def enabled_block(src, name):
-    """Return the text of the #if <name> ... #endif region, or None."""
-    start = src.find("#if " + name + "\n")
-    if start < 0:
-        return None
-    end = src.find("#endif /* " + name + " */", start)
-    if end < 0:
-        end = src.find("#endif", start)
-    return src[start:end]
+    """Return the CONCATENATED text of every #if <name> ... #endif region, or None.
+    v159 split one feature across two regions (a DeferredTask proc at file scope + the kOpen block
+    that drives it); returning only the first region made the guard demand aborts and restores from
+    a lump of statics and fail a correct build. A flag's code is the UNION of its regions."""
+    out, pos = [], 0
+    while True:
+        start = src.find("#if " + name + "\n", pos)
+        if start < 0:
+            break
+        end = src.find("#endif /* " + name + " */", start)
+        if end < 0:
+            end = src.find("#endif", start)
+            if end < 0:
+                end = len(src)
+        out.append(src[start:end])
+        pos = end + 1
+    return "\n".join(out) if out else None
 
 def main():
     if len(sys.argv) < 3:
@@ -321,7 +330,7 @@ def main():
     if shipping:
         MEASURE_FLAGS = ["SIL_SELFTEST", "SIL_DMA_MEASURE", "SIL_DMA_SWEEP", "SIL_HIGH_LBA",
                          "SIL_DMA_RELY", "SIL_DMA_BISECT", "SIL_DMA_MAPTEST", "SIL_DMA_TUNE",
-                         "SIL_DMA_SHIP", "SIL_DMA_PRD32", "SIL_DMA_CURVE", "SIL_DMA_THRU"]
+                         "SIL_DMA_SHIP", "SIL_DMA_PRD32", "SIL_DMA_CURVE", "SIL_DMA_THRU", "SIL_DMA_L2R"]
         compiled_in = []
         for flg in MEASURE_FLAGS:
             # A measurement ROM legitimately carries ITS OWN block -- the one named with --block --

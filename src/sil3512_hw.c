@@ -46,8 +46,11 @@ int sil_port_linkup(sil_softc *sc, int port)
     ssts = sil_scr_read(sc, port, SIL_SCR_STATUS);
     if ((ssts & SIL_SSTS_DET_MASK) == 0) return 0;
 
+    /* ★ v159: sil_spin_ms, not sil_delay_ms. This 2 ms COMRESET-assert width was the ONLY Delay()
+     * between a DMA short and a recovered port -- the single line that forced both recovery sites in
+     * sil3512_ata.c to be skipped below task level. With a spin, linkup is legal at levels 0 and 2. */
     sil_scr_write(sc, port, SIL_SCR_CONTROL, SIL_SCTL_IPM_NONE | SIL_SCTL_DET_INIT);
-    sil_delay_ms(2);
+    sil_spin_ms(2);
     sil_scr_write(sc, port, SIL_SCR_CONTROL, SIL_SCTL_IPM_NONE | SIL_SCTL_DET_NONE);
 
     /* ⚠ v121 -- THE COMMENT HERE USED TO SAY "~100 ms" AND IT WAS WRONG BY 16.7x. The loop ran 100
@@ -60,14 +63,23 @@ int sil_port_linkup(sil_softc *sc, int port)
      * on the strength of a stale comment would be changing behaviour while claiming to fix a comment.
      * So: same effective duration, now stated honestly and measured on a real clock instead of ticks. */
     (void)tries;
-    { UInt32 t0 = sil_usec_now();
+    /* ★ v159: the train budget is LEVEL-AWARE. At task level, 1.7 s -- the historical budget every
+     * successful link-up ever ran under (see the v121 note above). At deferred level (2), 250 ms:
+     * spinning inside a deferred task starves every OTHER deferred task, so the budget must be small
+     * -- and it can be, because this path at level 2 only ever follows a FIFO-overrun short on a
+     * HEALTHY device: v158's U phase measured detect+recover+PIO at 86 ms worst, so 250 ms is ~10x
+     * the observed need. A device that genuinely needs longer (deep GC stall) fails soft here and
+     * the next task-level op recovers it under the full budget, exactly as before v159. */
+    { extern UInt32 gSilIntLevel;
+      UInt32 budget = (gSilIntLevel != 0UL) ? 250000UL : 1700000UL;
+      UInt32 t0 = sil_usec_now();
       for (;;) {
           ssts = sil_scr_read(sc, port, SIL_SCR_STATUS);
           if ((ssts & SIL_SSTS_DET_MASK) == SIL_SSTS_DET_READY) {
               sil_scr_write(sc, port, SIL_SCR_ERROR, 0xFFFFFFFFUL);  /* clear SError */
               return 1;
           }
-          if ((UInt32)(sil_usec_now() - t0) > 1700000UL) return 0;   /* 1.7 s, as it always really was */
+          if ((UInt32)(sil_usec_now() - t0) > budget) return 0;
       } }
 }
 

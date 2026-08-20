@@ -45,6 +45,8 @@ UInt32 gTfSite = 0;
  * sooner and returns an honest error. Task level keeps the full 600 ms. */
 #define SIL_TF_WAIT_INT_MS  10UL
 UInt32 gSilIntLevel = 0;           /* set per-op by disk_io from CurrentExecutionLevel() */
+UInt32 gRecovAtLvl2 = 0;           /* v159: recoveries COMPLETED at deferred level -- the proof the
+                                    * L2R harness reads; production leaves it as a health telltale */
 /* v115: 0 = task level (600 ms), 1 = hardware interrupt (10 ms -- must not block the VBL),
  * 2 = DEFERRED TASK, where interrupts are ENABLED, so a real transfer is affordable (100 ms). */
 #define SIL_TF_WAIT_DEF_MS  100UL
@@ -310,10 +312,18 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
          * NOT answer IDENTIFY") -- BSY clear AND DRDY set AND not a floating-bus pattern. It existed and
          * was called from exactly one place, the IDENTIFY path. Recovery now uses it too, so a recovery
          * only claims success once the device is genuinely ready, which is also when it has cleared ERR. */
-        if (!gSilIntLevel && sil_port_linkup(sc, port)) {
+        /* ★★★★★ v159: RECOVERY IS NOW LEGAL AT DEFERRED LEVEL (2), not just task level. The only
+         * Delay() in the chain was linkup's 2 ms assert width, now a spin; wait_ready was always a
+         * spin. Level 1 (true hardware interrupt) stays excluded -- spinning there blocks the world.
+         * The v153b failed copy is exactly what the old `!gSilIntLevel` gate produced: a short at
+         * level 2 got NO COMRESET, the device sat ERR-latched, and the copy died. The wait_ready
+         * budget shrinks at level 2 (500 ms vs 2000) for the same starves-other-DTs reason as
+         * linkup's 250 ms; v158 measured the whole recovery at 86 ms worst, so both have margin. */
+        if (gSilIntLevel != 1UL && sil_port_linkup(sc, port)) {
             sc->port[port].present = 1;
-            (void)wait_ready(sc, port, 2000);      /* let the device finish its reset */
+            (void)wait_ready(sc, port, gSilIntLevel ? 500 : 2000);
             gLastRecovStatus = (UInt32)tf_r8(sc, port, SIL_TF_STATUS);   /* v137: witness it */
+            if (gSilIntLevel == 2UL) gRecovAtLvl2++;    /* v159: the harness's direct witness */
         }
         sc->wedgeResets++;
         return 0;
@@ -479,10 +489,13 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
              * than an unrecovered link, and the next task-level request will recover it properly. */
             /* v136: same fix as the entry-poll site above -- wait for the DEVICE, not just the PHY,
              * or the next op trips tf_wait's ERR early-out and reports a phantom failure. */
-            if (!gSilIntLevel && sil_port_linkup(sc, port)) {
+            /* ★ v159: legal at level 2 now (see the long note at the entry-poll site above). This
+             * short/wedge handler is THE site whose skipped recovery produced the v153b failed copy. */
+            if (gSilIntLevel != 1UL && sil_port_linkup(sc, port)) {
                 sc->port[port].present = 1;
-                (void)wait_ready(sc, port, 2000);
+                (void)wait_ready(sc, port, gSilIntLevel ? 500 : 2000);
                 gLastRecovStatus = (UInt32)tf_r8(sc, port, SIL_TF_STATUS);
+                if (gSilIntLevel == 2UL) gRecovAtLvl2++;    /* v159: the harness's direct witness */
             }
             sc->wedgeResets++;
             sc->dmaShorts++;

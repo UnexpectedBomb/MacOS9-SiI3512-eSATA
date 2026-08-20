@@ -176,6 +176,20 @@ UInt32 sil_usec_now(void)
     return t.lo;
 }
 
+/* ★★★★★ v159 -- A LEVEL-AGNOSTIC MILLISECOND WAIT, so the recovery chain stops being task-only.
+ * sil_delay_ms is Delay(): task level ONLY, 16.7 ms granularity. This is a bounded Microseconds
+ * spin: legal at task level, at deferred-task level (interrupts stay enabled around it), and even at
+ * interrupt level if it ever must. It exists because the ONLY Delay() between a DMA short and a
+ * recovered port was sil_port_linkup's 2 ms COMRESET-assert width -- one line that forced the entire
+ * short/wedge recovery to be skipped below task level, which is what turned one FIFO overrun at
+ * level 2 into the v153b failed copy. [[reference_os9_delay_granularity_trap]] */
+void sil_spin_ms(UInt32 ms)
+{
+    UInt32 t0 = sil_usec_now();
+    while ((UInt32)(sil_usec_now() - t0) < ms * 1000UL)
+        ;
+}
+
 void sil_delay_ms(UInt32 ms)
 {
     /* Classic Delay() — 60 Hz ticks, task-level, bulletproof. (DelayForHardware

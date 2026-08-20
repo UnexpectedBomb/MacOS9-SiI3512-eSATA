@@ -96,6 +96,11 @@ message(STATUS "SiI3512: SIL_DMA_CURVE = ${SIL_DMA_CURVE}")
 set(SIL_DMA_THRU 0 CACHE STRING "1 = honest throughput: M1/M2/M3 mapped + U unmapped cost")
 add_compile_definitions(SIL_DMA_THRU=${SIL_DMA_THRU})
 message(STATUS "SiI3512: SIL_DMA_THRU = ${SIL_DMA_THRU}")
+
+# v159: forced shorts at deferred level; recovery must complete AT level 2 (the v154 contract).
+set(SIL_DMA_L2R 0 CACHE STRING "1 = level-2 recovery harness + latch time-bound proof")
+add_compile_definitions(SIL_DMA_L2R=${SIL_DMA_L2R})
+message(STATUS "SiI3512: SIL_DMA_L2R = ${SIL_DMA_L2R}")
 message(STATUS "SiI3512: SIL_DMA_MAPTEST = ${SIL_DMA_MAPTEST}")
 message(STATUS "SiI3512: SIL_DMA_BISECT = ${SIL_DMA_BISECT}")
 message(STATUS "SiI3512: SIL_DMA_RELY = ${SIL_DMA_RELY}")
