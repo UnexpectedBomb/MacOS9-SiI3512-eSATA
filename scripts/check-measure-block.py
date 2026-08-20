@@ -302,6 +302,47 @@ def main():
     else:
         ok(msgs, "all %d log literals present in the built PEF" % len(lits))
 
+    # ---- 8. a SHIPPING PEF must carry NO measurement block at all -----------------------------
+    # v154 (2026-08-19) shipped from build-ship/, whose CMakeCache had SIL_DMA_SHIP=1. That block's
+    # exit path does `gSilUsePio = 1` and `sil_pci_set_latency(16)` -- "restoring the shipping PIO
+    # path", a truth from the v147 era baked into the block -- so the ROM measured DMA at boot and
+    # then ran the ENTIRE session as pure PIO at latency 16. Every check above passed, because each
+    # one inspects the block under test, not the SET of blocks in the binary. The census caught it
+    # (usePio=1, 134 boot DMA reads, 0% production DMA) at the cost of a boot.
+    # The fix is structural: in --shipping mode, take each measurement region's LONGEST source
+    # literal (the same too-specific-to-collide proxy as check 7) and require it ABSENT from the
+    # PEF. A directory name is not a build config; the binary is.
+    if shipping:
+        MEASURE_FLAGS = ["SIL_SELFTEST", "SIL_DMA_MEASURE", "SIL_DMA_SWEEP", "SIL_HIGH_LBA",
+                         "SIL_DMA_RELY", "SIL_DMA_BISECT", "SIL_DMA_MAPTEST", "SIL_DMA_TUNE",
+                         "SIL_DMA_SHIP"]
+        compiled_in = []
+        for flg in MEASURE_FLAGS:
+            region = enabled_block(src, flg)
+            if not region:
+                continue
+            rl = set()
+            for m in re.finditer(r'(?:D1S|PApp)\(\s*(?:L\s*,\s*)?"((?:[^"\\]|\\.){12,})"', region):
+                s = m.group(1)
+                if "%" not in s and "\\" not in s:
+                    rl.add(s)
+            if not rl:
+                msgs.append(("warn", "%s region has no long literals to test -- cannot prove it "
+                                     "absent from the PEF" % flg))
+                continue
+            if max(rl, key=len) in raw:
+                compiled_in.append(flg)
+        if compiled_in:
+            fail(msgs, "SHIPPING PEF CARRIES MEASUREMENT BLOCK(S): %s. A measurement block's exit "
+                       "path restores ITS idea of the shipping config (v147-era = pure PIO, latency "
+                       "16), so a shipping ROM that carries one runs the whole session in the wrong "
+                       "mode after boot. Rebuild from a directory whose CMakeCache has every SIL_* "
+                       "measurement flag at 0 (build/ or build-rel/)." % ", ".join(compiled_in))
+        else:
+            ok(msgs, "no measurement block is compiled into this PEF (all %d regions' longest "
+                     "literals absent) -- the binary, not the build-dir name, says it is a "
+                     "release build" % len(MEASURE_FLAGS))
+
     return report(msgs)
 
 def report(msgs):
