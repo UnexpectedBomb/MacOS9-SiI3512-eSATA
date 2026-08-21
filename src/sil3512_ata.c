@@ -47,6 +47,9 @@ UInt32 gTfSite = 0;
 UInt32 gSilIntLevel = 0;           /* set per-op by disk_io from CurrentExecutionLevel() */
 UInt32 gRecovAtLvl2 = 0;           /* v159: recoveries COMPLETED at deferred level -- the proof the
                                     * L2R harness reads; production leaves it as a health telltale */
+/* v163: measurement-only -- skip the COMRESET when the failure is a SHORT (IRQ asserted = the device
+ * finished; only our engine was starved). Default 0 = every failure resets, exactly as v1-v162. */
+int    gSilShortNoReset = 0;
 /* v115: 0 = task level (600 ms), 1 = hardware interrupt (10 ms -- must not block the VBL),
  * 2 = DEFERRED TASK, where interrupts are ENABLED, so a real transfer is affordable (100 ms). */
 #define SIL_TF_WAIT_DEF_MS  100UL
@@ -491,12 +494,26 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
              * or the next op trips tf_wait's ERR early-out and reports a phantom failure. */
             /* ★ v159: legal at level 2 now (see the long note at the entry-poll site above). This
              * short/wedge handler is THE site whose skipped recovery produced the v153b failed copy. */
-            if (gSilIntLevel != 1UL && sil_port_linkup(sc, port)) {
-                sc->port[port].present = 1;
-                (void)wait_ready(sc, port, gSilIntLevel ? 500 : 2000);
-                gLastRecovStatus = (UInt32)tf_r8(sc, port, SIL_TF_STATUS);
-                if (gSilIntLevel == 2UL) gRecovAtLvl2++;    /* v159: the harness's direct witness */
-            }
+            /* ★★★★★ v163 -- A SHORT IS NOT A STALL, AND CONFLATING THEM COSTS 86 ms EVERY TIME.
+             * The v82 comment above says "the device is stalled mid-command". That is true for a
+             * TIMEOUT (no IRQ ever asserted -- the device really is stuck) and FALSE for a SHORT
+             * (IRQ SET with ACTIVE still set: the device ASSERTED INTRQ, i.e. its command COMPLETED;
+             * only our host engine was left owed data because the FIFO overran). Both take the same
+             * COMRESET today, and the v162 copy census priced it: 3,117 shorts x ~86 ms = 268 s of
+             * pure reset on a 547 MB copy, which is most of why it ran at ~1 MB/s.
+             * gSilShortNoReset (measurement-only, default 0) skips the reset for the SHORT case so a
+             * run can prove the device is usable without it -- with an oracle, because a desynced link
+             * would corrupt data SILENTLY, and this project has that scar (v129).
+             * ⚠ The TIMEOUT case keeps its COMRESET unconditionally; nothing here weakens that. */
+            { int isShort = (st & SIL_BMDMA_IRQ) ? 1 : 0;
+              if (isShort) sc->shortWithIrq++; else sc->timeoutNoIrq++;
+              if (!(isShort && gSilShortNoReset)
+                  && gSilIntLevel != 1UL && sil_port_linkup(sc, port)) {
+                  sc->port[port].present = 1;
+                  (void)wait_ready(sc, port, gSilIntLevel ? 500 : 2000);
+                  gLastRecovStatus = (UInt32)tf_r8(sc, port, SIL_TF_STATUS);
+                  if (gSilIntLevel == 2UL) gRecovAtLvl2++;  /* v159: the harness's direct witness */
+              } }
             sc->wedgeResets++;
             sc->dmaShorts++;
             /* v94: a COMRESET may drop the FIFO threshold and the transfer mode. Re-apply both, or

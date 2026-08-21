@@ -330,7 +330,7 @@ def main():
     if shipping:
         MEASURE_FLAGS = ["SIL_SELFTEST", "SIL_DMA_MEASURE", "SIL_DMA_SWEEP", "SIL_HIGH_LBA",
                          "SIL_DMA_RELY", "SIL_DMA_BISECT", "SIL_DMA_MAPTEST", "SIL_DMA_TUNE",
-                         "SIL_DMA_SHIP", "SIL_DMA_PRD32", "SIL_DMA_CURVE", "SIL_DMA_THRU", "SIL_DMA_L2R"]
+                         "SIL_DMA_SHIP", "SIL_DMA_PRD32", "SIL_DMA_CURVE", "SIL_DMA_THRU", "SIL_DMA_L2R", "SIL_DMA_STREAM"]
         compiled_in = []
         for flg in MEASURE_FLAGS:
             # A measurement ROM legitimately carries ITS OWN block -- the one named with --block --

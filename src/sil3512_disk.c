@@ -279,6 +279,10 @@ static void DLogOpen(void)
 #ifndef SIL_DMA_L2R
 #define SIL_DMA_L2R 0
 #endif
+/* v163: sustained-stream short rate vs FIFO threshold + the no-reset-after-short oracle. */
+#ifndef SIL_DMA_STREAM
+#define SIL_DMA_STREAM 0
+#endif
 
 /* ★★★★★ v140 -- TUNE THE DATAFLOW AT A FAILING ADDRESS, WHICH IS THE ONE PLACE v96 NEVER LOOKED.
  * THE REMAIN COUNTER SETTLED THE MECHANISM. v139's autopsy, printing values the driver had captured
@@ -3126,6 +3130,148 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 D1S("  (l2r done; v155 shipping posture back -- cap 24, latency 128, PRD 16-bit)");
             }
 #endif /* SIL_DMA_L2R */
+
+#if SIL_DMA_STREAM
+            /* ---- v163: THE SUSTAINED-STREAM SHORT RATE, AND WHAT A SHORT ACTUALLY COSTS. --------
+             * v162's copy-only census (the first one NOT polluted by QuickBench traffic) priced the
+             * real bottleneck: on a 547 MB Finder copy, 3,117 of ~44,300 chunks SHORTED -- a 7%
+             * per-chunk rate, 105x the 0.067% I computed from the v161 MIXED census -- and each short
+             * pays ~30 ms of frozen-remain confirmation plus an ~86 ms COMRESET. 3,117 x ~116 ms is
+             * ~360 s of that copy. QuickBench reported 69 MB/s the same boot because its access
+             * pattern never streams 41 back-to-back chunks across freshly-written extents.
+             * ⇒ TWO THINGS ARE UNMEASURED AND BOTH ARE ON THE CRITICAL PATH:
+             * PHASE A -- THE FIFO THRESHOLD UNDER SUSTAINED STREAMING. v142 swept FIFO/latency with
+             *   ISOLATED reads at mapped addresses; the overrun regime is SUSTAINED sequential
+             *   delivery, which that sweep never entered. Our threshold is 0x0202 -- Linux's
+             *   (cacheline/8)+1 for the 8-byte line we program -- so the chip requests the PCI bus in
+             *   small bursts, and on a contended 33 MHz bus each grant costs arbitration, so small
+             *   bursts can fall behind the SATA fill and overrun. A HIGHER threshold bursts larger.
+             *   If some threshold drives the short rate toward zero, that is the whole fix.
+             * PHASE B -- IS THE COMRESET AFTER A SHORT NEEDED AT ALL? A short has IRQ ASSERTED: the
+             *   device COMPLETED its command; only our engine was left owed data. The v82 comment
+             *   justifying the reset says "the device is stalled mid-command" -- that describes a
+             *   TIMEOUT (no IRQ), not this. If the device is usable without it, a short costs ~1 ms
+             *   instead of ~86. ⚠ ORACLE-GATED: a desynced link would corrupt data SILENTLY (the v129
+             *   scar), so every no-reset PIO read is byte-compared against a post-COMRESET read of the
+             *   same chunk. One mismatch and the reset stays.
+             * BOUNDS (hand-counted): Phase A = 4 configs, each capped at 200 chunks OR 40 shorts;
+             * worst config 40 x ~116 ms = 4.6 s => 18.4 s. Phase B = at most 40 attempts, stopping at
+             * 20 shorts, each ~86 ms reset + 2 PIO chunks + compare ~= 2.5 s. Worst ~25 s inside a
+             * 50 s hard abort checked in every loop. Read-only; v162 posture restored on every exit. */
+            {
+                extern int gSilPrd32;
+                extern UInt32 gSilFifoCfg;
+                static const UInt32 kFifos[4] = { 0x0202UL, 0x0303UL, 0x0505UL, 0x0909UL };
+                const UInt32 kAbortUs = 50000000UL;
+                const UInt32 kChunk = 24UL;          /* the production chunk -- change ONE variable */
+                UInt32 cap6 = gSil.port[p].nSectors;
+                UInt32 tStart = sil_usec_now();
+                UInt32 base = cap6 / 2UL;            /* the regime that shorts */
+                int fi, aborted = 0;
+                Ptr bufA = NewPtrSysClear(kChunk * 512UL);
+                Ptr bufB = NewPtrSysClear(kChunk * 512UL);
+                D1S("--- v163 STREAM: sustained-stream short rate vs FIFO, + the no-reset oracle ---");
+                if (!bufA || !bufB) D1S("  (alloc failed -- skipped)");
+                else if (cap6 < 1000000UL || base + 200UL * kChunk > cap6) D1S("  (capacity -- skipped)");
+                else {
+                    (void)sil_pci_set_latency(kSilDmaLatency);
+                    gSilPrd32 = 1; gSilMaxSect = kChunk;
+                    gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0;   /* DMA means DMA */
+                    /* ---- PHASE A: short rate per FIFO threshold, streaming back-to-back ---- */
+                    for (fi = 0; fi < 4 && !aborted; fi++) {
+                        UInt32 k = 0, ok = 0, sh = 0, shorts0 = gSil.dmaShorts, t0, el, ms;
+                        gSilFifoCfg = kFifos[fi];
+                        sil_program_port_cfg(&gSil, p);
+                        gDmaBroken = 0;
+                        t0 = sil_usec_now();
+                        for (k = 0; k < 200UL; k++) {
+                            if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
+                            if (disk_rw(p, base + k * kChunk, kChunk, (UInt8 *)bufA, 0)) ok++;
+                            sh = gSil.dmaShorts - shorts0;
+                            if (sh >= 40UL) { k++; break; }   /* this config's answer is already "bad" */
+                        }
+                        el = (UInt32)(sil_usec_now() - t0); ms = el / 1000UL;
+                        { Str255 L; UInt32 done = k ? k : 1UL; L[0]=0;
+                          PApp(L,"  FIFO=0x"); PAppHex(L, kFifos[fi]);
+                          PApp(L,"  chunks="); PAppN(L,(long)done);
+                          PApp(L,"  ok="); PAppN(L,(long)ok);
+                          PApp(L,"  shorts="); PAppN(L,(long)sh);
+                          PApp(L,"  rate="); PAppN(L,(long)((sh * 100UL) / done)); PApp(L,"%");
+                          if (ms) { PApp(L,"  "); PAppN(L,(long)((done * kChunk * 500UL) / ms));
+                                    PApp(L," KB/s"); }
+                          DWriteRaw(L); }
+                        gSil.dmaShorts = shorts0;      /* per-config accounting */
+                        gDmaBroken = 0; gDmaShortsRun = 0;
+                        if (!gSilIntLevel) (void)sil_port_linkup(&gSil, p);
+                        sil_program_port_cfg(&gSil, p);
+                    }
+                    /* ---- PHASE B: is the COMRESET after a SHORT necessary? ORACLE-GATED. ---- */
+                    gSilFifoCfg = 0x0202UL;            /* back to the shipping threshold */
+                    sil_program_port_cfg(&gSil, p);
+                    { UInt32 k, tried = 0, gotShort = 0, mism = 0, noResetOk = 0, nextDmaOk = 0;
+                      UInt32 s0 = gSil.dmaShorts;
+                      /* Phase A always calls disk_rw at least once, which resolves gStageP -- but the
+                       * PIO reads below dereference it directly, so never take that on trust. */
+                      if (!gStageP) { D1S("  (no staging buffer -- Phase B skipped)"); goto streamDone; }
+                      gSilShortNoReset = 1;            /* shorts skip the reset from here */
+                      for (k = 0; k < 40UL && gotShort < 20UL && !aborted; k++) {
+                        UInt32 before = gSil.dmaShorts;
+                        if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
+                        tried++;
+                        gDmaBroken = 0; gDmaShortsRun = 0;
+                        (void)disk_rw(p, base + k * kChunk, kChunk, (UInt8 *)bufA, 0);
+                        if (gSil.dmaShorts == before) continue;   /* no short -- nothing to test */
+                        gotShort++;
+                        /* (a) NO reset has run. Read the chunk by PIO. */
+                        if (sil_ata_read_pio(&gSil, p, base + k * kChunk, (UInt16)kChunk, gStageP)) {
+                            noResetOk++;
+                            BlockMoveData(gStageP, bufA, (long)(kChunk * 512UL));
+                            /* (b) NOW reset, and re-read as the trusted reference. */
+                            if (!gSilIntLevel) { (void)sil_port_linkup(&gSil, p);
+                                                 sil_program_port_cfg(&gSil, p); }
+                            if (sil_ata_read_pio(&gSil, p, base + k * kChunk, (UInt16)kChunk, gStageP)) {
+                                UInt32 i4; BlockMoveData(gStageP, bufB, (long)(kChunk * 512UL));
+                                for (i4 = 0; i4 < kChunk * 512UL; i4++)
+                                    if (((UInt8 *)bufA)[i4] != ((UInt8 *)bufB)[i4]) { mism++; break; }
+                            }
+                        }
+                        /* (c) is the ENGINE still usable for DMA, never having been reset? */
+                        gDmaBroken = 0; gDmaShortsRun = 0;
+                        if (disk_rw(p, 4460608UL + k * kChunk, kChunk, (UInt8 *)bufB, 0)) nextDmaOk++;
+                      }
+                      gSilShortNoReset = 0;
+                      { Str255 L; L[0]=0;
+                        PApp(L,"  NO-RESET ORACLE: attempts="); PAppN(L,(long)tried);
+                        PApp(L,"  shorts="); PAppN(L,(long)gotShort);
+                        PApp(L,"  PIO-ok-no-reset="); PAppN(L,(long)noResetOk);
+                        PApp(L,"  MISMATCH="); PAppN(L,(long)mism);
+                        PApp(L,"  next-DMA-ok="); PAppN(L,(long)nextDmaOk);
+                        DWriteRaw(L); }
+                      { Str255 L; L[0]=0;
+                        PApp(L, (gotShort > 0UL && mism == 0UL && noResetOk == gotShort)
+                                  ? "  ==> SKIPPING THE RESET AFTER A SHORT IS SAFE (byte-identical, engine reusable)"
+                                  : "  ==> NOT PROVEN -- the reset stays on the short path");
+                        DWriteRaw(L); }
+                      gSil.dmaShorts = s0; }
+                    D1S("  READ PHASE A AS: the FIFO threshold with the LOWEST short rate wins; a rate");
+                    D1S("    near zero makes the whole recovery cost moot. PHASE B is the fallback:");
+                    D1S("    it prices a short at ~1 ms instead of ~86 ms IF the oracle says it is safe.");
+                    if (aborted) D1S("  *** 50 s ABORT -- partial result above; config restored ***");
+                }
+              streamDone:
+                if (bufA) DisposePtr(bufA);
+                if (bufB) DisposePtr(bufB);
+                gSilShortNoReset = 0; gSilPrd32 = 0;
+                gSilFifoCfg = 0x0202UL;
+                gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0; gDmaShortsRun = 0;
+                gSil.dmaShorts = 0; gSil.wedgeResets = 0; gSil.pioFallbacks = 0;
+                gSilMaxSect = kSilDmaChunk;
+                (void)sil_pci_set_latency(kSilDmaLatency);
+                if (!gSilIntLevel) { (void)sil_port_linkup(&gSil, p); }
+                sil_program_port_cfg(&gSil, p);
+                D1S("  (stream done; v162 posture back -- cap 24, latency 128, FIFO 0x0202)");
+            }
+#endif /* SIL_DMA_STREAM */
 
 #if SIL_DMA_MAPTEST
             /* ---- v138: address-vs-mapping, then bisect, then reproducibility ---- */

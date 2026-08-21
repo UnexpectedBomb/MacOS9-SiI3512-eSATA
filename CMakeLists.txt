@@ -101,6 +101,11 @@ message(STATUS "SiI3512: SIL_DMA_THRU = ${SIL_DMA_THRU}")
 set(SIL_DMA_L2R 0 CACHE STRING "1 = level-2 recovery harness + latch time-bound proof")
 add_compile_definitions(SIL_DMA_L2R=${SIL_DMA_L2R})
 message(STATUS "SiI3512: SIL_DMA_L2R = ${SIL_DMA_L2R}")
+
+# v163: sustained-stream short rate vs FIFO threshold, + the no-reset-after-short oracle.
+set(SIL_DMA_STREAM 0 CACHE STRING "1 = streaming short-rate sweep + no-reset oracle")
+add_compile_definitions(SIL_DMA_STREAM=${SIL_DMA_STREAM})
+message(STATUS "SiI3512: SIL_DMA_STREAM = ${SIL_DMA_STREAM}")
 message(STATUS "SiI3512: SIL_DMA_MAPTEST = ${SIL_DMA_MAPTEST}")
 message(STATUS "SiI3512: SIL_DMA_BISECT = ${SIL_DMA_BISECT}")
 message(STATUS "SiI3512: SIL_DMA_RELY = ${SIL_DMA_RELY}")
