@@ -1397,12 +1397,15 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     UInt32 chunk  = (prdCap < cmdCap) ? prdCap : cmdCap;
     UInt32 bchunk;
     if (!gStageP) { gStageP = sil_stage_buf(); gStageN = sil_stage_bytes() / 512UL; }
-    /* ★ v159: the 2 s self-probe. A latched gDmaBroken now expires: the next request after 2 s
-     * retries DMA with a fresh 3-short budget. During a genuine storm this costs one ~80 ms probe
-     * per 2 s of PIO (~4%); after the storm it restores DMA immediately. See the latch note below. */
-    if (gDmaBroken && (UInt32)(sil_usec_now() - gDmaBrokenAtUs) > kSilDmaBrokenUs) {
-        gDmaBroken = 0; gDmaShortsRun = 0;
-    }
+    /* ★★★★★ v171 -- THE UNLATCH MOVED INTO THE CHUNK LOOP. IT WAS HERE, AT REQUEST ENTRY, AND THAT
+     * MADE THE BLACKOUT'S REAL SCOPE "THE REST OF THIS REQUEST" RATHER THAN ITS TIMER.
+     * v170 cut the timer 250 -> 20 ms and the amplification only fell 20x -> 10x, not the 12x the
+     * model predicted. That miss is the tell: with 360-block requests (15 chunks at cap 24), a latch
+     * armed at chunk 3 held for the remaining 12 chunks NO MATTER WHAT THE TIMER SAID, because this
+     * check only ran once per request. The duration was never the dominant term -- the per-request
+     * stickiness was, and tuning the timer could not reach it.
+     * The unlatch now lives at the top of the chunk loop, so 20 ms means 20 ms and DMA resumes
+     * mid-request the moment the blackout expires. */
     if (!gStageP) return 0;                       /* v88: no staging buffer, no DMA */
     bchunk = gStageN;
     /* v129: the hybrid gate. Decided per REQUEST, before the chunk loop, because a DMA request that
@@ -1507,6 +1510,10 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     if (chunk > bchunk) chunk = bchunk;
     while (nblocks > 0) {
         UInt32 n = (nblocks < chunk) ? nblocks : chunk;
+        /* ★ v171: the blackout expires HERE, per chunk, not once per request. See the note above. */
+        if (gDmaBroken && (UInt32)(sil_usec_now() - gDmaBrokenAtUs) > kSilDmaBrokenUs) {
+            gDmaBroken = 0; gDmaShortsRun = 0;
+        }
         UInt32 bytes = n * 512UL, prd; void *ck;
         if (isWrite) BlockMoveData(buf, gStageP, (long)bytes);       /* FM buffer -> staging */
         gIoStage = 3;            /* v67: about to sil_dma_prepare */
