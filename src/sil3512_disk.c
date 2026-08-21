@@ -308,6 +308,10 @@ static void DLogOpen(void)
 #ifndef SIL_DMA_CONF
 #define SIL_DMA_CONF 0
 #endif
+/* v169: does our own unthrottled MMIO polling starve the DMA engine it is watching? */
+#ifndef SIL_DMA_POLL
+#define SIL_DMA_POLL 0
+#endif
 
 /* ★★★★★ v140 -- TUNE THE DATAFLOW AT A FAILING ADDRESS, WHICH IS THE ONE PLACE v96 NEVER LOOKED.
  * THE REMAIN COUNTER SETTLED THE MECHANISM. v139's autopsy, printing values the driver had captured
@@ -3295,6 +3299,91 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 D1S("  (stream done; v162 posture back -- cap 24, latency 128, FIFO 0x0202)");
             }
 #endif /* SIL_DMA_STREAM */
+
+#if SIL_DMA_POLL
+            /* ---- v169: DOES OUR OWN POLLING CAUSE THE TRUNCATION? --------------------------------
+             * v168 declared the ceiling physical. The user rejected that, correctly, and the objection
+             * that broke it is ours: OUR USB2 EHCI DRIVER sustains 25-35 MB/s of bus-master DMA on
+             * this SAME 33 MHz bus. So the bus is not the wall. The difference is that EHCI is
+             * descriptor/interrupt-driven and NEVER POLLS A LIVE TRANSFER, while our completion loop
+             * reads BMDMA status as fast as the CPU can issue MMIO -- ~1.05 us each, measured by this
+             * project, each one a PCI transaction competing with the very DMA it is watching. A 12 KB
+             * chunk at 40 MB/s is ~307 us, so we fire ~293 competing reads INTO it.
+             * ⇒ HYPOTHESIS: the FIFO overrun v167 proved real (mean 4,977 of 12,288 bytes lost) is
+             * partly SELF-INFLICTED bus starvation. Throttling the poll should cut the short rate.
+             * ⚠ MEASURED IN THE MAPPED REGION, NOT cap/2 -- the rule v166 taught: cap/2 saturates at
+             * 42% and cannot show an improvement, while mapped sits near production's 7% and has room
+             * to FALL. Measuring a fix where the metric cannot move is how v166 shipped a regression.
+             * Cell 1 (gap=0) is the control and must reproduce roughly the production rate.
+             * BOUNDS: 4 cells x 400 chunks, each early-outing at 40 shorts. Worst cell = 40 x ~40 ms
+             * = 1.6 s; a clean cell is far faster. ~7 s total inside a 45 s abort checked in every
+             * loop. Read-only, always resets -- the v162/v168 data path. */
+            {
+                extern int gSilPrd32;
+                extern UInt32 gSilPollGapUs, gSilFifoCfg;
+                static const UInt32 kGaps[4] = { 0UL, 10UL, 50UL, 200UL };
+                const UInt32 kAbortUs = 45000000UL;
+                const UInt32 kChunk = 24UL;
+                UInt32 cap8 = gSil.port[p].nSectors;
+                UInt32 tStart = sil_usec_now();
+                UInt32 base = 4460608UL;      /* MAPPED: production-like, ~7% -- room to improve */
+                UInt32 savedGap = gSilPollGapUs;
+                int gi, aborted = 0;
+                Ptr buf = NewPtrSysClear(kChunk * 512UL);
+                D1S("--- v169 POLL: does our own MMIO polling starve the DMA? (mapped region) ---");
+                if (!buf) D1S("  (alloc failed -- skipped)");
+                else if (cap8 < 1000000UL || base + 400UL * kChunk > cap8) D1S("  (capacity -- skipped)");
+                else {
+                    (void)sil_pci_set_latency(kSilDmaLatency);
+                    gSilFifoCfg = 0x0202UL; gSilPrd32 = 1; gSilMaxSect = kChunk;
+                    gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0;   /* DMA means DMA */
+                    for (gi = 0; gi < 4 && !aborted; gi++) {
+                        UInt32 k = 0, ok = 0, sh = 0, s0 = gSil.dmaShorts, t0, el, ms;
+                        gSilPollGapUs = kGaps[gi];
+                        sil_program_port_cfg(&gSil, p);
+                        gDmaBroken = 0; gDmaShortsRun = 0;
+                        t0 = sil_usec_now();
+                        for (k = 0; k < 400UL; k++) {
+                            if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
+                            if (disk_rw(p, base + k * kChunk, kChunk, (UInt8 *)buf, 0)) ok++;
+                            sh = gSil.dmaShorts - s0;
+                            if (sh >= 40UL) { k++; break; }
+                        }
+                        el = (UInt32)(sil_usec_now() - t0); ms = el / 1000UL;
+                        { Str255 L; UInt32 done = k ? k : 1UL; L[0]=0;
+                          PApp(L,"  poll-gap="); PAppN(L,(long)kGaps[gi]); PApp(L," us");
+                          PApp(L,"  chunks="); PAppN(L,(long)done);
+                          PApp(L,"  ok="); PAppN(L,(long)ok);
+                          PApp(L,"  shorts="); PAppN(L,(long)sh);
+                          PApp(L,"  rate="); PAppN(L,(long)((sh * 100UL) / done)); PApp(L,"%");
+                          if (ms) { PApp(L,"  "); PAppN(L,(long)((done * kChunk * 500UL) / ms));
+                                    PApp(L," KB/s"); }
+                          DWriteRaw(L); }
+                        gSil.dmaShorts = s0;
+                        gDmaBroken = 0; gDmaShortsRun = 0;
+                        if (!gSilIntLevel) (void)sil_port_linkup(&gSil, p);
+                        sil_program_port_cfg(&gSil, p);
+                    }
+                    D1S("  READ IT AS: gap=0 is the control. If the RATE FALLS and KB/s RISES as the");
+                    D1S("    gap grows, our own polling was starving the DMA engine -- self-inflicted,");
+                    D1S("    and the fix is either this throttle or true interrupt completion.");
+                    D1S("    If the rate is FLAT across all four gaps, polling is exonerated and the");
+                    D1S("    truncation is genuinely the card/bus -- then v168's verdict stands.");
+                    if (aborted) D1S("  *** 45 s ABORT -- partial result above; config restored ***");
+                }
+                if (buf) DisposePtr(buf);
+                gSilPollGapUs = savedGap;     /* the SHIPPING gap */
+                gSilPrd32 = 0;
+                gSilFifoCfg = 0x0202UL;
+                gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0; gDmaShortsRun = 0;
+                gSil.dmaShorts = 0; gSil.wedgeResets = 0; gSil.pioFallbacks = 0;
+                gSilMaxSect = kSilDmaChunk;
+                (void)sil_pci_set_latency(kSilDmaLatency);
+                if (!gSilIntLevel) { (void)sil_port_linkup(&gSil, p); }
+                sil_program_port_cfg(&gSil, p);
+                D1S("  (poll sweep done; shipping posture back -- cap 24, latency 128, gap live)");
+            }
+#endif /* SIL_DMA_POLL */
 
 /* v166's SIL_DMA_CONF sweep is RETIRED: it answered its question (ms/short falls with the window:
  * 40/20/13/11 at 30/10/3/1 ms) but the answer was USELESS because it measured the rate in a

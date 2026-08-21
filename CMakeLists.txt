@@ -111,6 +111,11 @@ message(STATUS "SiI3512: SIL_DMA_STREAM = ${SIL_DMA_STREAM}")
 set(SIL_DMA_CONF 0 CACHE STRING "1 = confirmation-window sweep (rate + ms/short)")
 add_compile_definitions(SIL_DMA_CONF=${SIL_DMA_CONF})
 message(STATUS "SiI3512: SIL_DMA_CONF = ${SIL_DMA_CONF}")
+
+# v169: poll-gap sweep -- is our own MMIO polling starving the DMA engine?
+set(SIL_DMA_POLL 0 CACHE STRING "1 = completion-poll throttle sweep (bus-contention hypothesis)")
+add_compile_definitions(SIL_DMA_POLL=${SIL_DMA_POLL})
+message(STATUS "SiI3512: SIL_DMA_POLL = ${SIL_DMA_POLL}")
 message(STATUS "SiI3512: SIL_DMA_MAPTEST = ${SIL_DMA_MAPTEST}")
 message(STATUS "SiI3512: SIL_DMA_BISECT = ${SIL_DMA_BISECT}")
 message(STATUS "SiI3512: SIL_DMA_RELY = ${SIL_DMA_RELY}")

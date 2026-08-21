@@ -67,6 +67,27 @@ UInt32 gRecovAtLvl2 = 0;           /* v159: recoveries COMPLETED at deferred lev
  * ⇒ RULE: a self-check must be measured where the metric CAN move. A saturated regime is not a
  * control, it is a blindfold. The production regime was the only valid place to test this. */
 UInt32 gSilShortConfirmUs = 30000UL;  /* v167: 30 ms restored (v166's 3 ms tripled the short rate) */
+/* ★★★★★ v169 -- WE HAVE BEEN STEALING THE BUS FROM OUR OWN DMA ENGINE.
+ * The completion poll below reads BMDMA status in a TIGHT, UNTHROTTLED loop -- and this project
+ * measured its own MMIO cost at 1.05 us per access, which is not CPU time but a PCI TRANSACTION
+ * occupying the very bus the card is bus-mastering over. A 12 KB chunk at 40 MB/s takes ~307 us, so
+ * we issue ~293 competing PCI reads DURING each transfer. Every one forces the bus-mastering engine
+ * to arbitrate again, and when it loses often enough its FIFO overruns -- which is precisely the
+ * IRQ|ACTIVE + bytes-outstanding signature v167 proved is REAL truncation (mean 4,977 of 12,288
+ * bytes lost). We were not observing the truncation; we were partly CAUSING it.
+ * THREE THINGS SAY SO, AND TWO OF THEM ARE OURS:
+ *   1. Linux sata_sil, OS X and FirmTek all use INTERRUPT-driven completion: ZERO polls during a
+ *      transfer. That is the whole difference between their tens of MB/s and our 1.3.
+ *   2. OUR OWN USB2 EHCI DRIVER sustains 25-35 MB/s of bus-master DMA on the SAME 33 MHz bus,
+ *      because EHCI is descriptor/interrupt-driven and never polls a live transfer. So "the 33 MHz
+ *      bus cannot absorb it" -- my v168 conclusion -- is refuted by hardware we built ourselves.
+ *   3. QuickBench's 69 MB/s at 512 KB is arithmetically IMPOSSIBLE against a 7% short rate (a 1 MB
+ *      read is 85 chunks; 6 shorts x 40 ms is a 239 ms floor = 4.2 MB/s max). Those numbers were the
+ *      File Manager CACHE, not our driver, and I cited them as the transport ceiling. Wrong.
+ * ⇒ gSilPollGapUs inserts a CPU-ONLY wait between status reads (Microseconds reads the CPU timebase;
+ * it costs no PCI transaction). A 50 us gap cuts our in-transfer bus traffic by ~50x. The only cost
+ * is up to one gap of completion latency per chunk -- microseconds against a 40 ms short. */
+UInt32 gSilPollGapUs = 50UL;          /* v169: throttle the completion poll off the DMA's bus */
 /* v115: 0 = task level (600 ms), 1 = hardware interrupt (10 ms -- must not block the VBL),
  * 2 = DEFERRED TASK, where interrupts are ENABLED, so a real transfer is affordable (100 ms). */
 #define SIL_TF_WAIT_DEF_MS  100UL
@@ -455,6 +476,12 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
              * the terminal short-transfer state, full stop. Burning the whole 1200 ms budget on each
              * one is what turned v93's mount into an indefinite hang -- every File Manager read cost
              * 1.2 s plus a COMRESET, and a mount issues dozens. Reads only safe registers. */
+            /* ★ v169: back off the bus between polls. CPU-only spin -- no MMIO, no PCI traffic --
+             * so the DMA engine gets the bus it is trying to use. See the note at gSilPollGapUs. */
+            if (gSilPollGapUs) {
+                UInt32 g0 = sil_usec_now();
+                while ((UInt32)(sil_usec_now() - g0) < gSilPollGapUs) ;
+            }
             if ((st & SIL_BMDMA_IRQ) && (st & SIL_BMDMA_ACTIVE)) {
                 UInt32 rem = sil_r32(sc->bar5, bm + 0x24UL);
                 if (rem == prevRem) {
