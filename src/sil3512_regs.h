@@ -68,7 +68,7 @@ typedef struct {
     UInt32 tf;         /* ATA taskfile register block base            */
     UInt32 ctl;        /* device control / alt status                 */
     UInt32 bmdma;      /* bus-master DMA command+status (SFF-8038i)    */
-    UInt32 bmdma2;     /* BMDMA2 / PRD table physical pointer          */
+    UInt32 bmdma2;     /* BMDMA2: 32-bit control+STATUS (see SIL_B2_* below) */
     UInt32 fifo_cfg;   /* FIFO configuration                          */
     UInt32 scr;        /* SATA SControl/SStatus/SError block base      */
     UInt32 sien;       /* SATA interrupt enable                       */
@@ -128,6 +128,27 @@ static const sil_port_regs kSilPort[SIL3512_N_PORTS] = {
 /* command-byte bits (SFF-8038i) */
 #define SIL_BMDMA_START     0x01   /* start/stop the DMA engine                  */
 #define SIL_BMDMA_DIR_TOMEM 0x08   /* RWCON=1 => transfer device->memory (=disk READ) */
+
+/* ★★★★★ v177 -- BMDMA2 IS THE REGISTER THE INTERRUPT IS DERIVED FROM, AND WE HAVE NEVER READ IT.
+ * The comment above used to call bmdma2 the "PRD table physical pointer". That was wrong -- the PRD
+ * pointer is SIL_BMDMA_PRD at bmdma+4, which our code already programs correctly. bmdma2 is a 32-bit
+ * register whose LOW half is control and whose HIGH half is STATUS, and sata_sil.c's ISR reads
+ * exactly this register to decide whether the card interrupted:
+ *     if (bmdma2 == 0xffffffff || !(bmdma2 & (SIL_DMA_COMPLETE | SIL_DMA_SATA_IRQ))) continue;
+ * Offsets verified against the reference: 0x10 (port 0), 0x18 (port 1) -- ours already match.
+ * ⇒ Our completion test has always used the 8-bit SFF status byte (IRQ set + ACTIVE clear). The
+ * reference uses BMDMA2's COMPLETE bit instead. Those are different signals from different registers,
+ * and if they disagree our short detection may be reading the weaker one. v177 measures that. */
+#define SIL_B2_DMA_ENABLE   (1UL << 0)    /* control: DMA run switch                       */
+#define SIL_B2_INTR_STEER   (1UL << 1)    /* control: interrupt steering (4-port parts)     */
+#define SIL_B2_DMA_RDWR     (1UL << 3)    /* control: direction                            */
+#define SIL_B2_SATA_IRQ     (1UL << 4)    /* status: OR of all SATA IRQs for this port      */
+#define SIL_B2_ACTIVE       (1UL << 16)   /* status: DMA running                           */
+#define SIL_B2_ERROR        (1UL << 17)   /* status: PCI bus error                         */
+#define SIL_B2_COMPLETE     (1UL << 18)   /* status: command complete / IRQ pending         */
+#define SIL_SIEN_N          (1UL << 16)   /* SIEN: interrupt on SError.N                   */
+/* SError bit the reference double-checks before treating a SATA IRQ as real */
+#define SIL_SERR_PHYRDY_CHG (1UL << 16)
 /* status-byte bits */
 #define SIL_BMDMA_ACTIVE    0x01   /* DMA in progress                            */
 #define SIL_BMDMA_ERR       0x02   /* DMA error                                  */

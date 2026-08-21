@@ -44,7 +44,7 @@
 #include <Devices.h>
 
 #define kFontIDMonaco 4
-#define SIL_CENSUS_VER "c9"
+#define SIL_CENSUS_VER "c10"
 
 /* ★ MIRROR OF THE DRIVER'S HEALTH BLOCK -- sil3512_disk.c, the SilHealth typedef.
  * ⚠ KEEP IN SYNC, FIELD FOR FIELD. This is a raw cast over driver memory: one inserted field and
@@ -78,7 +78,7 @@ typedef struct {
  * census produced by c6, which reads only 11 of the 19 published counters -- so the chunk-size table
  * the whole build existed to collect was silently absent, the data died with the reboot, and the run
  * was wasted. An old reader against a new driver must SAY it is under-reporting, not omit quietly. */
-#define kCensusKnowsDriver 176UL
+#define kCensusKnowsDriver 177UL
 
 static void PCat(Str255 d, const char *s){ short l=d[0]; while(*s&&l<255)d[++l]=(unsigned char)*s++; d[0]=(unsigned char)l; }
 static void PCatDec(Str255 d, long v){ char t[12]; short n=0; unsigned long u;
@@ -122,6 +122,7 @@ int main(void)
     UInt32 dmaRd=0,pioRd=0,dmaWr=0,pioWr=0,wedges=0,shorts=0,byLevel=0,latches=0;
     UInt32 remZero=0,remNonZero=0,remSum=0;
     UInt32 csChunks[4]={0,0,0,0}, csShorts[4]={0,0,0,0};
+    UInt32 b2Ag=0,b2We=0,b2Ref=0,b2Nei=0,b2Act=0,b2Err=0,b2Sat=0,b2Bog=0;
     static const unsigned long kCSizes[4] = { 8, 12, 16, 24 };   /* v175: none above shipping */
     int haveH=0, haveW=0;
 
@@ -157,12 +158,14 @@ int main(void)
 
     /* ---- 'Si3W': the transport split ---- */
     if (Gestalt('Si3W', &wAddr) == noErr && wAddr != 0
-        && PlausibleRead((unsigned long)wAddr, 19*4)) {
+        && PlausibleRead((unsigned long)wAddr, 27*4)) {
         W = (volatile UInt32 *)wAddr;
         dmaRd=W[0]; pioRd=W[1]; dmaWr=W[2]; pioWr=W[3]; wedges=W[4]; shorts=W[5]; byLevel=W[6];
         latches=W[7];   /* c5: v162+ publishes the blackout count here; 0 on older drivers */
         remZero=W[8]; remNonZero=W[9]; remSum=W[10];   /* c6: v167+ phantom-vs-real short split */
         { int cs; for (cs=0; cs<4; cs++) { csChunks[cs]=W[11+cs]; csShorts[cs]=W[15+cs]; } }
+        b2Ag=W[19]; b2We=W[20]; b2Ref=W[21]; b2Nei=W[22];
+        b2Act=W[23]; b2Err=W[24]; b2Sat=W[25]; b2Bog=W[26];   /* c10: v177+ bmdma2 agreement */
         haveW = 1;
     } else {
         Say("!! Gestalt('Si3W') absent or implausible -- no transport split available.");
@@ -300,6 +303,31 @@ int main(void)
             Say("      LOWEST rate wins, but smaller sizes cost more commands per request --");
             Say("      pick the size whose rate x (exposure + per-command cost) is least.");
           } }
+        /* ★ c10 -- THE PREREQUISITE FOR INTERRUPT-DRIVEN COMPLETION (v177+). sata_sil.c's ISR decides
+         * a command is done from BMDMA2's COMPLETE bit; our polled path has always used the 8-bit SFF
+         * status (IRQ set + ACTIVE clear). Before rebuilding the data path around an interrupt derived
+         * from that bit, prove the two signals agree on real traffic. */
+        if (b2Ag + b2We + b2Ref + b2Nei + b2Bog > 0) {
+            Say("--- BMDMA2 vs OUR 8-BIT COMPLETION TEST (v177+, the interrupt prerequisite) ---");
+            Say1("  BOTH say done (agree)                  = ", b2Ag);
+            Say1("  only WE say done (ref bit absent)      = ", b2We);
+            Say1("  only the REFERENCE says done           = ", b2Ref);
+            Say1("  neither says done (a real short)       = ", b2Nei);
+            Say1("  BMDMA2 ACTIVE still set at decision    = ", b2Act);
+            Say1("  BMDMA2 PCI-bus ERROR seen              = ", b2Err);
+            Say1("  BMDMA2 SATA_IRQ seen                   = ", b2Sat);
+            Say1("  BMDMA2 read as 0xFFFFFFFF (card gone)  = ", b2Bog);
+            if (b2Ref > 0) {
+                Say("  ==> !! THE REFERENCE CALLS TRANSFERS DONE THAT WE CALL SHORT. Our 8-bit test has");
+                Say("      been the weaker signal, and some 'truncation' may be detection error.");
+            } else if (b2Ag > 0 && b2We == 0) {
+                Say("  ==> the two signals AGREE on every completion: BMDMA2.COMPLETE is a sound basis");
+                Say("      for interrupt-driven completion. Safe to proceed to installing the ISR.");
+            } else if (b2We > 0) {
+                Say("  ==> we call transfers done that the reference does not -- investigate BEFORE");
+                Say("      trusting an interrupt derived from COMPLETE.");
+            }
+        }
         Say("--- WERE THE SHORTS REAL? (v167+) ---");
         Say1("  PHANTOM (byte-count was 0, data had all arrived) = ", remZero);
         Say1("  REAL    (bytes genuinely outstanding)            = ", remNonZero);

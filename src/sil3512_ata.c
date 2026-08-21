@@ -498,6 +498,28 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
             }
         }
         /* v94: record the outcome for the caller's report, before any recovery erases it. */
+        /* ★★★★★ v177 -- READ BMDMA2 AT THE DECISION POINT AND SEE IF THE REFERENCE'S SIGNAL AGREES
+         * WITH OURS. Our completion test is the 8-bit SFF status byte: IRQ set AND ACTIVE clear.
+         * sata_sil.c's ISR instead tests BMDMA2's COMPLETE bit (1<<18), a different signal from a
+         * different register that we have never once read. Before restructuring the whole data path
+         * around an interrupt derived from that bit, prove on hardware that it means what the
+         * reference says it means -- and find out whether it DISAGREES with our 8-bit test, because
+         * if COMPLETE is set on transfers we call "short", our detection has been reading the weaker
+         * signal all along. Two MMIO reads on a path that already reads two. Read-only, no behaviour
+         * change: nothing below consumes these counters. */
+        { UInt32 b2 = sil_r32(sc->bar5, bm2);
+          int weSayDone = ((st & SIL_BMDMA_IRQ) && !(st & SIL_BMDMA_ACTIVE)) ? 1 : 0;
+          int refSaysDone = (b2 & SIL_B2_COMPLETE) ? 1 : 0;
+          if (b2 == 0xFFFFFFFFUL) sc->b2Bogus++;
+          else {
+              if (weSayDone && refSaysDone)   sc->b2Agree++;
+              if (weSayDone && !refSaysDone)  sc->b2WeOnly++;
+              if (!weSayDone && refSaysDone)  sc->b2RefOnly++;   /* <-- the interesting one */
+              if (!weSayDone && !refSaysDone) sc->b2NeitherDone++;
+              if (b2 & SIL_B2_ACTIVE)   sc->b2Active++;
+              if (b2 & SIL_B2_ERROR)    sc->b2Error++;
+              if (b2 & SIL_B2_SATA_IRQ) sc->b2SataIrq++;
+          } }
         sc->lastBmSt      = (UInt32)st;
         sc->lastDmaAddr   = sil_r32(sc->bar5, bm + 0x20UL);
         sc->lastDmaRemain = sil_r32(sc->bar5, bm + 0x24UL);
