@@ -44,7 +44,7 @@
 #include <Devices.h>
 
 #define kFontIDMonaco 4
-#define SIL_CENSUS_VER "c5"
+#define SIL_CENSUS_VER "c6"
 
 /* ★ MIRROR OF THE DRIVER'S HEALTH BLOCK -- sil3512_disk.c, the SilHealth typedef.
  * ⚠ KEEP IN SYNC, FIELD FOR FIELD. This is a raw cast over driver memory: one inserted field and
@@ -115,6 +115,7 @@ int main(void)
     SilHealthMirror *H = 0;
     volatile UInt32 *W = 0;
     UInt32 dmaRd=0,pioRd=0,dmaWr=0,pioWr=0,wedges=0,shorts=0,byLevel=0,latches=0;
+    UInt32 remZero=0,remNonZero=0,remSum=0;
     int haveH=0, haveW=0;
 
     InitGraf(&qd.thePort); InitFonts(); InitWindows(); InitMenus();
@@ -149,10 +150,11 @@ int main(void)
 
     /* ---- 'Si3W': the transport split ---- */
     if (Gestalt('Si3W', &wAddr) == noErr && wAddr != 0
-        && PlausibleRead((unsigned long)wAddr, 8*4)) {
+        && PlausibleRead((unsigned long)wAddr, 11*4)) {
         W = (volatile UInt32 *)wAddr;
         dmaRd=W[0]; pioRd=W[1]; dmaWr=W[2]; pioWr=W[3]; wedges=W[4]; shorts=W[5]; byLevel=W[6];
         latches=W[7];   /* c5: v162+ publishes the blackout count here; 0 on older drivers */
+        remZero=W[8]; remNonZero=W[9]; remSum=W[10];   /* c6: v167+ phantom-vs-real short split */
         haveW = 1;
     } else {
         Say("!! Gestalt('Si3W') absent or implausible -- no transport split available.");
@@ -257,6 +259,26 @@ int main(void)
          * shorts -- a 305x amplification that took hand arithmetic to see. Compute it here so the
          * next over-penalty is visible in the log itself. */
         Say1("  latch blackouts entered (v162+) = ", latches);
+        /* ★ c6 -- THE QUESTION 30 BUILDS NEVER ASKED: were the shorts even REAL? bar5+0x24 is
+         * (EOT<<31 | bytes-remaining). A short with byte-count ZERO means the PRD was EXHAUSTED --
+         * every byte arrived and only the ACTIVE bit was stuck -- so the transfer was COMPLETE and we
+         * discarded it. The PIO fallback then re-read identical bytes, which is why every oracle
+         * reported mismatch=0 and nobody could tell the difference. */
+        Say("--- WERE THE SHORTS REAL? (v167+) ---");
+        Say1("  PHANTOM (byte-count was 0, data had all arrived) = ", remZero);
+        Say1("  REAL    (bytes genuinely outstanding)            = ", remNonZero);
+        if (remNonZero) Say1("    mean outstanding bytes on a REAL one = ", remSum / remNonZero);
+        if (remZero + remNonZero > 0) {
+            L[0]=0; PCat(L,"  ==> "); PCatDec(L,(long)((remZero * 100UL) / (remZero + remNonZero)));
+            PCat(L,"% of shorts were PHANTOM"); Out(L);
+            if (remZero > remNonZero) {
+                Say("      A MAJORITY PHANTOM means the COMPLETION TEST is wrong, not the transfer:");
+                Say("      complete on IRQ + bytes-left==0 regardless of ACTIVE, and the short tax goes.");
+            } else if (remNonZero > 0) {
+                Say("      Mostly REAL truncation -- the FIFO genuinely loses bytes; the fallback earns");
+                Say("      its keep and the ceiling is a bus-bandwidth property, not a detection bug.");
+            }
+        }
         if (H && H->pioFallbacks > pioWr + shorts) {
             UInt32 latched = H->pioFallbacks - pioWr - shorts;
             L[0]=0; PCat(L,"  PIO chunks attributable to the BLACKOUT = "); PCatDec(L,(long)latched);

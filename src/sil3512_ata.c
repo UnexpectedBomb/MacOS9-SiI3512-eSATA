@@ -58,7 +58,15 @@ UInt32 gRecovAtLvl2 = 0;           /* v159: recoveries COMPLETED at deferred lev
  * on a transfer that would have completed, and the armed PIO fallback then serves that chunk
  * correctly (byte-verified across v128-v158). So the SHORT RATE ITSELF is the self-check -- if it
  * climbs above the 7% v162 measured, the window is too tight. The v166 sweep measures exactly that. */
-UInt32 gSilShortConfirmUs = 3000UL;   /* v166: 3 ms (was a hard-coded 30 ms) */
+/* ★★★★★ v167 -- BACK TO 30 ms. v166's 3 ms was a MEASURED REGRESSION, and the reason my own
+ * self-check missed it matters more than the number. I cut the window and said "the short rate is
+ * its own self-check" -- then measured the rate ONLY in the cap/2 region, which was ALREADY
+ * SATURATED at 42%. A change that manufactures extra shorts had no headroom to show itself there.
+ * Production had headroom, and the census says what happened: 7.0% -> 23.3%, per-chunk overhead
+ * 3.2 -> 6.7 ms (WORSE), and rejCount 0 -> 1 -- a real disk error, the first since v153b.
+ * ⇒ RULE: a self-check must be measured where the metric CAN move. A saturated regime is not a
+ * control, it is a blindfold. The production regime was the only valid place to test this. */
+UInt32 gSilShortConfirmUs = 30000UL;  /* v167: 30 ms restored (v166's 3 ms tripled the short rate) */
 /* v115: 0 = task level (600 ms), 1 = hardware interrupt (10 ms -- must not block the VBL),
  * 2 = DEFERRED TASK, where interrupts are ENABLED, so a real transfer is affordable (100 ms). */
 #define SIL_TF_WAIT_DEF_MS  100UL
@@ -517,8 +525,23 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
              * the two ways forward are: stop needing recovery (drive the short rate down) or find a
              * cheaper reset that also re-opens the aperture (ATA soft reset, which libata tries first).
              * The counters stay: they separate the two failure modes for free, with nothing provoked. */
+            /* ★★★★★ v167 -- IS THE SHORT EVEN REAL? THE ASSUMPTION NOBODY TESTED.
+             * A "short" is declared on IRQ set + ACTIVE stuck + a frozen remain counter, and from
+             * that we conclude DATA WAS LOST. But bar5+0x24 is (EOT<<31 | bytes-remaining): if the
+             * byte count reads ZERO the PRD is EXHAUSTED -- every byte was transferred and only the
+             * ACTIVE bit is stuck. That is a PHANTOM short: we discard a COMPLETE transfer, re-read
+             * it by PIO, and get identical bytes -- which is exactly why every oracle from v128 to
+             * v158 reported mismatch=0. The fallback has been masking the distinction for 30 builds.
+             * If most shorts are remain==0, the completion test is wrong, not the transfer: the fix
+             * is to complete on IRQ + bytes-left==0 regardless of ACTIVE, and the whole 7% short tax
+             * disappears. If most are remain>0, truncation is real and this closes the question. */
             { int isShort = (st & SIL_BMDMA_IRQ) ? 1 : 0;
-              if (isShort) sc->shortWithIrq++; else sc->timeoutNoIrq++;
+              UInt32 remNow = sil_r32(sc->bar5, bm + 0x24UL) & 0x7FFFFFFFUL;
+              if (isShort) {
+                  sc->shortWithIrq++;
+                  if (remNow == 0UL) sc->shortRemZero++;
+                  else { sc->shortRemNonZero++; sc->shortRemSum += (remNow > 65535UL) ? 65535UL : remNow; }
+              } else sc->timeoutNoIrq++;
               if (gSilIntLevel != 1UL && sil_port_linkup(sc, port)) {
                   sc->port[port].present = 1;
                   (void)wait_ready(sc, port, gSilIntLevel ? 500 : 2000);

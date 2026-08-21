@@ -1247,7 +1247,7 @@ static UInt32 gDmaLatchEvents = 0;  /* v162: blackouts entered -- the census can
 static UInt32 gRateGood = 0, gRateTried = 0;   /* v145: per-cap success rate, printed after restore */
 static UInt32 gFailLogged = 0;   /* v132: bounded count of failure lines written */
 static UInt32 gPioByLevel = 0;   /* requests forced to PIO purely by the execution-level rule */
-UInt32 gCensusBlk[8] = {0,0,0,0,0,0,0,0};   /* v162: +gDmaLatchEvents */          /* published as Gestalt 'Si3W'; live, not scan-only */
+UInt32 gCensusBlk[11] = {0,0,0,0,0,0,0,0,0,0,0};  /* v167: +shortRemZero/NonZero/Sum */          /* published as Gestalt 'Si3W'; live, not scan-only */
 /* v97: circuit-breaker + mount visibility. The mount has hung twice with ZERO instrumentation of its
  * own; these are memory-only counters (no File Manager) so they are safe at any level, and the probe
  * prints them after PBMountVol returns. */
@@ -1408,6 +1408,9 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     gCensusBlk[4] = gSil.wedgeResets; gCensusBlk[5] = gSil.dmaShorts;
     gCensusBlk[6] = gPioByLevel;
     gCensusBlk[7] = gDmaLatchEvents;   /* v162 */
+    gCensusBlk[8] = gSil.shortRemZero;      /* v167: PHANTOM shorts (all bytes had arrived) */
+    gCensusBlk[9] = gSil.shortRemNonZero;   /* v167: REAL truncations */
+    gCensusBlk[10] = gSil.shortRemSum;      /* v167: sum of outstanding bytes -> mean */
     /* ★★★★★ v96: the measured hardware ceiling. See gSilMaxSect in sil3512.h -- the SATA link
      * outruns this card's drain to a shared 33 MHz PCI bus, so a command longer than the card's
      * bus-hold budget overruns the FIFO and truncates. Capping the COMMAND lets the FIFO drain
@@ -3273,96 +3276,10 @@ OSStatus sil_disk_scan_and_add(short refNum)
             }
 #endif /* SIL_DMA_STREAM */
 
-#if SIL_DMA_CONF
-            /* ---- v166: THE CONFIRMATION WINDOW IS MOST OF WHAT A SHORT COSTS. -------------------
-             * WHY THE v165 MODE SWEEP WAS CANCELLED, unbooted: the prior-art check found that
-             * sata_sil.c's sil_set_mode writes 3 (UDMA) for every DMA-capable device -- exactly what
-             * we already set, so v94 was prior-art-correct and MDMA is a value Linux never writes for
-             * a working drive. Worse, sil_set_mode calls ata_set_mode() FIRST (which negotiates the
-             * mode with the DRIVE via SET FEATURES) and only then writes the register to REFLECT it.
-             * The register does not PACE anything; writing MDMA while the drive stays in UDMA creates
-             * exactly the controller/device mismatch v94 identified as a truncation cause. On SATA the
-             * fill-side lever likely does not exist at all -- the PHY runs at 1.5 Gbps regardless.
-             * ⇒ THE REAL TARGET, found by chasing v164's measured ~40 ms per short into the code:
-             * ~30 ms of it was OUR OWN frozen-remain confirmation window, whose neighbouring comment
-             * says a mid-drain race "would resolve in microseconds". Modelled against the v162 census,
-             * cutting it alone is worth little (1.3 -> 1.7 MB/s) and cutting it TOGETHER with making
-             * the latch rare is worth 1.3 -> 7.3 MB/s. Both ship in this build; this block MEASURES
-             * whether 3 ms is the right window or too tight.
-             * SELF-CHECK BY CONSTRUCTION: too tight a window shows up as a HIGHER SHORT RATE, and the
-             * failure mode is slowness, not wrongness (the armed fallback serves the chunk correctly).
-             * So the sweep reports rate AND ms-per-short for each window, in v164's exact region, and
-             * cell 1 (30 ms) is a direct control against v164's 54% / ~40 ms.
-             * BOUNDS: 4 cells, each early-outing at 40 shorts. Worst is the 30 ms cell: 40 x ~40 ms =
-             * 1.6 s; the others are strictly faster. ~4 s total, inside a 40 s abort checked in every
-             * loop. Always resets -- the v162 data path, proven not to fault. Read-only. */
-            {
-                extern int gSilPrd32;
-                extern UInt32 gSilShortConfirmUs, gSilFifoCfg;
-                static const UInt32 kWins[4] = { 30000UL, 10000UL, 3000UL, 1000UL };
-                const UInt32 kAbortUs = 40000000UL;
-                const UInt32 kChunk = 24UL;
-                UInt32 cap7 = gSil.port[p].nSectors;
-                UInt32 tStart = sil_usec_now();
-                UInt32 base = cap7 / 2UL;        /* the SAME region as v164 -- comparable numbers */
-                int wi, aborted = 0;
-                UInt32 savedWin = gSilShortConfirmUs;
-                Ptr buf = NewPtrSysClear(kChunk * 512UL);
-                D1S("--- v166 CONF: short rate and cost vs the FROZEN-REMAIN window (v164 region) ---");
-                if (!buf) D1S("  (alloc failed -- skipped)");
-                else if (cap7 < 1000000UL || base + 400UL * kChunk > cap7) D1S("  (capacity -- skipped)");
-                else {
-                    (void)sil_pci_set_latency(kSilDmaLatency);
-                    gSilFifoCfg = 0x0202UL; gSilPrd32 = 1; gSilMaxSect = kChunk;
-                    gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0;   /* DMA means DMA */
-                    for (wi = 0; wi < 4 && !aborted; wi++) {
-                        UInt32 k = 0, ok = 0, sh = 0, s0 = gSil.dmaShorts, t0, el, ms;
-                        gSilShortConfirmUs = kWins[wi];
-                        sil_program_port_cfg(&gSil, p);
-                        gDmaBroken = 0; gDmaShortsRun = 0;
-                        t0 = sil_usec_now();
-                        for (k = 0; k < 400UL; k++) {
-                            if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
-                            if (disk_rw(p, base + k * kChunk, kChunk, (UInt8 *)buf, 0)) ok++;
-                            sh = gSil.dmaShorts - s0;
-                            if (sh >= 40UL) { k++; break; }
-                        }
-                        el = (UInt32)(sil_usec_now() - t0); ms = el / 1000UL;
-                        { Str255 L; UInt32 done = k ? k : 1UL; L[0]=0;
-                          PApp(L,"  window="); PAppN(L,(long)(kWins[wi] / 1000UL)); PApp(L," ms");
-                          PApp(L,"  chunks="); PAppN(L,(long)done);
-                          PApp(L,"  ok="); PAppN(L,(long)ok);
-                          PApp(L,"  shorts="); PAppN(L,(long)sh);
-                          PApp(L,"  rate="); PAppN(L,(long)((sh * 100UL) / done)); PApp(L,"%");
-                          if (sh) { PApp(L,"  "); PAppN(L,(long)(ms / sh)); PApp(L," ms/short"); }
-                          if (ms) { PApp(L,"  "); PAppN(L,(long)((done * kChunk * 500UL) / ms));
-                                    PApp(L," KB/s"); }
-                          DWriteRaw(L); }
-                        gSil.dmaShorts = s0;
-                        gDmaBroken = 0; gDmaShortsRun = 0;
-                        if (!gSilIntLevel) (void)sil_port_linkup(&gSil, p);
-                        sil_program_port_cfg(&gSil, p);
-                    }
-                    D1S("  READ IT AS: cell 1 (30 ms) is the control -- it must reproduce v164's ~54%");
-                    D1S("    and ~40 ms/short. ms/short should fall roughly with the window. If the");
-                    D1S("    RATE also climbs sharply, that window is too tight and is manufacturing");
-                    D1S("    shorts out of transfers that would have completed -- pick the smallest");
-                    D1S("    window whose rate still matches the control.");
-                    if (aborted) D1S("  *** 40 s ABORT -- partial result above; config restored ***");
-                }
-                if (buf) DisposePtr(buf);
-                gSilShortConfirmUs = savedWin;   /* the SHIPPING window, whatever it is set to */
-                gSilPrd32 = 0;
-                gSilFifoCfg = 0x0202UL;
-                gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0; gDmaShortsRun = 0;
-                gSil.dmaShorts = 0; gSil.wedgeResets = 0; gSil.pioFallbacks = 0;
-                gSilMaxSect = kSilDmaChunk;
-                (void)sil_pci_set_latency(kSilDmaLatency);
-                if (!gSilIntLevel) { (void)sil_port_linkup(&gSil, p); }
-                sil_program_port_cfg(&gSil, p);
-                D1S("  (conf sweep done; shipping posture back -- cap 24, latency 128, FIFO 0x0202)");
-            }
-#endif /* SIL_DMA_CONF */
+/* v166's SIL_DMA_CONF sweep is RETIRED: it answered its question (ms/short falls with the window:
+ * 40/20/13/11 at 30/10/3/1 ms) but the answer was USELESS because it measured the rate in a
+ * SATURATED region. Production then tripled its short rate at 3 ms. The lesson is recorded at
+ * gSilShortConfirmUs in sil3512_ata.c; the block is gone so it cannot mislead a future run. */
 
 #if SIL_DMA_MAPTEST
             /* ---- v138: address-vs-mapping, then bisect, then reproducibility ---- */
@@ -3995,11 +3912,13 @@ OSStatus sil_disk_scan_and_add(short refNum)
      * describing six scan reads and nothing else. Read it with:  dm 'Si3W'  (dmaRd,pioRd,dmaWr,pioWr,
      * wedgeResets,dmaShorts) or via the probe. A counter that stops before the interesting part is not
      * a counter. */
-    { extern UInt32 gCensusBlk[8];
+    { extern UInt32 gCensusBlk[11];
       gCensusBlk[0] = gDmaReqs; gCensusBlk[1] = gPioReqs;
       gCensusBlk[2] = gDmaWrites; gCensusBlk[3] = gPioWrites;
       gCensusBlk[4] = gSil.wedgeResets; gCensusBlk[5] = gSil.dmaShorts;
       gCensusBlk[6] = gPioByLevel; gCensusBlk[7] = gDmaLatchEvents;
+      gCensusBlk[8] = gSil.shortRemZero; gCensusBlk[9] = gSil.shortRemNonZero;
+      gCensusBlk[10] = gSil.shortRemSum;
       if (NewGestaltValue('Si3W', (long)&gCensusBlk[0]) != noErr)
           (void)SetGestaltValue('Si3W', (long)&gCensusBlk[0]); }
     D1Global("global block BASELINE (healthy, scan end):");
