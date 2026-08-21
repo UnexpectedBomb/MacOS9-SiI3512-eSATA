@@ -1241,7 +1241,27 @@ static UInt32 gDmaBrokenAtUs = 0;   /* v159: when the latch fired, for the self-
  * v159's cumulative-3-forever, now this duration). The rule needs its corollary stated: a guard's
  * cost must be BOUNDED BY MEASUREMENT AGAINST THE FAULT RATE IT GUARDS. 44 events do not justify
  * 13,408 penalties, and nothing in the code said otherwise until the counters were divided. */
-#define kSilDmaBrokenUs 50000UL     /* v166: 50 ms (v162: 250 ms; original: 2 s) */
+/* ★★★★★ v168 -- BACK TO 250 ms AND 3 CONSECUTIVE. THE LATCH WAS PROTECTING SOMETHING I DID NOT
+ * RECOGNISE, AND REMOVING IT CAUSED HARD DISK ERRORS.
+ * v166/v167 made the latch rare (20 consecutive, 50 ms) on the reasoning that a 7% short rate is
+ * normal traffic and a 3-in-a-row trigger fires on healthy operation. The amplification metric
+ * agreed: blackouts fell 1,039 -> 121 -> 71 and the ratio went 305x -> 0x. But look at what the
+ * data path actually became:
+ *   WITH the latch (v162): 3 shorts arm it, and for 250 ms every chunk takes the PIO-PRIMARY branch
+ *     -- PIO on a SETTLED device, with no DMA attempt and no COMRESET in front of it.
+ *   WITHOUT it (v167): the latch never arms, so EVERY chunk attempts DMA, shorts, stops the engines,
+ *     COMRESETs, and only THEN does its PIO fallback read -- i.e. essentially every PIO read now
+ *     happens on a device that was link-reset microseconds earlier.
+ * ⇒ THE LATCH'S REAL FUNCTION WAS TO MOVE MOST PIO READS OFF THE IMMEDIATELY-POST-COMRESET PATH.
+ * The evidence is decisive: v162 did MORE resets (3,117) over 12x MORE data (547 MB) with rejCount=0,
+ * while v167 hit THREE hard transfer failures (rejReason=10) after 45 MB. ~0.14% of post-reset PIO
+ * reads fail, and with the latch those reads mostly do not happen.
+ * ⚠ AND MY DIAGNOSIS OF WHY WAS ALSO WRONG ONCE: I blamed deferBusyDrops (30 vs 2) pushing requests
+ * to level 1 where >8 blocks are refused -- but intTooBig read 0, so that never happened. The counter
+ * refuted me directly, which is the whole reason it exists.
+ * ⇒ RULE: a guard whose removal you justify on ONE metric must be re-justified against the ERROR
+ * counters. "Amplification 0x" looked like a clean win while reliability was collapsing. */
+#define kSilDmaBrokenUs 250000UL    /* v168: 250 ms restored (v162's proven value) */
 static UInt32 gDmaLatchEvents = 0;  /* v162: blackouts entered -- the census can now divide the
                                      * guard's cost by the fault count WITHOUT hand arithmetic */
 static UInt32 gRateGood = 0, gRateTried = 0;   /* v145: per-cap success rate, printed after restore */
@@ -1536,10 +1556,10 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
                  * once. That is the distinction the guard should have drawn from the start:
                  * DEAD ENGINE, not UNLUCKY STREAK. Blackout also 250 -> 50 ms, so even a real trip
                  * costs 5x less. [[feedback_guards_must_not_latch]], fourth application. */
-                if (gDmaShortsRun >= 20 && !gDmaBroken) {
+                if (gDmaShortsRun >= 3 && !gDmaBroken) {   /* v168: 3, as v162 proved */
                     gDmaBroken = 1; gDmaBrokenAtUs = sil_usec_now();
                     gDmaLatchEvents++;   /* v162: how often the blackout fired, for the census */
-                    D1S("*** DMA reads OFF (20 consecutive shorts = dead engine) -- PIO, probe in 50 ms ***");
+                    D1S("*** DMA reads OFF (3 shorts) -- PIO on a settled device, probe in 250 ms ***");
                 }
                 sil_dma_complete(ck, bytes);
                 BlockMoveData(gStageP, buf, (long)bytes);
