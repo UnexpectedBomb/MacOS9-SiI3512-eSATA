@@ -49,13 +49,34 @@ static short gDLog = 0, gDVol = 0;
 static int   gLogQuiet = 0;   /* v41: set at the END of kInitialize. Once set, DWrite is a
    * no-op, so kRead/kWrite/kControl/kStatus do ZERO File Manager calls during the mount
    * (no FSWrite/FlushVol re-entry) — matching the proven USB2 FAT-mount driver. */
+/* ★★★★★ v164 -- THE LOG APPENDS NOW, BECAUSE TRUNCATING IT DESTROYED A CRASHED RUN'S EVIDENCE.
+ * This function used to FSpDelete + FSpCreate on every open, so every boot erased the previous
+ * boot's log. On 2026-08-21 that cost the entire v163 result: the run crashed to MacsBug in Phase B
+ * AFTER Phase A had written its four FIFO-sweep lines, and the very next boot -- taken to get the
+ * machine back and copy the log off -- ran kOpen, truncated the file, and deleted the measurement.
+ * The crash was recoverable; losing the data was not, and it was structural: a crashed run can only
+ * be read by rebooting, and rebooting was what erased it.
+ * The sibling USB2 driver already had this right (CLAUDE.md: "the driver APPENDS across loads --
+ * delete it first, and read from the LAST banner"), so this driver was the odd one out.
+ * ⇒ Append, and read from the last banner. Bounded at 256 KB so decades of boots cannot fill a
+ * volume: past that we start fresh, which is safe because the interesting run is always the last. */
 static void DLogOpen(void)
 {
-    long d; FSSpec sp;
+    long d, eof; FSSpec sp; OSErr e;
     if (FindFolder(kOnSystemDisk, kSystemFolderType, kDontCreateFolder, &gDVol, &d) != noErr) return;
-    if (FSMakeFSSpec(gDVol, d, "\pSiI3512 Driver Log", &sp) == noErr) FSpDelete(&sp);
-    if (FSpCreate(&sp, 'ttxt', 'TEXT', smSystemScript) != noErr) return;
-    if (FSpOpenDF(&sp, fsRdWrPerm, &gDLog) != noErr) gDLog = 0;
+    e = FSMakeFSSpec(gDVol, d, "\pSiI3512 Driver Log", &sp);
+    if (e == fnfErr) {
+        if (FSpCreate(&sp, 'ttxt', 'TEXT', smSystemScript) != noErr) return;
+    } else if (e != noErr) return;
+    if (FSpOpenDF(&sp, fsRdWrPerm, &gDLog) != noErr) { gDLog = 0; return; }
+    if (GetEOF(gDLog, &eof) == noErr) {
+        if (eof > 262144L) {                 /* runaway guard: start over, keep the newest run */
+            (void)SetEOF(gDLog, 0);
+            (void)SetFPos(gDLog, fsFromStart, 0);
+        } else {
+            (void)SetFPos(gDLog, fsFromStart, eof);   /* APPEND: the previous run survives */
+        }
+    }
 }
 /* v71 LOG LEVELS (set in ONE place -- CMakeLists.txt, SIL_LOG_LEVEL; see the long note there).
  * DWriteRaw is the actual File Manager write and is ALWAYS compiled, because the banner must
@@ -3205,63 +3226,29 @@ OSStatus sil_disk_scan_and_add(short refNum)
                         if (!gSilIntLevel) (void)sil_port_linkup(&gSil, p);
                         sil_program_port_cfg(&gSil, p);
                     }
-                    /* ---- PHASE B: is the COMRESET after a SHORT necessary? ORACLE-GATED. ---- */
-                    gSilFifoCfg = 0x0202UL;            /* back to the shipping threshold */
-                    sil_program_port_cfg(&gSil, p);
-                    { UInt32 k, tried = 0, gotShort = 0, mism = 0, noResetOk = 0, nextDmaOk = 0;
-                      UInt32 s0 = gSil.dmaShorts;
-                      /* Phase A always calls disk_rw at least once, which resolves gStageP -- but the
-                       * PIO reads below dereference it directly, so never take that on trust. */
-                      if (!gStageP) { D1S("  (no staging buffer -- Phase B skipped)"); goto streamDone; }
-                      gSilShortNoReset = 1;            /* shorts skip the reset from here */
-                      for (k = 0; k < 40UL && gotShort < 20UL && !aborted; k++) {
-                        UInt32 before = gSil.dmaShorts;
-                        if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
-                        tried++;
-                        gDmaBroken = 0; gDmaShortsRun = 0;
-                        (void)disk_rw(p, base + k * kChunk, kChunk, (UInt8 *)bufA, 0);
-                        if (gSil.dmaShorts == before) continue;   /* no short -- nothing to test */
-                        gotShort++;
-                        /* (a) NO reset has run. Read the chunk by PIO. */
-                        if (sil_ata_read_pio(&gSil, p, base + k * kChunk, (UInt16)kChunk, gStageP)) {
-                            noResetOk++;
-                            BlockMoveData(gStageP, bufA, (long)(kChunk * 512UL));
-                            /* (b) NOW reset, and re-read as the trusted reference. */
-                            if (!gSilIntLevel) { (void)sil_port_linkup(&gSil, p);
-                                                 sil_program_port_cfg(&gSil, p); }
-                            if (sil_ata_read_pio(&gSil, p, base + k * kChunk, (UInt16)kChunk, gStageP)) {
-                                UInt32 i4; BlockMoveData(gStageP, bufB, (long)(kChunk * 512UL));
-                                for (i4 = 0; i4 < kChunk * 512UL; i4++)
-                                    if (((UInt8 *)bufA)[i4] != ((UInt8 *)bufB)[i4]) { mism++; break; }
-                            }
-                        }
-                        /* (c) is the ENGINE still usable for DMA, never having been reset? */
-                        gDmaBroken = 0; gDmaShortsRun = 0;
-                        if (disk_rw(p, 4460608UL + k * kChunk, kChunk, (UInt8 *)bufB, 0)) nextDmaOk++;
-                      }
-                      gSilShortNoReset = 0;
-                      { Str255 L; L[0]=0;
-                        PApp(L,"  NO-RESET ORACLE: attempts="); PAppN(L,(long)tried);
-                        PApp(L,"  shorts="); PAppN(L,(long)gotShort);
-                        PApp(L,"  PIO-ok-no-reset="); PAppN(L,(long)noResetOk);
-                        PApp(L,"  MISMATCH="); PAppN(L,(long)mism);
-                        PApp(L,"  next-DMA-ok="); PAppN(L,(long)nextDmaOk);
-                        DWriteRaw(L); }
-                      { Str255 L; L[0]=0;
-                        PApp(L, (gotShort > 0UL && mism == 0UL && noResetOk == gotShort)
-                                  ? "  ==> SKIPPING THE RESET AFTER A SHORT IS SAFE (byte-identical, engine reusable)"
-                                  : "  ==> NOT PROVEN -- the reset stays on the short path");
-                        DWriteRaw(L); }
-                      gSil.dmaShorts = s0; }
-                    D1S("  READ PHASE A AS: the FIFO threshold with the LOWEST short rate wins; a rate");
-                    D1S("    near zero makes the whole recovery cost moot. PHASE B is the fallback:");
-                    D1S("    it prices a short at ~1 ms instead of ~86 ms IF the oracle says it is safe.");
+                    /* ---- PHASE B IS DELETED. THE v163 CRASH ANSWERED IT: NO. -----------------
+                     * v163 ran this as a no-reset oracle and took a PowerPC access exception at
+                     * sil_r8 reading the ATA STATUS register (R3=0xF2000440 = the port-0 taskfile
+                     * I/O base, R4=7 = STATUS), from tf_wait inside a PIO read inside disk_rw --
+                     * the v60/v93 APERTURE-GATING crash class. tf_blocked() cannot see that state:
+                     * it checks BMDMA ACTIVE, and this project already knew the taskfile aperture is
+                     * gated SEPARATELY ("at mount everything is healthy EXCEPT the taskfile
+                     * aperture", v60). So the COMRESET after a short is not removable overhead --
+                     * IT IS WHAT RE-OPENS THE TASKFILE APERTURE. ~86 ms per short is a floor for
+                     * this recovery, and the only way to win is to stop needing it (Phase A) or to
+                     * find a CHEAPER reset that also re-opens the aperture (an ATA soft reset via
+                     * the device-control register, which is what libata tries before a hard reset --
+                     * the next lever if Phase A comes back empty).
+                     * ⚠ gSilShortNoReset is removed with it: a knob proven to fault the machine has
+                     * no business remaining in the tree, even defaulted off. The shortWithIrq /
+                     * timeoutNoIrq counters STAY -- they are free telemetry and they are what let a
+                     * future run tell the two failure modes apart without provoking either. */
                     if (aborted) D1S("  *** 50 s ABORT -- partial result above; config restored ***");
                 }
               streamDone:
                 if (bufA) DisposePtr(bufA);
                 if (bufB) DisposePtr(bufB);
-                gSilShortNoReset = 0; gSilPrd32 = 0;
+                gSilPrd32 = 0;
                 gSilFifoCfg = 0x0202UL;
                 gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0; gDmaShortsRun = 0;
                 gSil.dmaShorts = 0; gSil.wedgeResets = 0; gSil.pioFallbacks = 0;

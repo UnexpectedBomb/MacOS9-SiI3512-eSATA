@@ -47,9 +47,6 @@ UInt32 gTfSite = 0;
 UInt32 gSilIntLevel = 0;           /* set per-op by disk_io from CurrentExecutionLevel() */
 UInt32 gRecovAtLvl2 = 0;           /* v159: recoveries COMPLETED at deferred level -- the proof the
                                     * L2R harness reads; production leaves it as a health telltale */
-/* v163: measurement-only -- skip the COMRESET when the failure is a SHORT (IRQ asserted = the device
- * finished; only our engine was starved). Default 0 = every failure resets, exactly as v1-v162. */
-int    gSilShortNoReset = 0;
 /* v115: 0 = task level (600 ms), 1 = hardware interrupt (10 ms -- must not block the VBL),
  * 2 = DEFERRED TASK, where interrupts are ENABLED, so a real transfer is affordable (100 ms). */
 #define SIL_TF_WAIT_DEF_MS  100UL
@@ -494,21 +491,23 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
              * or the next op trips tf_wait's ERR early-out and reports a phantom failure. */
             /* ★ v159: legal at level 2 now (see the long note at the entry-poll site above). This
              * short/wedge handler is THE site whose skipped recovery produced the v153b failed copy. */
-            /* ★★★★★ v163 -- A SHORT IS NOT A STALL, AND CONFLATING THEM COSTS 86 ms EVERY TIME.
-             * The v82 comment above says "the device is stalled mid-command". That is true for a
-             * TIMEOUT (no IRQ ever asserted -- the device really is stuck) and FALSE for a SHORT
-             * (IRQ SET with ACTIVE still set: the device ASSERTED INTRQ, i.e. its command COMPLETED;
-             * only our host engine was left owed data because the FIFO overran). Both take the same
-             * COMRESET today, and the v162 copy census priced it: 3,117 shorts x ~86 ms = 268 s of
-             * pure reset on a 547 MB copy, which is most of why it ran at ~1 MB/s.
-             * gSilShortNoReset (measurement-only, default 0) skips the reset for the SHORT case so a
-             * run can prove the device is usable without it -- with an oracle, because a desynced link
-             * would corrupt data SILENTLY, and this project has that scar (v129).
-             * ⚠ The TIMEOUT case keeps its COMRESET unconditionally; nothing here weakens that. */
+            /* ★★★★★ v163/v164 -- A SHORT AND A TIMEOUT ARE DIFFERENT FAILURES, BUT BOTH NEED THE
+             * RESET. The v82 comment above says "the device is stalled mid-command". That is exactly
+             * right for a TIMEOUT (no IRQ ever asserted) and wrong for a SHORT (IRQ SET with ACTIVE
+             * still set: the device ASSERTED INTRQ, so its command COMPLETED; only our host engine
+             * was left owed data because the FIFO overran). v162's copy census priced the reset at
+             * 3,117 shorts x ~86 ms = 268 s on a 547 MB copy, so v163 tried skipping it for shorts.
+             * ⇒ IT CRASHED. PowerPC access exception in sil_r8 reading ATA STATUS through the port-0
+             * taskfile I/O window -- the v60/v93 aperture-gating fault. tf_blocked() cannot prevent
+             * it: that guard checks BMDMA ACTIVE, and the taskfile aperture is gated SEPARATELY (v60:
+             * "at mount everything is healthy EXCEPT the taskfile aperture"). THE COMRESET IS WHAT
+             * RE-OPENS THE APERTURE. So ~86 ms is the floor for THIS recovery, the knob is gone, and
+             * the two ways forward are: stop needing recovery (drive the short rate down) or find a
+             * cheaper reset that also re-opens the aperture (ATA soft reset, which libata tries first).
+             * The counters stay: they separate the two failure modes for free, with nothing provoked. */
             { int isShort = (st & SIL_BMDMA_IRQ) ? 1 : 0;
               if (isShort) sc->shortWithIrq++; else sc->timeoutNoIrq++;
-              if (!(isShort && gSilShortNoReset)
-                  && gSilIntLevel != 1UL && sil_port_linkup(sc, port)) {
+              if (gSilIntLevel != 1UL && sil_port_linkup(sc, port)) {
                   sc->port[port].present = 1;
                   (void)wait_ready(sc, port, gSilIntLevel ? 500 : 2000);
                   gLastRecovStatus = (UInt32)tf_r8(sc, port, SIL_TF_STATUS);
