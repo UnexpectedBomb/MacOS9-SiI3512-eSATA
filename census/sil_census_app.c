@@ -44,7 +44,7 @@
 #include <Devices.h>
 
 #define kFontIDMonaco 4
-#define SIL_CENSUS_VER "c8"
+#define SIL_CENSUS_VER "c9"
 
 /* ★ MIRROR OF THE DRIVER'S HEALTH BLOCK -- sil3512_disk.c, the SilHealth typedef.
  * ⚠ KEEP IN SYNC, FIELD FOR FIELD. This is a raw cast over driver memory: one inserted field and
@@ -74,6 +74,11 @@ typedef struct {
 /* c3 = the v160 shipping config: gate retired (65535), chunk = one staging buffer. */
 #define kGateAsBuilt   65535UL
 #define kChunkAsBuilt  24UL   /* v161 */
+/* ★ c9 -- THE HIGHEST DRIVER THIS APP KNOWS HOW TO READ IN FULL. A v174 run was analysed from a
+ * census produced by c6, which reads only 11 of the 19 published counters -- so the chunk-size table
+ * the whole build existed to collect was silently absent, the data died with the reboot, and the run
+ * was wasted. An old reader against a new driver must SAY it is under-reporting, not omit quietly. */
+#define kCensusKnowsDriver 176UL
 
 static void PCat(Str255 d, const char *s){ short l=d[0]; while(*s&&l<255)d[++l]=(unsigned char)*s++; d[0]=(unsigned char)l; }
 static void PCatDec(Str255 d, long v){ char t[12]; short n=0; unsigned long u;
@@ -169,6 +174,11 @@ int main(void)
         Say1("  driver version (SIL_DRIVER_VERNUM) = ", H->ver);
         /* ★ c8: a v174 run was analysed from a census file left over from the v173 boot -- the
          * numbers were byte-identical and only this version line gave it away. Say it loudly. */
+        if (H->ver > kCensusKnowsDriver) {
+            Say("!! THIS CENSUS APP IS OLDER THAN THE DRIVER. It can only read the counters it knows");
+            Say("   about, so any newer measurement block is PUBLISHING DATA THIS LOG DOES NOT SHOW.");
+            Say("   Use the census app staged alongside the ROM you booted, or the run is wasted.");
+        }
         Say("  ^^ CHECK THIS AGAINST THE ROM YOU JUST BOOTED. If it does not match, this log is");
         Say("     STALE -- the app was not run this boot and every number below belongs to an");
         Say("     earlier one. Run the census AFTER the copy, on the SAME boot.");
