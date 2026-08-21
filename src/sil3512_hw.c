@@ -123,17 +123,24 @@ static void sil_apply_rerr_quirk(sil_softc *sc, int port)
  * v93 measured the PCI cache-line register at 1 dword -- a nonsense 4-byte line for a G4 -- which
  * drove the FIFO threshold to its 0x0101 minimum. Both are swept by the disk.c matrix. */
 UInt32 gSilXferMode = 3;          /* 3 = UDMA; 0xFF = leave as found */
-/* ★★★★★ v172 -- 0x0909, AND THE REASON IS THAT v164'S SWEEP MEASURED THE WRONG BUS.
- * v164 swept {0x0202,0x0303,0x0505,0x0909} and called the threshold "flat, NOT the fix" -- 54/53/54/
- * 42%. Every cell of that sweep ran inside kOpen, where nothing else on the machine is bus-mastering.
- * The three-census test proved production is a different world: 109 MB of QuickBench reads (eSATA ->
- * MEMORY, one bus master) produced ZERO shorts, while 51 MB of Finder copy (eSATA read DMA + boot-disk
- * write DMA, TWO bus masters) produced 391 = 9.5%. The FIFO threshold is precisely the knob that
- * decides how much the chip can buffer while it waits to win the bus back -- so it is exactly the
- * parameter a quiet-bus sweep cannot evaluate, and 0x0909 was still the best of the four even there.
- * cls=9 corresponds to Linux's (cacheline/8)+1 for a 64-byte line; the register is two byte fields.
- * ⇒ This is now measured the only valid way: a real Finder copy, read back from the census. */
-UInt32 gSilFifoCfg  = 0x0909;     /* v172: deepest threshold, re-tested under real bus contention */
+/* ★★★★★ v173 -- 0x0101, THE MINIMUM, BECAUSE THE TWO REGIMES RANK THIS KNOB IN OPPOSITE DIRECTIONS.
+ * The FIFO threshold is now the single best-documented illustration of rule 9 in this project:
+ *     v164, kOpen, IDLE bus : 0x0202=54%  0x0303=53%  0x0505=54%  0x0909=42%  -> deeper looked BEST
+ *     production, CONTENDED : 0x0202=9.5%                         0x0909=43.9% -> deeper is 4.6x WORSE
+ * Same register, same card, opposite verdicts, because the regimes differ. v172 shipped 0x0909 on the
+ * strength of the idle-bus sweep and the short rate quadrupled; the readback confirmed the write took
+ * (reg 0x40 = 0x00000909), so this is a real measurement rather than a failed poke.
+ * MECHANISM: the threshold is how much the chip accumulates BEFORE it asks for the bus. On an idle bus
+ * waiting costs nothing -- the grant is always there -- so a deeper threshold just means fatter, more
+ * efficient bursts. Under contention, waiting is precisely how the FIFO fills to overflowing before it
+ * ever wins a grant. Contended transfers want to ask EARLY AND OFTEN and drain continuously.
+ * ⇒ Two production points establish the direction (lower is better); 0x0101 is the minimum the field
+ * allows and the only untested value below the one that gave 9.5%. If it beats 0x0202 this knob is
+ * settled from below; if it is worse, 0x0202 is the optimum and the knob is finished either way.
+ * ⚠ v93 originally derived 0x0202 from the PCI cache-line register reading 1 dword and called that a
+ * "nonsense 4-byte line". It may not have been nonsense: a minimal threshold is what a contended
+ * shared bus actually wants, and the card's own FCode may have known that. */
+UInt32 gSilFifoCfg  = 0x0101;     /* v173: minimum threshold -- ask for the bus early and often */
 /* v96: 8 sectors = 4096 bytes, the largest size v95 completed by DMA with margin. The worst ceiling
  * v95 observed under contention was 7164 bytes, so 15 (Linux's value, 7680) is NOT safe here -- 8
  * keeps a 1.75x margin against the worst measurement rather than sitting 500 bytes above it. The
