@@ -1191,11 +1191,34 @@ int gSilTestForceDmaReads = 0;
  * global with no live setter is inert in a release build. */
 int gSilTestAllowDeferredDma = 0;
 static UInt32 gDmaShortsRun = 0;    /* v159: the CURRENT run of shorts; reset by any clean DMA chunk */
-static UInt32 gDmaBrokenAtUs = 0;   /* v159: when the latch fired, for the 2 s self-probe */
+static UInt32 gDmaBrokenAtUs = 0;   /* v159: when the latch fired, for the self-probe */
+/* ★★★★★ v162 -- 250 ms, NOT 2 s. THE GUARD WAS COSTING 305x WHAT THE FAULT COST, MEASURED.
+ * v161 shipped fast reads (QuickBench: 39.7 MB/s at 16 KB, 59.6 at 64 KB, 72.1 at 512 KB; census
+ * 99% of read requests took DMA) yet a Finder copy still felt slow. The census says why, and the
+ * arithmetic closes exactly:
+ *     44 real dmaShorts  = 0.067% of ~65,000 read chunks
+ *     pioFallbacks 15,273 - 1,821 PIO writes - 44 shorts = 13,408 LATCHED-PIO read chunks = 20.6%
+ *   ⇒ the latch turned 44 events into 13,408 PIO chunks: a 305x AMPLIFICATION. Those chunks are
+ *     157 MB served at ~2 MB/s = ~79 s of the copy; everything else ran at DMA speed. Effective
+ *     rate 8.4 MB/s against a 72 MB/s transport, and the guard owns the entire gap.
+ * WHY 2 s WAS WRONG: shorts cluster (44 shorts fired ~14 latches, so they really do arrive 3-in-a-
+ * run), but the storm itself is over in milliseconds -- the SSD moves past the cache-hot extent.
+ * A 2 s blackout after each cluster is ~100x longer than the condition it waits out.
+ * WHY 250 ms IS RIGHT, AND WHY IT IS STILL SAFE: the probe costs ONE short (~86 ms: COMRESET +
+ * that chunk by PIO), so in a GENUINE dead-engine storm the overhead is 86/336 = 26% over pure
+ * PIO -- the case the latch exists for stays protected. In the REAL 0.067% regime: ~14 latches x
+ * 250 ms = 3.5 s of PIO instead of 79. Projected effective rate ~42 MB/s.
+ * ⚠ THIRD TIME [[feedback_guards_must_not_latch]] HAS BEEN THE ANSWER HERE (v102's mount budget,
+ * v159's cumulative-3-forever, now this duration). The rule needs its corollary stated: a guard's
+ * cost must be BOUNDED BY MEASUREMENT AGAINST THE FAULT RATE IT GUARDS. 44 events do not justify
+ * 13,408 penalties, and nothing in the code said otherwise until the counters were divided. */
+#define kSilDmaBrokenUs 250000UL    /* v162: latch blackout (was 2 s -- a 305x over-penalty) */
+static UInt32 gDmaLatchEvents = 0;  /* v162: blackouts entered -- the census can now divide the
+                                     * guard's cost by the fault count WITHOUT hand arithmetic */
 static UInt32 gRateGood = 0, gRateTried = 0;   /* v145: per-cap success rate, printed after restore */
 static UInt32 gFailLogged = 0;   /* v132: bounded count of failure lines written */
 static UInt32 gPioByLevel = 0;   /* requests forced to PIO purely by the execution-level rule */
-UInt32 gCensusBlk[7] = {0,0,0,0,0,0,0};          /* published as Gestalt 'Si3W'; live, not scan-only */
+UInt32 gCensusBlk[8] = {0,0,0,0,0,0,0,0};   /* v162: +gDmaLatchEvents */          /* published as Gestalt 'Si3W'; live, not scan-only */
 /* v97: circuit-breaker + mount visibility. The mount has hung twice with ZERO instrumentation of its
  * own; these are memory-only counters (no File Manager) so they are safe at any level, and the probe
  * prints them after PBMountVol returns. */
@@ -1306,7 +1329,7 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     /* ★ v159: the 2 s self-probe. A latched gDmaBroken now expires: the next request after 2 s
      * retries DMA with a fresh 3-short budget. During a genuine storm this costs one ~80 ms probe
      * per 2 s of PIO (~4%); after the storm it restores DMA immediately. See the latch note below. */
-    if (gDmaBroken && (UInt32)(sil_usec_now() - gDmaBrokenAtUs) > 2000000UL) {
+    if (gDmaBroken && (UInt32)(sil_usec_now() - gDmaBrokenAtUs) > kSilDmaBrokenUs) {
         gDmaBroken = 0; gDmaShortsRun = 0;
     }
     if (!gStageP) return 0;                       /* v88: no staging buffer, no DMA */
@@ -1355,6 +1378,7 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     gCensusBlk[2] = gDmaWrites; gCensusBlk[3] = gPioWrites;
     gCensusBlk[4] = gSil.wedgeResets; gCensusBlk[5] = gSil.dmaShorts;
     gCensusBlk[6] = gPioByLevel;
+    gCensusBlk[7] = gDmaLatchEvents;   /* v162 */
     /* ★★★★★ v96: the measured hardware ceiling. See gSilMaxSect in sil3512.h -- the SATA link
      * outruns this card's drain to a shared 33 MHz PCI bus, so a command longer than the card's
      * bus-hold budget overruns the FIFO and truncates. Capping the COMMAND lets the FIFO drain
@@ -1473,7 +1497,8 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
                 gDmaShortsRun++;
                 if (gDmaShortsRun >= 3 && !gDmaBroken) {
                     gDmaBroken = 1; gDmaBrokenAtUs = sil_usec_now();
-                    D1S("*** DMA reads OFF (short run) -- PIO now, self-probe in 2 s ***");
+                    gDmaLatchEvents++;   /* v162: how often the blackout fired, for the census */
+                    D1S("*** DMA reads OFF (short run) -- PIO now, self-probe in 250 ms ***");
                 }
                 sil_dma_complete(ck, bytes);
                 BlockMoveData(gStageP, buf, (long)bytes);
@@ -3733,11 +3758,11 @@ OSStatus sil_disk_scan_and_add(short refNum)
      * describing six scan reads and nothing else. Read it with:  dm 'Si3W'  (dmaRd,pioRd,dmaWr,pioWr,
      * wedgeResets,dmaShorts) or via the probe. A counter that stops before the interesting part is not
      * a counter. */
-    { extern UInt32 gCensusBlk[7];
+    { extern UInt32 gCensusBlk[8];
       gCensusBlk[0] = gDmaReqs; gCensusBlk[1] = gPioReqs;
       gCensusBlk[2] = gDmaWrites; gCensusBlk[3] = gPioWrites;
       gCensusBlk[4] = gSil.wedgeResets; gCensusBlk[5] = gSil.dmaShorts;
-      gCensusBlk[6] = gPioByLevel;
+      gCensusBlk[6] = gPioByLevel; gCensusBlk[7] = gDmaLatchEvents;
       if (NewGestaltValue('Si3W', (long)&gCensusBlk[0]) != noErr)
           (void)SetGestaltValue('Si3W', (long)&gCensusBlk[0]); }
     D1Global("global block BASELINE (healthy, scan end):");

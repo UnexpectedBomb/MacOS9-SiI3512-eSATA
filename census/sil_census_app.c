@@ -44,7 +44,7 @@
 #include <Devices.h>
 
 #define kFontIDMonaco 4
-#define SIL_CENSUS_VER "c4"
+#define SIL_CENSUS_VER "c5"
 
 /* ★ MIRROR OF THE DRIVER'S HEALTH BLOCK -- sil3512_disk.c, the SilHealth typedef.
  * ⚠ KEEP IN SYNC, FIELD FOR FIELD. This is a raw cast over driver memory: one inserted field and
@@ -114,7 +114,7 @@ int main(void)
     long hAddr=0, wAddr=0;
     SilHealthMirror *H = 0;
     volatile UInt32 *W = 0;
-    UInt32 dmaRd=0,pioRd=0,dmaWr=0,pioWr=0,wedges=0,shorts=0,byLevel=0;
+    UInt32 dmaRd=0,pioRd=0,dmaWr=0,pioWr=0,wedges=0,shorts=0,byLevel=0,latches=0;
     int haveH=0, haveW=0;
 
     InitGraf(&qd.thePort); InitFonts(); InitWindows(); InitMenus();
@@ -149,9 +149,10 @@ int main(void)
 
     /* ---- 'Si3W': the transport split ---- */
     if (Gestalt('Si3W', &wAddr) == noErr && wAddr != 0
-        && PlausibleRead((unsigned long)wAddr, 7*4)) {
+        && PlausibleRead((unsigned long)wAddr, 8*4)) {
         W = (volatile UInt32 *)wAddr;
         dmaRd=W[0]; pioRd=W[1]; dmaWr=W[2]; pioWr=W[3]; wedges=W[4]; shorts=W[5]; byLevel=W[6];
+        latches=W[7];   /* c5: v162+ publishes the blackout count here; 0 on older drivers */
         haveW = 1;
     } else {
         Say("!! Gestalt('Si3W') absent or implausible -- no transport split available.");
@@ -250,6 +251,21 @@ int main(void)
         if (dmaRd + pioRd > 0) {
             L[0]=0; PCat(L,"  ==> "); PCatDec(L,(long)((dmaRd * 100UL) / (dmaRd + pioRd)));
             PCat(L,"% of READ requests took DMA"); Out(L);
+        }
+        /* ★ c5 -- THE GUARD'S COST, DIVIDED BY THE FAULT IT GUARDS. v161 read 99% DMA and still
+         * ran at 8.4 MB/s because the short-latch blackout served 13,408 chunks by PIO for 44 real
+         * shorts -- a 305x amplification that took hand arithmetic to see. Compute it here so the
+         * next over-penalty is visible in the log itself. */
+        Say1("  latch blackouts entered (v162+) = ", latches);
+        if (H && H->pioFallbacks > pioWr + shorts) {
+            UInt32 latched = H->pioFallbacks - pioWr - shorts;
+            L[0]=0; PCat(L,"  PIO chunks attributable to the BLACKOUT = "); PCatDec(L,(long)latched);
+            PCat(L,"  (~"); PCatDec(L,(long)(latched * 12UL / 1024UL)); PCat(L," MB at PIO speed)"); Out(L);
+            if (shorts) {
+                L[0]=0; PCat(L,"  ==> GUARD AMPLIFICATION: "); PCatDec(L,(long)(latched / shorts));
+                PCat(L,"x  (PIO chunks per real short -- large means the guard costs more"); Out(L);
+                Say("      than the fault; see feedback_guards_must_not_latch)");
+            }
         }
         Say("");
     }
