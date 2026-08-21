@@ -106,6 +106,11 @@ message(STATUS "SiI3512: SIL_DMA_L2R = ${SIL_DMA_L2R}")
 set(SIL_DMA_STREAM 0 CACHE STRING "1 = streaming short-rate sweep + no-reset oracle")
 add_compile_definitions(SIL_DMA_STREAM=${SIL_DMA_STREAM})
 message(STATUS "SiI3512: SIL_DMA_STREAM = ${SIL_DMA_STREAM}")
+
+# v165: short rate vs transfer mode (UDMA vs MDMA) x chunk -- the fill-side lever.
+set(SIL_DMA_MODE 0 CACHE STRING "1 = transfer-mode sweep (fill-rate hypothesis)")
+add_compile_definitions(SIL_DMA_MODE=${SIL_DMA_MODE})
+message(STATUS "SiI3512: SIL_DMA_MODE = ${SIL_DMA_MODE}")
 message(STATUS "SiI3512: SIL_DMA_MAPTEST = ${SIL_DMA_MAPTEST}")
 message(STATUS "SiI3512: SIL_DMA_BISECT = ${SIL_DMA_BISECT}")
 message(STATUS "SiI3512: SIL_DMA_RELY = ${SIL_DMA_RELY}")
