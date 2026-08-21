@@ -44,7 +44,7 @@
 #include <Devices.h>
 
 #define kFontIDMonaco 4
-#define SIL_CENSUS_VER "c7"
+#define SIL_CENSUS_VER "c8"
 
 /* ★ MIRROR OF THE DRIVER'S HEALTH BLOCK -- sil3512_disk.c, the SilHealth typedef.
  * ⚠ KEEP IN SYNC, FIELD FOR FIELD. This is a raw cast over driver memory: one inserted field and
@@ -117,7 +117,7 @@ int main(void)
     UInt32 dmaRd=0,pioRd=0,dmaWr=0,pioWr=0,wedges=0,shorts=0,byLevel=0,latches=0;
     UInt32 remZero=0,remNonZero=0,remSum=0;
     UInt32 csChunks[4]={0,0,0,0}, csShorts[4]={0,0,0,0};
-    static const unsigned long kCSizes[4] = { 8, 16, 24, 32 };
+    static const unsigned long kCSizes[4] = { 8, 12, 16, 24 };   /* v175: none above shipping */
     int haveH=0, haveW=0;
 
     InitGraf(&qd.thePort); InitFonts(); InitWindows(); InitMenus();
@@ -167,6 +167,11 @@ int main(void)
         Str255 L;
         Say("--- driver identity ---");
         Say1("  driver version (SIL_DRIVER_VERNUM) = ", H->ver);
+        /* ★ c8: a v174 run was analysed from a census file left over from the v173 boot -- the
+         * numbers were byte-identical and only this version line gave it away. Say it loudly. */
+        Say("  ^^ CHECK THIS AGAINST THE ROM YOU JUST BOOTED. If it does not match, this log is");
+        Say("     STALE -- the app was not run this boot and every number below belongs to an");
+        Say("     earlier one. Run the census AFTER the copy, on the SAME boot.");
         L[0]=0; PCat(L,"  health block @ 0x"); PCatHex(L,(unsigned long)hAddr,8); Out(L);
         Say("");
         Say("--- THE HEADLINE: WHAT SIZE DOES THE FILE MANAGER ACTUALLY ASK FOR? ---");

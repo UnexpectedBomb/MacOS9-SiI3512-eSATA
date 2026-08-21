@@ -1300,7 +1300,20 @@ static UInt32 gDmaBrokenAtUs = 0;   /* v159: when the latch fired, for the self-
  * measures. v157 swept sizes and said "hostile at every size"; that was an idle bus and is void.
  * ⚠ SAFE BY CONSTRUCTION: every value is <= the staging buffer, the chunk loop already handles any
  * size, and correctness is guaranteed by the armed PIO fallback regardless of which size shorts. */
-static const UInt32 kCSweep[4] = { 8UL, 16UL, 24UL, 32UL };
+/* ★★★★★ v175 -- NO SIZE ABOVE THE SHIPPING DEFAULT. v174 included 32 sectors and the user hit a
+ * disk error during the copy. I cannot prove 32 caused it (no census was taken that boot), but it is
+ * my change, it is the prime suspect, and including it was a design mistake regardless:
+ *   - the HYPOTHESIS is that SMALLER exposure helps under contention (a 4 KB command is exposed for
+ *     ~53 us versus ~160 us for 12 KB), so a size ABOVE the shipping 24 answers nothing the
+ *     hypothesis asks;
+ *   - and it is the one size in the set LESS proven than what we ship, so it added the only real risk
+ *     in the experiment for no informational return. A bigger command under contention shorts more,
+ *     more shorts means more COMRESETs, and that is precisely the road to v167's hard failures.
+ * ⇒ RULE FOR PRODUCTION-PATH SWEEPS: a measurement that runs in the real data path may only explore
+ * SAFER settings than the shipping one. Exploring riskier settings belongs in a harness where a
+ * failure costs a log line, not the user's copy. {8,12,16,24} spans the same question -- does smaller
+ * help? -- with 24 as its own control and nothing above it. */
+static const UInt32 kCSweep[4] = { 8UL, 12UL, 16UL, 24UL };
 UInt32 gCSweepBucket = 0;                  /* which size the CURRENT request is using */
 UInt32 gCSweepChunks[4] = {0,0,0,0};       /* chunks issued at each size */
 UInt32 gCSweepShorts[4] = {0,0,0,0};       /* shorts seen at each size (incremented by the ata layer) */
