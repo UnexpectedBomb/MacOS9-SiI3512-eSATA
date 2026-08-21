@@ -44,7 +44,7 @@
 #include <Devices.h>
 
 #define kFontIDMonaco 4
-#define SIL_CENSUS_VER "c6"
+#define SIL_CENSUS_VER "c7"
 
 /* ★ MIRROR OF THE DRIVER'S HEALTH BLOCK -- sil3512_disk.c, the SilHealth typedef.
  * ⚠ KEEP IN SYNC, FIELD FOR FIELD. This is a raw cast over driver memory: one inserted field and
@@ -116,6 +116,8 @@ int main(void)
     volatile UInt32 *W = 0;
     UInt32 dmaRd=0,pioRd=0,dmaWr=0,pioWr=0,wedges=0,shorts=0,byLevel=0,latches=0;
     UInt32 remZero=0,remNonZero=0,remSum=0;
+    UInt32 csChunks[4]={0,0,0,0}, csShorts[4]={0,0,0,0};
+    static const unsigned long kCSizes[4] = { 8, 16, 24, 32 };
     int haveH=0, haveW=0;
 
     InitGraf(&qd.thePort); InitFonts(); InitWindows(); InitMenus();
@@ -150,11 +152,12 @@ int main(void)
 
     /* ---- 'Si3W': the transport split ---- */
     if (Gestalt('Si3W', &wAddr) == noErr && wAddr != 0
-        && PlausibleRead((unsigned long)wAddr, 11*4)) {
+        && PlausibleRead((unsigned long)wAddr, 19*4)) {
         W = (volatile UInt32 *)wAddr;
         dmaRd=W[0]; pioRd=W[1]; dmaWr=W[2]; pioWr=W[3]; wedges=W[4]; shorts=W[5]; byLevel=W[6];
         latches=W[7];   /* c5: v162+ publishes the blackout count here; 0 on older drivers */
         remZero=W[8]; remNonZero=W[9]; remSum=W[10];   /* c6: v167+ phantom-vs-real short split */
+        { int cs; for (cs=0; cs<4; cs++) { csChunks[cs]=W[11+cs]; csShorts[cs]=W[15+cs]; } }
         haveW = 1;
     } else {
         Say("!! Gestalt('Si3W') absent or implausible -- no transport split available.");
@@ -264,6 +267,24 @@ int main(void)
          * every byte arrived and only the ACTIVE bit was stuck -- so the transfer was COMPLETE and we
          * discarded it. The PIO fallback then re-read identical bytes, which is why every oracle
          * reported mismatch=0 and nobody could tell the difference. */
+        /* ★ c7 -- THE CHUNK-SIZE CURVE, MEASURED IN PRODUCTION (v174+). Every earlier size sweep ran
+         * at kOpen on an IDLE bus and was void; this one rotates the command size per real Finder
+         * request and attributes each short to the size that was live. Zeros on older drivers. */
+        { int cs; unsigned long tot = 0;
+          for (cs = 0; cs < 4; cs++) tot += csChunks[cs];
+          if (tot > 0) {
+            Say("--- CHUNK SIZE vs SHORT RATE, MEASURED UNDER REAL CONTENTION (v174+) ---");
+            for (cs = 0; cs < 4; cs++) {
+              L[0]=0; PCat(L,"  size="); PCatDec(L,(long)kCSizes[cs]); PCat(L," sect (");
+              PCatDec(L,(long)(kCSizes[cs]/2)); PCat(L," KB)  chunks="); PCatDec(L,(long)csChunks[cs]);
+              PCat(L,"  shorts="); PCatDec(L,(long)csShorts[cs]);
+              if (csChunks[cs]) { PCat(L,"  rate="); PCatDec(L,(long)((csShorts[cs]*100UL)/csChunks[cs]));
+                                  PCat(L,"%"); }
+              Out(L);
+            }
+            Say("      LOWEST rate wins, but smaller sizes cost more commands per request --");
+            Say("      pick the size whose rate x (exposure + per-command cost) is least.");
+          } }
         Say("--- WERE THE SHORTS REAL? (v167+) ---");
         Say1("  PHANTOM (byte-count was 0, data had all arrived) = ", remZero);
         Say1("  REAL    (bytes genuinely outstanding)            = ", remNonZero);

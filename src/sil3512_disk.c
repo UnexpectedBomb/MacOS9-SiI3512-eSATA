@@ -312,6 +312,10 @@ static void DLogOpen(void)
 #ifndef SIL_DMA_POLL
 #define SIL_DMA_POLL 0
 #endif
+/* v174: rotate the DMA command size per production request and count shorts per size. */
+#ifndef SIL_DMA_CSWEEP
+#define SIL_DMA_CSWEEP 0
+#endif
 
 /* ★★★★★ v140 -- TUNE THE DATAFLOW AT A FAILING ADDRESS, WHICH IS THE ONE PLACE v96 NEVER LOOKED.
  * THE REMAIN COUNTER SETTLED THE MECHANISM. v139's autopsy, printing values the driver had captured
@@ -1284,12 +1288,29 @@ static UInt32 gDmaBrokenAtUs = 0;   /* v159: when the latch fired, for the self-
  * ⇒ IF rejCount STAYS 0 at 20 ms, the next step is 0 and the latch retires on evidence. If errors
  * return, we know the mechanism is real and 20 ms is where it lives. Either way the run decides. */
 #define kSilDmaBrokenUs 20000UL     /* v170: 20 ms (v168 250 ms; v166 50; original 2 s) */
+/* ★★★★★ v174 -- THE CHUNK-SIZE SWEEP LIVES IN PRODUCTION, BECAUSE THAT IS THE ONLY VALID REGIME.
+ * Rule 9, learned the hard way: every kOpen sweep I wrote measured an idle bus and every one of its
+ * verdicts was void. The FIFO knob proved it numerically -- idle ranked 0x0909 best, production
+ * ranked it 4.6x WORST. So chunk size cannot be swept at kOpen either. It is swept HERE, by cycling
+ * the command size per REQUEST during a real Finder copy and counting shorts per size bucket.
+ * WHY CHUNK SIZE IS THE NEXT CANDIDATE: a 12 KB DMA occupies ~160 us at 75 MB/s. If the destination
+ * disk seizes the bus for a couple of hundred microseconds we overrun. A 4 KB chunk is ~53 us of
+ * exposure -- three times less likely to span a contention window -- at the cost of 3x the commands.
+ * That trade can only be judged by the short rate PER SIZE under contention, which is what this
+ * measures. v157 swept sizes and said "hostile at every size"; that was an idle bus and is void.
+ * ⚠ SAFE BY CONSTRUCTION: every value is <= the staging buffer, the chunk loop already handles any
+ * size, and correctness is guaranteed by the armed PIO fallback regardless of which size shorts. */
+static const UInt32 kCSweep[4] = { 8UL, 16UL, 24UL, 32UL };
+UInt32 gCSweepBucket = 0;                  /* which size the CURRENT request is using */
+UInt32 gCSweepChunks[4] = {0,0,0,0};       /* chunks issued at each size */
+UInt32 gCSweepShorts[4] = {0,0,0,0};       /* shorts seen at each size (incremented by the ata layer) */
+static UInt32 gCSweepReq = 0;              /* request counter -> bucket */
 static UInt32 gDmaLatchEvents = 0;  /* v162: blackouts entered -- the census can now divide the
                                      * guard's cost by the fault count WITHOUT hand arithmetic */
 static UInt32 gRateGood = 0, gRateTried = 0;   /* v145: per-cap success rate, printed after restore */
 static UInt32 gFailLogged = 0;   /* v132: bounded count of failure lines written */
 static UInt32 gPioByLevel = 0;   /* requests forced to PIO purely by the execution-level rule */
-UInt32 gCensusBlk[11] = {0,0,0,0,0,0,0,0,0,0,0};  /* v167: +shortRemZero/NonZero/Sum */          /* published as Gestalt 'Si3W'; live, not scan-only */
+UInt32 gCensusBlk[19] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};  /* v174: +chunk sweep */  /* v167: +shortRemZero/NonZero/Sum */          /* published as Gestalt 'Si3W'; live, not scan-only */
 /* v97: circuit-breaker + mount visibility. The mount has hung twice with ZERO instrumentation of its
  * own; these are memory-only counters (no File Manager) so they are safe at any level, and the probe
  * prints them after PBMountVol returns. */
@@ -1456,6 +1477,8 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     gCensusBlk[8] = gSil.shortRemZero;      /* v167: PHANTOM shorts (all bytes had arrived) */
     gCensusBlk[9] = gSil.shortRemNonZero;   /* v167: REAL truncations */
     gCensusBlk[10] = gSil.shortRemSum;      /* v167: sum of outstanding bytes -> mean */
+    { int cs; for (cs = 0; cs < 4; cs++) { gCensusBlk[11+cs] = gCSweepChunks[cs];
+                                          gCensusBlk[15+cs] = gCSweepShorts[cs]; } }
     /* ★★★★★ v96: the measured hardware ceiling. See gSilMaxSect in sil3512.h -- the SATA link
      * outruns this card's drain to a shared 33 MHz PCI bus, so a command longer than the card's
      * bus-hold budget overruns the FIFO and truncates. Capping the COMMAND lets the FIFO drain
@@ -1466,6 +1489,14 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
      * very path that carries every transfer now. PIO has never truncated at any size: the v97 ladder
      * passed 1, 8, 16, 32, 33, 40, 64 and 128 blocks through it. Let PIO use the whole staging
      * buffer; the cap applies only when DMA is actually doing the transfer. */
+#if SIL_DMA_CSWEEP
+    /* v174: production-embedded sweep -- rotate the command size per request and attribute the
+     * shorts. Reads only; writes are PIO and unaffected. See kCSweep above. */
+    if (!gPioThisReq && !isWrite) {
+        gCSweepBucket = (gCSweepReq++) & 3UL;
+        gSilMaxSect = kCSweep[gCSweepBucket];
+    }
+#endif
     if (!gPioThisReq && gSilMaxSect && chunk > gSilMaxSect) chunk = gSilMaxSect;
     gIoStage = 1;                /* v67: entered disk_rw */
 #if SIL_DIAG_PAGEPROBE
@@ -1510,6 +1541,9 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     if (chunk > bchunk) chunk = bchunk;
     while (nblocks > 0) {
         UInt32 n = (nblocks < chunk) ? nblocks : chunk;
+#if SIL_DMA_CSWEEP
+        if (!gPioThisReq && !isWrite) gCSweepChunks[gCSweepBucket]++;
+#endif
         /* ★ v171: the blackout expires HERE, per chunk, not once per request. See the note above. */
         if (gDmaBroken && (UInt32)(sil_usec_now() - gDmaBrokenAtUs) > kSilDmaBrokenUs) {
             gDmaBroken = 0; gDmaShortsRun = 0;
@@ -4046,7 +4080,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
      * describing six scan reads and nothing else. Read it with:  dm 'Si3W'  (dmaRd,pioRd,dmaWr,pioWr,
      * wedgeResets,dmaShorts) or via the probe. A counter that stops before the interesting part is not
      * a counter. */
-    { extern UInt32 gCensusBlk[11];
+    { extern UInt32 gCensusBlk[19];
       gCensusBlk[0] = gDmaReqs; gCensusBlk[1] = gPioReqs;
       gCensusBlk[2] = gDmaWrites; gCensusBlk[3] = gPioWrites;
       gCensusBlk[4] = gSil.wedgeResets; gCensusBlk[5] = gSil.dmaShorts;

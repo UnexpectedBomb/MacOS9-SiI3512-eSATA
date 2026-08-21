@@ -116,6 +116,11 @@ message(STATUS "SiI3512: SIL_DMA_CONF = ${SIL_DMA_CONF}")
 set(SIL_DMA_POLL 0 CACHE STRING "1 = completion-poll throttle sweep (bus-contention hypothesis)")
 add_compile_definitions(SIL_DMA_POLL=${SIL_DMA_POLL})
 message(STATUS "SiI3512: SIL_DMA_POLL = ${SIL_DMA_POLL}")
+
+# v174: production-embedded chunk-size sweep -- the only valid regime (rule 9).
+set(SIL_DMA_CSWEEP 0 CACHE STRING "1 = rotate DMA command size per request, count shorts per size")
+add_compile_definitions(SIL_DMA_CSWEEP=${SIL_DMA_CSWEEP})
+message(STATUS "SiI3512: SIL_DMA_CSWEEP = ${SIL_DMA_CSWEEP}")
 message(STATUS "SiI3512: SIL_DMA_MAPTEST = ${SIL_DMA_MAPTEST}")
 message(STATUS "SiI3512: SIL_DMA_BISECT = ${SIL_DMA_BISECT}")
 message(STATUS "SiI3512: SIL_DMA_RELY = ${SIL_DMA_RELY}")

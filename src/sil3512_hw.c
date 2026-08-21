@@ -123,24 +123,17 @@ static void sil_apply_rerr_quirk(sil_softc *sc, int port)
  * v93 measured the PCI cache-line register at 1 dword -- a nonsense 4-byte line for a G4 -- which
  * drove the FIFO threshold to its 0x0101 minimum. Both are swept by the disk.c matrix. */
 UInt32 gSilXferMode = 3;          /* 3 = UDMA; 0xFF = leave as found */
-/* ★★★★★ v173 -- 0x0101, THE MINIMUM, BECAUSE THE TWO REGIMES RANK THIS KNOB IN OPPOSITE DIRECTIONS.
- * The FIFO threshold is now the single best-documented illustration of rule 9 in this project:
- *     v164, kOpen, IDLE bus : 0x0202=54%  0x0303=53%  0x0505=54%  0x0909=42%  -> deeper looked BEST
- *     production, CONTENDED : 0x0202=9.5%                         0x0909=43.9% -> deeper is 4.6x WORSE
- * Same register, same card, opposite verdicts, because the regimes differ. v172 shipped 0x0909 on the
- * strength of the idle-bus sweep and the short rate quadrupled; the readback confirmed the write took
- * (reg 0x40 = 0x00000909), so this is a real measurement rather than a failed poke.
- * MECHANISM: the threshold is how much the chip accumulates BEFORE it asks for the bus. On an idle bus
- * waiting costs nothing -- the grant is always there -- so a deeper threshold just means fatter, more
- * efficient bursts. Under contention, waiting is precisely how the FIFO fills to overflowing before it
- * ever wins a grant. Contended transfers want to ask EARLY AND OFTEN and drain continuously.
- * ⇒ Two production points establish the direction (lower is better); 0x0101 is the minimum the field
- * allows and the only untested value below the one that gave 9.5%. If it beats 0x0202 this knob is
- * settled from below; if it is worse, 0x0202 is the optimum and the knob is finished either way.
- * ⚠ v93 originally derived 0x0202 from the PCI cache-line register reading 1 dword and called that a
- * "nonsense 4-byte line". It may not have been nonsense: a minimal threshold is what a contended
- * shared bus actually wants, and the card's own FCode may have known that. */
-UInt32 gSilFifoCfg  = 0x0101;     /* v173: minimum threshold -- ask for the bus early and often */
+/* ★★★★★ v174 -- 0x0202 IS THE OPTIMUM, AND THE FIFO QUESTION IS NOW CLOSED BY MEASUREMENT.
+ * Three production points, each read from a real Finder copy under real bus contention:
+ *     0x0101 = 42.1%    0x0202 = 9.5%    0x0909 = 43.9%
+ * A sharp U with 0x0202 at the bottom -- both directions away from it are ~4.5x worse, and every
+ * value was confirmed by the register readback in that boot's own log, so none of these is a failed
+ * write. Too shallow and the chip asks for the bus constantly and thrashes arbitration; too deep and
+ * it waits so long to ask that the FIFO overflows before it wins a grant. 0x0202 balances the two.
+ * ⇒ v93 derived this value by calling the card's cache-line reading of 1 dword "nonsense" and
+ * choosing 2 instead. That guess was RIGHT, for reasons v93 could not have known, and three builds
+ * of mine were needed to confirm it. DO NOT RE-TUNE THIS KNOB without a new mechanism to justify it. */
+UInt32 gSilFifoCfg  = 0x0202;     /* v174: measured optimum (0x0101=42.1%, 0x0202=9.5%, 0x0909=43.9%) */
 /* v96: 8 sectors = 4096 bytes, the largest size v95 completed by DMA with margin. The worst ceiling
  * v95 observed under contention was 7164 bytes, so 15 (Linux's value, 7680) is NOT safe here -- 8
  * keeps a 1.75x margin against the worst measurement rather than sitting 500 bytes above it. The

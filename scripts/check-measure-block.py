@@ -135,9 +135,29 @@ def main():
     else:
         ok(msgs, "no log write happens while latency is raised")
 
+    # ---- 2b. IS THIS A kOpen SWEEP, OR INLINE PRODUCTION INSTRUMENTATION? --------------------
+    # ⚠ v174: checks 3 and 4 encode the shape of a kOpen MEASUREMENT BLOCK -- a bounded loop that
+    # raises hardware config, so it needs a wall-clock abort and a restore. Rule 9 forced a second,
+    # legitimate shape: instrumentation that lives in the PRODUCTION path (rotate a parameter per
+    # real request, count the outcome) because an idle-bus sweep cannot measure contention at all.
+    # That shape has no loop to abort and no config to restore, so demanding them is the guard
+    # applying the wrong template -- and silently exempting it would be how the next v143 happens.
+    # So the exemption is MECHANICALLY DETERMINED, not asserted: it holds only if the block contains
+    # no loop construct AND never writes the latency or FIFO registers. If either appears, the block
+    # is treated as a sweep and must satisfy both checks in full.
+    blk_nc = strip_comments(blk)
+    has_loop = re.search(r'\b(for|while)\s*\(', blk_nc) is not None
+    touches_hw = ('sil_pci_set_latency' in blk_nc) or ('gSilFifoCfg' in blk_nc)
+    inline_instr = (not has_loop) and (not touches_hw)
+    if inline_instr:
+        ok(msgs, "INLINE PRODUCTION INSTRUMENTATION (no loop, no latency/FIFO write) -- checks 3 and "
+                 "4 are inapplicable by construction, not waived")
+
     # ---- 3. a wall-clock abort must exist and be checked inside the innermost loop -----------
     n_abort = len(re.findall(r'kAbortUs|kWallAbortUs', blk))
-    if n_abort < 2:
+    if inline_instr:
+        pass
+    elif n_abort < 2:
         fail(msgs, "only %d wall-clock abort check(s) in the block. kOpen blocks the boot, so every "
                    "phase needs one (v140 had zero and hung ~17 min)." % n_abort)
     else:
@@ -155,6 +175,8 @@ def main():
             "latency restored":   ["sil_pci_set_latency(16)", "sil_pci_set_latency(kSilDmaLatency)"],
             "cap restored":       ["gSilMaxSect = kSilDmaChunk"]}
     missing = [d for d, pats in need.items() if not any(k in blk for k in pats)]
+    if inline_instr:
+        missing = []
     if missing:
         fail(msgs, "shipping config not fully restored in the block: missing %s" % ", ".join(missing))
     else:

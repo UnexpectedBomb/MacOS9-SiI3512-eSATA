@@ -572,6 +572,10 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
               UInt32 remNow = sil_r32(sc->bar5, bm + 0x24UL) & 0x7FFFFFFFUL;
               if (isShort) {
                   sc->shortWithIrq++;
+#if SIL_DMA_CSWEEP
+                  { extern UInt32 gCSweepBucket, gCSweepShorts[4];
+                    gCSweepShorts[gCSweepBucket & 3UL]++; }   /* v174: attribute to the live size */
+#endif
                   if (remNow == 0UL) sc->shortRemZero++;
                   else { sc->shortRemNonZero++; sc->shortRemSum += (remNow > 65535UL) ? 65535UL : remNow; }
               } else sc->timeoutNoIrq++;
