@@ -1265,7 +1265,25 @@ static UInt32 gDmaBrokenAtUs = 0;   /* v159: when the latch fired, for the self-
  * refuted me directly, which is the whole reason it exists.
  * ⇒ RULE: a guard whose removal you justify on ONE metric must be re-justified against the ERROR
  * counters. "Amplification 0x" looked like a clean win while reliability was collapsing. */
-#define kSilDmaBrokenUs 250000UL    /* v168: 250 ms restored (v162's proven value) */
+/* ★★★★★ v170 -- 20 ms. THE BLACKOUT IS NOW, PROVABLY, THE WHOLE REMAINING GAP.
+ * v169 changed everything by measuring the transport honestly: in the mapped region on a freshly
+ * wiped volume, 400/400 chunks completed with ZERO shorts at 75 MB/s. The hardware and our DMA path
+ * are capable of 75 MB/s. What production gets instead, same boot, same build:
+ *     102 MB moved, 8,276 chunks, 233 shorts = 2.8% (the wipe roughly halved v162's 7.0%)
+ *     pioFallbacks 5,023 = 148 PIO writes + 233 short-rescues + 4,642 BLACKOUT chunks
+ *     => the blackout alone served 56% OF ALL CHUNKS at ~2 MB/s. A 20x amplification, again.
+ * Modelled against those exact counters: 250 ms => 3.4 MB/s, 50 ms => 7.0, 20 ms => 8.3, none => 9.5.
+ * ⚠ WHY NOT REMOVE IT: v167 ran with the latch effectively off and took 3 hard transfer failures.
+ * I attributed that to PIO-reads-on-a-just-reset-device, and v169's counters show that explanation
+ * was WRONG TOO -- v162 did MORE immediate post-reset PIO reads (3,117) than v167 (2,073) with zero
+ * failures, so the count is not the discriminator. v167 also ran on a volume already damaged by
+ * v166's error, which is a confound I cannot separate retrospectively. So the honest position is:
+ * the latch's protective value is UNPROVEN but its cost is MEASURED. Cut the cost hard, keep the
+ * mechanism, and let the error counters decide -- 20 ms is still ~2x the ~10 ms a COMRESET plus
+ * wait_ready takes, so a settling device still gets its settling time.
+ * ⇒ IF rejCount STAYS 0 at 20 ms, the next step is 0 and the latch retires on evidence. If errors
+ * return, we know the mechanism is real and 20 ms is where it lives. Either way the run decides. */
+#define kSilDmaBrokenUs 20000UL     /* v170: 20 ms (v168 250 ms; v166 50; original 2 s) */
 static UInt32 gDmaLatchEvents = 0;  /* v162: blackouts entered -- the census can now divide the
                                      * guard's cost by the fault count WITHOUT hand arithmetic */
 static UInt32 gRateGood = 0, gRateTried = 0;   /* v145: per-cap success rate, printed after restore */

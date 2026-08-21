@@ -87,7 +87,13 @@ UInt32 gSilShortConfirmUs = 30000UL;  /* v167: 30 ms restored (v166's 3 ms tripl
  * ⇒ gSilPollGapUs inserts a CPU-ONLY wait between status reads (Microseconds reads the CPU timebase;
  * it costs no PCI transaction). A 50 us gap cuts our in-transfer bus traffic by ~50x. The only cost
  * is up to one gap of completion latency per chunk -- microseconds against a 40 ms short. */
-UInt32 gSilPollGapUs = 50UL;          /* v169: throttle the completion poll off the DMA's bus */
+/* ★ v170 -- REFUTED BY ITS OWN SWEEP, AND CHEAPLY. v169 measured {0,10,50,200} us in the mapped
+ * region: 400/400 chunks clean at EVERY gap, and throughput fell MONOTONICALLY 75 -> 66 -> 55 -> 45
+ * MB/s. So the poll costs completion latency and buys nothing: our MMIO traffic was NOT starving the
+ * engine. The knob stays (zero cost at 0, and it is the only way to re-test cheaply) but ships OFF.
+ * ⚠ WHAT THE SWEEP FOUND INSTEAD IS THE REAL HEADLINE: 75 MB/s with a 0% SHORT RATE, sustained over
+ * 400 chunks. The transport is capable. Every "physical ceiling" claim I made is dead. */
+UInt32 gSilPollGapUs = 0UL;           /* v170: OFF -- v169 proved the gap only costs latency */
 /* v115: 0 = task level (600 ms), 1 = hardware interrupt (10 ms -- must not block the VBL),
  * 2 = DEFERRED TASK, where interrupts are ENABLED, so a real transfer is affordable (100 ms). */
 #define SIL_TF_WAIT_DEF_MS  100UL
