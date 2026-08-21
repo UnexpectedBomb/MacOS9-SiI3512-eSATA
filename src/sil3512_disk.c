@@ -304,9 +304,9 @@ static void DLogOpen(void)
 #ifndef SIL_DMA_STREAM
 #define SIL_DMA_STREAM 0
 #endif
-/* v165: short rate vs TRANSFER MODE (the fill side) x chunk, same region as v164. */
-#ifndef SIL_DMA_MODE
-#define SIL_DMA_MODE 0
+/* v166: short rate AND cost vs the frozen-remain confirmation window. */
+#ifndef SIL_DMA_CONF
+#define SIL_DMA_CONF 0
 #endif
 
 /* ★★★★★ v140 -- TUNE THE DATAFLOW AT A FAILING ADDRESS, WHICH IS THE ONE PLACE v96 NEVER LOOKED.
@@ -1241,7 +1241,7 @@ static UInt32 gDmaBrokenAtUs = 0;   /* v159: when the latch fired, for the self-
  * v159's cumulative-3-forever, now this duration). The rule needs its corollary stated: a guard's
  * cost must be BOUNDED BY MEASUREMENT AGAINST THE FAULT RATE IT GUARDS. 44 events do not justify
  * 13,408 penalties, and nothing in the code said otherwise until the counters were divided. */
-#define kSilDmaBrokenUs 250000UL    /* v162: latch blackout (was 2 s -- a 305x over-penalty) */
+#define kSilDmaBrokenUs 50000UL     /* v166: 50 ms (v162: 250 ms; original: 2 s) */
 static UInt32 gDmaLatchEvents = 0;  /* v162: blackouts entered -- the census can now divide the
                                      * guard's cost by the fault count WITHOUT hand arithmetic */
 static UInt32 gRateGood = 0, gRateTried = 0;   /* v145: per-cap success rate, printed after restore */
@@ -1524,10 +1524,19 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
                  * and restoring full DMA speed the moment the storm ends. gSil.dmaShorts stays
                  * cumulative -- it is telemetry, and resetting it corrupted no counter this way. */
                 gDmaShortsRun++;
-                if (gDmaShortsRun >= 3 && !gDmaBroken) {
+                /* ★★★★★ v166 -- 20 CONSECUTIVE, NOT 3, BECAUSE 3 FIRES ON NORMAL TRAFFIC. v162's
+                 * census: 3,117 shorts fired ~1,039 blackouts, and at 250 ms each that was 260 s of
+                 * a 547 MB copy -- the single largest term, larger than all the recoveries combined.
+                 * A 7% short rate is NORMAL here (v162 measured it on real Finder traffic), so a
+                 * 3-in-a-row trigger is a guard firing on healthy operation. At 7% RANDOM, twenty in
+                 * a row is ~1e-23; on a genuinely dead engine every attempt shorts and it trips at
+                 * once. That is the distinction the guard should have drawn from the start:
+                 * DEAD ENGINE, not UNLUCKY STREAK. Blackout also 250 -> 50 ms, so even a real trip
+                 * costs 5x less. [[feedback_guards_must_not_latch]], fourth application. */
+                if (gDmaShortsRun >= 20 && !gDmaBroken) {
                     gDmaBroken = 1; gDmaBrokenAtUs = sil_usec_now();
                     gDmaLatchEvents++;   /* v162: how often the blackout fired, for the census */
-                    D1S("*** DMA reads OFF (short run) -- PIO now, self-probe in 250 ms ***");
+                    D1S("*** DMA reads OFF (20 consecutive shorts = dead engine) -- PIO, probe in 50 ms ***");
                 }
                 sil_dma_complete(ck, bytes);
                 BlockMoveData(gStageP, buf, (long)bytes);
@@ -3264,90 +3273,86 @@ OSStatus sil_disk_scan_and_add(short refNum)
             }
 #endif /* SIL_DMA_STREAM */
 
-#if SIL_DMA_MODE
-            /* ---- v165: STOP TRYING TO MAKE THE HOST FASTER. SLOW THE DEVICE DOWN. --------------
-             * Everything tried so far attacked the DRAIN side -- bigger PCI bursts (v142 latency),
-             * bigger FIFO thresholds (v164: 54%/53%/54%/42%, flat, NOT the fix), bigger or smaller
-             * commands (v157: hostile at every size). The overrun is a RATE MISMATCH: the device
-             * delivers faster than this 33 MHz shared bus can absorb. The one knob never touched is
-             * the FILL side.
-             * xfer_mode (0xB4) bits[1:0] select device 0's mode: 2 = MDMA, 3 = UDMA. The card's own
-             * FCode left this port at MDMA (v94 logged as-found=0x22, dev0-mode=2) and v94 changed it
-             * to UDMA on the theory that a non-DMA mode with the engine armed causes truncation. That
-             * was right about PIO modes and never tested MDMA, which is a real DMA mode -- just a
-             * slower-paced one. MDMA2 tops out near 16.7 MB/s, still ~8x our PIO floor and well above
-             * the 3-4 MB/s a 7% short rate actually delivers.
-             * ⇒ THE TRADE THIS MEASURES: a slower transfer mode that NEVER overruns beats a faster one
-             * that overruns 7% of the time and pays ~40 ms (measured, v164) for each one.
-             * Sweeps mode {UDMA, MDMA} x chunk {24, 8} in the SAME hostile region v164 used, so cell 1
-             * is a direct control against v164's 54%.
-             * BOUNDS: v164 MEASURED a short at ~40 ms, and each cell early-outs at 40 shorts => 1.6 s
-             * worst per cell; a CLEAN cell runs 400 chunks in well under a second. 4 cells => ~7 s
-             * worst, inside a 40 s abort checked in every loop. Always resets, so this is the v162
-             * data path -- proven not to fault at thousands of shorts. Read-only throughout. */
+#if SIL_DMA_CONF
+            /* ---- v166: THE CONFIRMATION WINDOW IS MOST OF WHAT A SHORT COSTS. -------------------
+             * WHY THE v165 MODE SWEEP WAS CANCELLED, unbooted: the prior-art check found that
+             * sata_sil.c's sil_set_mode writes 3 (UDMA) for every DMA-capable device -- exactly what
+             * we already set, so v94 was prior-art-correct and MDMA is a value Linux never writes for
+             * a working drive. Worse, sil_set_mode calls ata_set_mode() FIRST (which negotiates the
+             * mode with the DRIVE via SET FEATURES) and only then writes the register to REFLECT it.
+             * The register does not PACE anything; writing MDMA while the drive stays in UDMA creates
+             * exactly the controller/device mismatch v94 identified as a truncation cause. On SATA the
+             * fill-side lever likely does not exist at all -- the PHY runs at 1.5 Gbps regardless.
+             * ⇒ THE REAL TARGET, found by chasing v164's measured ~40 ms per short into the code:
+             * ~30 ms of it was OUR OWN frozen-remain confirmation window, whose neighbouring comment
+             * says a mid-drain race "would resolve in microseconds". Modelled against the v162 census,
+             * cutting it alone is worth little (1.3 -> 1.7 MB/s) and cutting it TOGETHER with making
+             * the latch rare is worth 1.3 -> 7.3 MB/s. Both ship in this build; this block MEASURES
+             * whether 3 ms is the right window or too tight.
+             * SELF-CHECK BY CONSTRUCTION: too tight a window shows up as a HIGHER SHORT RATE, and the
+             * failure mode is slowness, not wrongness (the armed fallback serves the chunk correctly).
+             * So the sweep reports rate AND ms-per-short for each window, in v164's exact region, and
+             * cell 1 (30 ms) is a direct control against v164's 54% / ~40 ms.
+             * BOUNDS: 4 cells, each early-outing at 40 shorts. Worst is the 30 ms cell: 40 x ~40 ms =
+             * 1.6 s; the others are strictly faster. ~4 s total, inside a 40 s abort checked in every
+             * loop. Always resets -- the v162 data path, proven not to fault. Read-only. */
             {
                 extern int gSilPrd32;
-                extern UInt32 gSilXferMode, gSilFifoCfg;
-                static const UInt32 kModes[2]  = { 3UL, 2UL };      /* UDMA (current), MDMA */
-                static const UInt32 kChunks[2] = { 24UL, 8UL };
+                extern UInt32 gSilShortConfirmUs, gSilFifoCfg;
+                static const UInt32 kWins[4] = { 30000UL, 10000UL, 3000UL, 1000UL };
                 const UInt32 kAbortUs = 40000000UL;
+                const UInt32 kChunk = 24UL;
                 UInt32 cap7 = gSil.port[p].nSectors;
                 UInt32 tStart = sil_usec_now();
-                UInt32 base = cap7 / 2UL;          /* the SAME region as v164 -- comparable numbers */
-                int mi, ci, aborted = 0;
-                Ptr buf = NewPtrSysClear(24UL * 512UL);
-                D1S("--- v165 MODE: short rate vs TRANSFER MODE (fill side), same region as v164 ---");
+                UInt32 base = cap7 / 2UL;        /* the SAME region as v164 -- comparable numbers */
+                int wi, aborted = 0;
+                UInt32 savedWin = gSilShortConfirmUs;
+                Ptr buf = NewPtrSysClear(kChunk * 512UL);
+                D1S("--- v166 CONF: short rate and cost vs the FROZEN-REMAIN window (v164 region) ---");
                 if (!buf) D1S("  (alloc failed -- skipped)");
-                else if (cap7 < 1000000UL || base + 400UL * 24UL > cap7) D1S("  (capacity -- skipped)");
+                else if (cap7 < 1000000UL || base + 400UL * kChunk > cap7) D1S("  (capacity -- skipped)");
                 else {
                     (void)sil_pci_set_latency(kSilDmaLatency);
-                    gSilFifoCfg = 0x0202UL;         /* v164 says this barely matters; hold it fixed */
-                    gSilPrd32 = 1;
+                    gSilFifoCfg = 0x0202UL; gSilPrd32 = 1; gSilMaxSect = kChunk;
                     gSilUsePio = 0; gPioNoFallback = 1; gDmaBroken = 0;   /* DMA means DMA */
-                    for (mi = 0; mi < 2 && !aborted; mi++) {
-                      for (ci = 0; ci < 2 && !aborted; ci++) {
-                        UInt32 kc = kChunks[ci], k = 0, ok = 0, sh = 0;
-                        UInt32 s0 = gSil.dmaShorts, t0, el, ms;
-                        gSilXferMode = kModes[mi];
-                        gSilMaxSect  = kc;
-                        sil_program_port_cfg(&gSil, p);      /* applies mode AND fifo */
+                    for (wi = 0; wi < 4 && !aborted; wi++) {
+                        UInt32 k = 0, ok = 0, sh = 0, s0 = gSil.dmaShorts, t0, el, ms;
+                        gSilShortConfirmUs = kWins[wi];
+                        sil_program_port_cfg(&gSil, p);
                         gDmaBroken = 0; gDmaShortsRun = 0;
                         t0 = sil_usec_now();
                         for (k = 0; k < 400UL; k++) {
                             if ((UInt32)(sil_usec_now() - tStart) > kAbortUs) { aborted = 1; break; }
-                            if (disk_rw(p, base + k * kc, kc, (UInt8 *)buf, 0)) ok++;
+                            if (disk_rw(p, base + k * kChunk, kChunk, (UInt8 *)buf, 0)) ok++;
                             sh = gSil.dmaShorts - s0;
                             if (sh >= 40UL) { k++; break; }
                         }
                         el = (UInt32)(sil_usec_now() - t0); ms = el / 1000UL;
                         { Str255 L; UInt32 done = k ? k : 1UL; L[0]=0;
-                          PApp(L,"  mode="); PApp(L, kModes[mi] == 3UL ? "UDMA" : "MDMA");
-                          PApp(L,"  chunk="); PAppN(L,(long)kc);
+                          PApp(L,"  window="); PAppN(L,(long)(kWins[wi] / 1000UL)); PApp(L," ms");
                           PApp(L,"  chunks="); PAppN(L,(long)done);
                           PApp(L,"  ok="); PAppN(L,(long)ok);
                           PApp(L,"  shorts="); PAppN(L,(long)sh);
                           PApp(L,"  rate="); PAppN(L,(long)((sh * 100UL) / done)); PApp(L,"%");
-                          if (ms) { PApp(L,"  "); PAppN(L,(long)((done * kc * 500UL) / ms));
+                          if (sh) { PApp(L,"  "); PAppN(L,(long)(ms / sh)); PApp(L," ms/short"); }
+                          if (ms) { PApp(L,"  "); PAppN(L,(long)((done * kChunk * 500UL) / ms));
                                     PApp(L," KB/s"); }
-                          PApp(L,"  xferNow=0x"); PAppHex(L,(unsigned long)gSil.xferNow);
                           DWriteRaw(L); }
                         gSil.dmaShorts = s0;
                         gDmaBroken = 0; gDmaShortsRun = 0;
                         if (!gSilIntLevel) (void)sil_port_linkup(&gSil, p);
                         sil_program_port_cfg(&gSil, p);
-                      }
                     }
-                    D1S("  READ IT AS: cell 1 (UDMA/24) is the control -- it must reproduce v164's ~54%.");
-                    D1S("    An MDMA cell near 0% means the overrun was a FILL-RATE problem all along,");
-                    D1S("    and a slower mode that never overruns beats a fast one that pays 40 ms per");
-                    D1S("    short. Compare the KB/s columns: that is the real trade, measured.");
-                    D1S("    !! xferNow is the READBACK -- if it does not change between cells the mode");
-                    D1S("      write is not taking, and the rates are all one config (run void).");
+                    D1S("  READ IT AS: cell 1 (30 ms) is the control -- it must reproduce v164's ~54%");
+                    D1S("    and ~40 ms/short. ms/short should fall roughly with the window. If the");
+                    D1S("    RATE also climbs sharply, that window is too tight and is manufacturing");
+                    D1S("    shorts out of transfers that would have completed -- pick the smallest");
+                    D1S("    window whose rate still matches the control.");
                     if (aborted) D1S("  *** 40 s ABORT -- partial result above; config restored ***");
                 }
                 if (buf) DisposePtr(buf);
+                gSilShortConfirmUs = savedWin;   /* the SHIPPING window, whatever it is set to */
                 gSilPrd32 = 0;
-                gSilXferMode = 3UL;                 /* back to the shipping mode */
                 gSilFifoCfg = 0x0202UL;
                 gSilUsePio = 0; gPioNoFallback = 0; gDmaBroken = 0; gDmaShortsRun = 0;
                 gSil.dmaShorts = 0; gSil.wedgeResets = 0; gSil.pioFallbacks = 0;
@@ -3355,9 +3360,9 @@ OSStatus sil_disk_scan_and_add(short refNum)
                 (void)sil_pci_set_latency(kSilDmaLatency);
                 if (!gSilIntLevel) { (void)sil_port_linkup(&gSil, p); }
                 sil_program_port_cfg(&gSil, p);
-                D1S("  (mode sweep done; v162 posture back -- UDMA, cap 24, latency 128, FIFO 0x0202)");
+                D1S("  (conf sweep done; shipping posture back -- cap 24, latency 128, FIFO 0x0202)");
             }
-#endif /* SIL_DMA_MODE */
+#endif /* SIL_DMA_CONF */
 
 #if SIL_DMA_MAPTEST
             /* ---- v138: address-vs-mapping, then bisect, then reproducibility ---- */

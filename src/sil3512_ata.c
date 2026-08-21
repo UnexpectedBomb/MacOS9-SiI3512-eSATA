@@ -47,6 +47,18 @@ UInt32 gTfSite = 0;
 UInt32 gSilIntLevel = 0;           /* set per-op by disk_io from CurrentExecutionLevel() */
 UInt32 gRecovAtLvl2 = 0;           /* v159: recoveries COMPLETED at deferred level -- the proof the
                                     * L2R harness reads; production leaves it as a health telltale */
+/* ★★★★★ v166 -- THE FROZEN-REMAIN CONFIRMATION WINDOW WAS 30 ms, AND IT IS MOST OF WHAT A SHORT
+ * COSTS. v164 measured a short at ~40 ms (1604 ms / 40 shorts, identical across four FIFO cells).
+ * Chasing that into the code: ~30 ms of it is THIS window, and the comment three lines above its own
+ * use says a mid-drain race "would resolve in microseconds". A 12 KB chunk drains in ~0.3 ms at
+ * realistic 33 MHz PCI rates, so 30 ms was ~100x more patience than the condition needs -- paid
+ * 3,117 times in a single 547 MB copy (v162 census). The COMRESET I was about to redesign is only
+ * ~10 ms of the 40.
+ * ⚠ THE FAILURE MODE OF CUTTING IT IS SLOWNESS, NOT WRONGNESS: too tight a window declares a short
+ * on a transfer that would have completed, and the armed PIO fallback then serves that chunk
+ * correctly (byte-verified across v128-v158). So the SHORT RATE ITSELF is the self-check -- if it
+ * climbs above the 7% v162 measured, the window is too tight. The v166 sweep measures exactly that. */
+UInt32 gSilShortConfirmUs = 3000UL;   /* v166: 3 ms (was a hard-coded 30 ms) */
 /* v115: 0 = task level (600 ms), 1 = hardware interrupt (10 ms -- must not block the VBL),
  * 2 = DEFERRED TASK, where interrupts are ENABLED, so a real transfer is affordable (100 ms). */
 #define SIL_TF_WAIT_DEF_MS  100UL
@@ -440,7 +452,7 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
                 if (rem == prevRem) {
                     /* 30 ms of a frozen remain counter with the device's IRQ asserted = terminal */
                     if (++stableFor == 1) stableUs = sil_usec_now();
-                    else if ((UInt32)(sil_usec_now() - stableUs) > 30000UL) break;
+                    else if ((UInt32)(sil_usec_now() - stableUs) > gSilShortConfirmUs) break;
                 } else { prevRem = rem; stableFor = 0; }
             }
         }
