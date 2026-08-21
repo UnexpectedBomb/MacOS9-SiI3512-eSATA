@@ -123,7 +123,17 @@ static void sil_apply_rerr_quirk(sil_softc *sc, int port)
  * v93 measured the PCI cache-line register at 1 dword -- a nonsense 4-byte line for a G4 -- which
  * drove the FIFO threshold to its 0x0101 minimum. Both are swept by the disk.c matrix. */
 UInt32 gSilXferMode = 3;          /* 3 = UDMA; 0xFF = leave as found */
-UInt32 gSilFifoCfg  = 0x0202;     /* 0 = derive from the PCI cache-line register */
+/* ★★★★★ v172 -- 0x0909, AND THE REASON IS THAT v164'S SWEEP MEASURED THE WRONG BUS.
+ * v164 swept {0x0202,0x0303,0x0505,0x0909} and called the threshold "flat, NOT the fix" -- 54/53/54/
+ * 42%. Every cell of that sweep ran inside kOpen, where nothing else on the machine is bus-mastering.
+ * The three-census test proved production is a different world: 109 MB of QuickBench reads (eSATA ->
+ * MEMORY, one bus master) produced ZERO shorts, while 51 MB of Finder copy (eSATA read DMA + boot-disk
+ * write DMA, TWO bus masters) produced 391 = 9.5%. The FIFO threshold is precisely the knob that
+ * decides how much the chip can buffer while it waits to win the bus back -- so it is exactly the
+ * parameter a quiet-bus sweep cannot evaluate, and 0x0909 was still the best of the four even there.
+ * cls=9 corresponds to Linux's (cacheline/8)+1 for a 64-byte line; the register is two byte fields.
+ * ⇒ This is now measured the only valid way: a real Finder copy, read back from the census. */
+UInt32 gSilFifoCfg  = 0x0909;     /* v172: deepest threshold, re-tested under real bus contention */
 /* v96: 8 sectors = 4096 bytes, the largest size v95 completed by DMA with margin. The worst ceiling
  * v95 observed under contention was 7164 bytes, so 15 (Linux's value, 7680) is NOT safe here -- 8
  * keeps a 1.75x margin against the worst measurement rather than sitting 500 bytes above it. The
