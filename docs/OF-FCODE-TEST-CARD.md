@@ -56,8 +56,57 @@ bridge the slot is on.
 
 - **PASS:** `pwd` prints a full path ending in `SunrichSATA3512`. Record the whole path — every later
   command needs it.
-- **FAIL:** not found. The FCode has not been evaluated yet at the prompt. Try
-  `probe-all install-console banner`, then repeat D1. (That re-probes; it changes nothing persistent.)
+- **FAIL:** not found. See the fallback ladder below.
+
+### ⛔ NEVER RUN `install-console` ON THIS MACHINE
+
+An earlier revision of this card offered `probe-all install-console banner` as the D1 fallback. **It
+killed the Open Firmware session on the first attempt** (2026-08-22): the screen blinked, the prompt
+came back looking live as `0 >` — and accepted no keystrokes at all.
+
+**Mechanism:** `install-console` tears down and rebuilds the console, re-binding stdin/stdout from the
+`input-device` / `output-device` variables. On New World Macs the **USB keyboard binding is frequently
+lost** in that rebuild. The blink is the console re-initialising; the dead prompt is a console with no
+input device attached. This is a documented trap, not a local fault.
+
+**Recovery is a power cycle and nothing else** — none of those three words writes NVRAM, so the next
+boot is completely normal.
+
+⚠⚠ **AND NEVER PUT IT IN `nvramrc`.** Interactively it costs one reboot. In `nvramrc` it runs on
+*every* boot and strands the machine in a keyboard-dead Open Firmware permanently — that is the
+version people have to recover from with a PRAM/NVRAM reset.
+
+**Why it was the wrong tool at all:** the `probe-all install-console banner` incantation comes from the
+PowerPC Linux world, where it is used on machines that reach the OF prompt with *no working console*.
+On a Mac whose console is demonstrably fine — you just typed D1 on it — it can only break what already
+works.
+
+### D1 fallback ladder, safest first
+
+None of these touch the console:
+
+```
+dev /
+ls
+```
+Shows the top-level nodes, including the PCI bridges. Entirely safe.
+
+```
+dev /pci@f2000000
+ls
+```
+Walk each `/pci@...` bridge from the previous listing and look for the card by hand. Safe.
+
+```
+show-devs
+```
+Read-only dump of the device tree. It will scroll on an MDD, so prefer the targeted walk above.
+
+```
+probe-all
+```
+**Alone — never with `install-console`.** Probes the buses and evaluates FCode without touching the
+console, then repeat D1.
 
 ### D2 — did the FCode install real methods? *(the key discriminator)*
 
@@ -143,6 +192,15 @@ and needs undoing: `set-defaults` then `reset-all`.
 `mac-boot` continues the normal boot. A power cycle is the guaranteed fallback and is also the
 recovery if `dir` hangs OF — a hang there costs a power button press and nothing else, because
 nothing in this card writes.
+
+## Rule this run bought
+
+**A "read-only" command is not automatically a safe command.** `install-console` writes no NVRAM and
+changes no state we care about, and it still ended the session — because it reconfigures the very
+channel the investigation depends on. The safety question is not only "does this persist" but **"can
+this break the instrument I am reading through."** Console, input device, and interrupt plumbing all
+fall in that second category, and the same logic is why this project logs from task level and not from
+an ISR.
 
 ## What each outcome means for goal 3
 
