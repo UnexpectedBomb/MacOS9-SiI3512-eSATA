@@ -1323,7 +1323,7 @@ static UInt32 gDmaLatchEvents = 0;  /* v162: blackouts entered -- the census can
 static UInt32 gRateGood = 0, gRateTried = 0;   /* v145: per-cap success rate, printed after restore */
 static UInt32 gFailLogged = 0;   /* v132: bounded count of failure lines written */
 static UInt32 gPioByLevel = 0;   /* requests forced to PIO purely by the execution-level rule */
-UInt32 gCensusBlk[27] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};  /* v177: +bmdma2 */  /* v167: +shortRemZero/NonZero/Sum */          /* published as Gestalt 'Si3W'; live, not scan-only */
+UInt32 gCensusBlk[33];  /* v178: +drain patience (zero-init by C for statics) */  /* v167: +shortRemZero/NonZero/Sum */          /* published as Gestalt 'Si3W'; live, not scan-only */
 /* v97: circuit-breaker + mount visibility. The mount has hung twice with ZERO instrumentation of its
  * own; these are memory-only counters (no File Manager) so they are safe at any level, and the probe
  * prints them after PBMountVol returns. */
@@ -1496,6 +1496,9 @@ static int disk_rw(int port, UInt32 lba, UInt32 nblocks, UInt8 *buf, int isWrite
     gCensusBlk[21] = gSil.b2RefOnly; gCensusBlk[22] = gSil.b2NeitherDone;
     gCensusBlk[23] = gSil.b2Active;  gCensusBlk[24] = gSil.b2Error;
     gCensusBlk[25] = gSil.b2SataIrq; gCensusBlk[26] = gSil.b2Bogus;
+    gCensusBlk[27] = gSil.drainWaited;      gCensusBlk[28] = gSil.drainResumed;
+    gCensusBlk[29] = gSil.drainGaveUp;      gCensusBlk[30] = gSil.drainResumeSumMs;
+    gCensusBlk[31] = gSil.drainResumeMaxMs; gCensusBlk[32] = gSil.drainGaveUpSumMs;
     /* ★★★★★ v96: the measured hardware ceiling. See gSilMaxSect in sil3512.h -- the SATA link
      * outruns this card's drain to a shared 33 MHz PCI bus, so a command longer than the card's
      * bus-hold budget overruns the FIFO and truncates. Capping the COMMAND lets the FIFO drain
@@ -4097,7 +4100,7 @@ OSStatus sil_disk_scan_and_add(short refNum)
      * describing six scan reads and nothing else. Read it with:  dm 'Si3W'  (dmaRd,pioRd,dmaWr,pioWr,
      * wedgeResets,dmaShorts) or via the probe. A counter that stops before the interesting part is not
      * a counter. */
-    { extern UInt32 gCensusBlk[27];
+    { extern UInt32 gCensusBlk[33];
       gCensusBlk[0] = gDmaReqs; gCensusBlk[1] = gPioReqs;
       gCensusBlk[2] = gDmaWrites; gCensusBlk[3] = gPioWrites;
       gCensusBlk[4] = gSil.wedgeResets; gCensusBlk[5] = gSil.dmaShorts;

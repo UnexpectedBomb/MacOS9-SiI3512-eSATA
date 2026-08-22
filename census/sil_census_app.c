@@ -44,7 +44,7 @@
 #include <Devices.h>
 
 #define kFontIDMonaco 4
-#define SIL_CENSUS_VER "c10"
+#define SIL_CENSUS_VER "c11"
 
 /* ★ MIRROR OF THE DRIVER'S HEALTH BLOCK -- sil3512_disk.c, the SilHealth typedef.
  * ⚠ KEEP IN SYNC, FIELD FOR FIELD. This is a raw cast over driver memory: one inserted field and
@@ -78,7 +78,7 @@ typedef struct {
  * census produced by c6, which reads only 11 of the 19 published counters -- so the chunk-size table
  * the whole build existed to collect was silently absent, the data died with the reboot, and the run
  * was wasted. An old reader against a new driver must SAY it is under-reporting, not omit quietly. */
-#define kCensusKnowsDriver 177UL
+#define kCensusKnowsDriver 178UL
 
 static void PCat(Str255 d, const char *s){ short l=d[0]; while(*s&&l<255)d[++l]=(unsigned char)*s++; d[0]=(unsigned char)l; }
 static void PCatDec(Str255 d, long v){ char t[12]; short n=0; unsigned long u;
@@ -123,6 +123,7 @@ int main(void)
     UInt32 remZero=0,remNonZero=0,remSum=0;
     UInt32 csChunks[4]={0,0,0,0}, csShorts[4]={0,0,0,0};
     UInt32 b2Ag=0,b2We=0,b2Ref=0,b2Nei=0,b2Act=0,b2Err=0,b2Sat=0,b2Bog=0;
+    UInt32 dWait=0,dRes=0,dGave=0,dResSum=0,dResMax=0,dGaveSum=0;
     static const unsigned long kCSizes[4] = { 8, 12, 16, 24 };   /* v175: none above shipping */
     int haveH=0, haveW=0;
 
@@ -158,7 +159,7 @@ int main(void)
 
     /* ---- 'Si3W': the transport split ---- */
     if (Gestalt('Si3W', &wAddr) == noErr && wAddr != 0
-        && PlausibleRead((unsigned long)wAddr, 27*4)) {
+        && PlausibleRead((unsigned long)wAddr, 33*4)) {
         W = (volatile UInt32 *)wAddr;
         dmaRd=W[0]; pioRd=W[1]; dmaWr=W[2]; pioWr=W[3]; wedges=W[4]; shorts=W[5]; byLevel=W[6];
         latches=W[7];   /* c5: v162+ publishes the blackout count here; 0 on older drivers */
@@ -166,6 +167,8 @@ int main(void)
         { int cs; for (cs=0; cs<4; cs++) { csChunks[cs]=W[11+cs]; csShorts[cs]=W[15+cs]; } }
         b2Ag=W[19]; b2We=W[20]; b2Ref=W[21]; b2Nei=W[22];
         b2Act=W[23]; b2Err=W[24]; b2Sat=W[25]; b2Bog=W[26];   /* c10: v177+ bmdma2 agreement */
+        dWait=W[27]; dRes=W[28]; dGave=W[29];
+        dResSum=W[30]; dResMax=W[31]; dGaveSum=W[32];         /* c11: v178+ drain patience */
         haveW = 1;
     } else {
         Say("!! Gestalt('Si3W') absent or implausible -- no transport split available.");
@@ -326,6 +329,30 @@ int main(void)
             } else if (b2We > 0) {
                 Say("  ==> we call transfers done that the reference does not -- investigate BEFORE");
                 Say("      trusting an interrupt derived from COMPLETE.");
+            }
+        }
+        /* ★ c11 -- WAS PATIENCE CHEAPER THAN ABORTING? (v178+). v177 proved 99.7% of our "shorts"
+         * had BMDMA2.COMPLETE set: the device was done and only our host engine was still draining.
+         * v178 waits for those instead of aborting. Today an abort costs ~46 ms (30 detect + ~10
+         * COMRESET + ~6 PIO) and yields 12 KB. Waiting is cheaper only if the drain finishes fast. */
+        if (dWait > 0) {
+            Say("--- STARVED-DRAIN PATIENCE (v178+): was waiting cheaper than aborting? ---");
+            Say1("  transfers that entered the patience path = ", dWait);
+            Say1("  ...and RESUMED (the engine finished)     = ", dRes);
+            Say1("  ...and gave up after the full patience   = ", dGave);
+            if (dRes) {
+                Say1("  mean extra wait to resume (ms)           = ", dResSum / dRes);
+                Say1("  worst extra wait to resume (ms)          = ", dResMax);
+            }
+            if (dGave) Say1("  mean wasted wait when it never resumed  = ", dGaveSum / dGave);
+            if (dRes > dGave && dRes && (dResSum / dRes) < 40UL) {
+                Say("  ==> PATIENCE WINS. Most starved drains finish, and in less than the ~46 ms an");
+                Say("      abort costs. This is the fix: stop aborting nearly-finished transfers.");
+            } else if (dGave >= dRes) {
+                Say("  ==> PATIENCE LOSES. They mostly never resume, so aborting was right and the");
+                Say("      truncation is real after all. Set gSilDrainPatienceUs back to 0.");
+            } else {
+                Say("  ==> MIXED: they resume but slowly. Compare the mean against ~46 ms and pick.");
             }
         }
         Say("--- WERE THE SHORTS REAL? (v167+) ---");

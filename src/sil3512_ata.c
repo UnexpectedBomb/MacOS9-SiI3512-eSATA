@@ -67,6 +67,10 @@ UInt32 gRecovAtLvl2 = 0;           /* v159: recoveries COMPLETED at deferred lev
  * ⇒ RULE: a self-check must be measured where the metric CAN move. A saturated regime is not a
  * control, it is a blindfold. The production regime was the only valid place to test this. */
 UInt32 gSilShortConfirmUs = 30000UL;  /* v167: 30 ms restored (v166's 3 ms tripled the short rate) */
+/* v178: how long to keep waiting once BMDMA2.COMPLETE says the DEVICE is finished and only our host
+ * engine is still draining. 300 ms at task level, a third of that at deferred level so a starved
+ * drain cannot starve the other deferred tasks. Set 0 to restore exact v177 behaviour. */
+UInt32 gSilDrainPatienceUs = 300000UL;
 /* ★★★★★ v169 -- WE HAVE BEEN STEALING THE BUS FROM OUR OWN DMA ENGINE.
  * The completion poll below reads BMDMA status in a TIGHT, UNTHROTTLED loop -- and this project
  * measured its own MMIO cost at 1.05 us per access, which is not CPU time but a PCI TRANSACTION
@@ -470,6 +474,7 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
          * diagnostics ran so slowly. Deadline-based now: 3 s total patience for a device that has
          * gone away, and a short-transfer verdict after 30 ms of a frozen remain counter. */
         UInt32 stableFor = 0, prevRem = 0xFFFFFFFFUL, stableUs = 0;
+        int drainTried = 0;                 /* v178: this transfer entered the patience path */
         UInt32 t0 = sil_usec_now();
         for (i = 0; ; i++) {
             st = sil_r8(sc->bar5, bm + SIL_BMDMA_STATUS);
@@ -491,10 +496,55 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
             if ((st & SIL_BMDMA_IRQ) && (st & SIL_BMDMA_ACTIVE)) {
                 UInt32 rem = sil_r32(sc->bar5, bm + 0x24UL);
                 if (rem == prevRem) {
-                    /* 30 ms of a frozen remain counter with the device's IRQ asserted = terminal */
+                    /* ★★★★★ v178 -- A FROZEN remain WITH BMDMA2.COMPLETE SET IS A STARVED ENGINE,
+                     * NOT A FAILED TRANSFER, AND v177 PROVED IT ON HARDWARE.
+                     * v177 read BMDMA2 at every completion decision: of 770 "shorts", 768 had
+                     * COMPLETE set -- 99.7%. Only TWO were shorts by both measures. COMPLETE means the
+                     * DEVICE has delivered everything; ACTIVE still set with ~4,919 bytes outstanding
+                     * means our HOST ENGINE is still draining into memory and cannot win the bus.
+                     * So for eighty builds the 30 ms rule has been ABORTING NEARLY-FINISHED TRANSFERS,
+                     * then paying a COMRESET and re-reading the whole 12 KB chunk by PIO. It also
+                     * explains v166 backwards-perfectly: cutting the window to 3 ms tripled the rate
+                     * because it aborted even more of them. I never tested LONGER.
+                     * ⇒ THE DISTINCTION THE REFERENCE DRAWS, WHICH WE NEVER DID:
+                     *     COMPLETE SET   -> the device is done; the engine WILL finish once it gets
+                     *                       the bus. Be patient.
+                     *     COMPLETE CLEAR -> the device itself is stuck. Time out and recover.
+                     * ⚠ BUT PATIENCE IS ONLY CHEAPER IF THE DRAIN ACTUALLY FINISHES SOON, AND WE DO
+                     * NOT KNOW THAT YET. Today a false short costs ~46 ms (30 detect + 10 reset + 6
+                     * PIO) for 12 KB. If the drain completes in a few ms, waiting is ~9x cheaper; if it
+                     * needs hundreds, aborting was right all along. So this MEASURES rather than
+                     * assumes: when COMPLETE is set we keep polling to gSilDrainPatienceUs and record
+                     * whether it finished and how long the extra wait was. The loop's own 3 s hard
+                     * deadline still bounds everything, and the level-aware cap keeps a deferred task
+                     * from starving its siblings. Correctness is untouched either way -- we either
+                     * complete the DMA or fall back exactly as before. */
                     if (++stableFor == 1) stableUs = sil_usec_now();
-                    else if ((UInt32)(sil_usec_now() - stableUs) > gSilShortConfirmUs) break;
-                } else { prevRem = rem; stableFor = 0; }
+                    else {
+                        UInt32 frozenUs = (UInt32)(sil_usec_now() - stableUs);
+                        if (frozenUs > gSilShortConfirmUs) {
+                            UInt32 b2now = sil_r32(sc->bar5, bm2);
+                            if ((b2now & SIL_B2_COMPLETE) && gSilDrainPatienceUs) {
+                                /* the device is DONE -- give the starved engine room to finish */
+                                UInt32 cap = (gSilIntLevel != 0UL) ? (gSilDrainPatienceUs / 3UL)
+                                                                  : gSilDrainPatienceUs;
+                                if (!drainTried) { drainTried = 1; sc->drainWaited++; }
+                                if (frozenUs <= cap) continue;      /* keep waiting, stay in the loop */
+                                sc->drainGaveUp++;
+                                sc->drainGaveUpSumMs += frozenUs / 1000UL;
+                            }
+                            break;                                   /* genuine short, or out of patience */
+                        }
+                    }
+                } else {
+                    if (drainTried) {   /* it MOVED again after we chose to wait -- the drain resumed */
+                        UInt32 el = (UInt32)(sil_usec_now() - stableUs);
+                        sc->drainResumed++; sc->drainResumeSumMs += el / 1000UL;
+                        if (el / 1000UL > sc->drainResumeMaxMs) sc->drainResumeMaxMs = el / 1000UL;
+                        drainTried = 0;
+                    }
+                    prevRem = rem; stableFor = 0;
+                }
             }
         }
         /* v94: record the outcome for the caller's report, before any recovery erases it. */
