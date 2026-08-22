@@ -74,7 +74,7 @@
 #include <NameRegistry.h>
 
 #define kFontIDMonaco 4
-#define SIL_FLASH_VER "f2"
+#define SIL_FLASH_VER "f3"
 
 /* --- the two flash registers, and the bits, straight from the datasheet ----- */
 #define kFlashCmdReg      0x50UL
@@ -410,11 +410,39 @@ int main(void)
                 Say("      ==> ORACLE B PASSED: the ROM's own vendor/device IDs match the values we");
                 Say("          matched on in the Name Registry to find this card. Two independent");
                 Say("          paths agree, so the read protocol is PROVEN.");
-                /* The space budget for goal 3, which is the question a dump is FOR. */
-                { Str255 L; UInt32 used = ilen * 512UL;
+                /* ★★★★★ f3 -- THE SPACE BUDGET, AND IT MUST TEST FOR ADDRESS ALIASING FIRST.
+                 * f2 printed "36352 of 524288 used, 487936 free" because it assumed the 19-bit
+                 * address field means 512 KB of DISTINCT storage. The f2 dump then proved otherwise:
+                 * d[0 .. 256K] and d[256K .. 512K] are BYTE-IDENTICAL across the whole part. Only
+                 * 256 KB is uniquely addressable here -- either A18 is not routed on this board or
+                 * the fitted part is 2 Mbit, and a READ cannot tell those apart (nor from a vendor
+                 * who simply wrote the image twice).
+                 * ⚠⚠ WHY THIS IS A SAFETY FIX AND NOT COSMETICS: acting on "487936 free" by placing
+                 * our own FCode at 0x40000 would, under aliasing, write it straight into the LOWER
+                 * half and CLOBBER THE SHIPPING FCODE -- on a soldered part, with the backup being
+                 * the only way back. A wrong free-space figure in a log is how that decision gets
+                 * made. Report the conservative number and say why. */
+                { Str255 L; UInt32 used = ilen * 512UL, addressable = kFlashSize;
+                  static const UInt32 probeOff[8] =
+                      { 0x0040UL,0x0800UL,0x1000UL,0x2000UL,0x4000UL,0x6000UL,0x8000UL,0x8D00UL };
+                  int aliased = 1, k, b;
+                  /* Sample inside the IMAGE, where content is varied -- comparing erased regions
+                   * would match under either hypothesis and prove nothing. */
+                  for (k = 0; k < 8 && aliased; k++)
+                      for (b = 0; b < 16; b++)
+                          if (FlashReadByte(probeOff[k] + (UInt32)b) !=
+                              FlashReadByte(probeOff[k] + (UInt32)b + (kFlashSize / 2UL))) { aliased = 0; break; }
+                  if (aliased) {
+                      addressable = kFlashSize / 2UL;
+                      Say("      ⚠ ADDRESS ALIASING DETECTED: the upper half mirrors the lower half at");
+                      Say("        8 sampled windows inside the image. Only 256 KB is uniquely");
+                      Say("        addressable -- A18 unrouted, a 2 Mbit part, or a duplicated image;");
+                      Say("        a read cannot distinguish those. TREAT 256 KB AS THE LIMIT: a write");
+                      Say("        above it would land in the lower half and CLOBBER THE SHIPPING FCODE.");
+                  }
                   L[0]=0; PCat(L,"      FLASH BUDGET: ");    PCatDec(L,(long)used);
-                  PCat(L," of ");                            PCatDec(L,(long)kFlashSize);
-                  PCat(L," bytes used, ");                   PCatDec(L,(long)(kFlashSize - used));
+                  PCat(L," of ");                            PCatDec(L,(long)addressable);
+                  PCat(L," addressable bytes used, ");       PCatDec(L,(long)(addressable - used));
                   PCat(L," free");                           Out(L); }
                 Say("      ^ if that free figure is large, our own FCode can be ADDED rather than");
                 Say("        having to replace what ships. That is the goal-3 space question.");
