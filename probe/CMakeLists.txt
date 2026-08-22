@@ -41,6 +41,39 @@ if(TARGET retrocrt)
     add_dependencies(SiI3512Probe retrocrt)
 endif()
 
+# ★★★ THE BOOT-FLASH PROBE -- a SECOND, DELIBERATELY MINIMAL app in this directory.
+#
+# ⚠ IT LINKS NO DRIVER SOURCES, and that is the property that makes it safe to run against a working
+# mount. SiI3512Probe above links sil3512_os/hw/ata/disk/scsi so it can install and bring up the card;
+# this one walks the Name Registry for the node, takes BAR5's OF-mapped logical address, and reads two
+# registers. There is no code path in the binary that can install a driver, mount a volume, issue an
+# ATA command -- or write the flash: no function in it ever clears bit 24 of BAR5+0x50.
+#
+# NameRegistryLib for the node walk and the assigned-addresses / AAPL,address properties; InterfaceLib
+# for NewPtr, Microseconds and the File Manager. PCILib, DriverServicesLib and DriverLoaderLib are
+# deliberately ABSENT -- an app has no business holding driver-loader imports.
+add_application(SiI3512FlashProbe
+    sil_flash_probe.c
+    sil_flash_probe.r
+    TYPE "APPL" CREATOR "Si3F")
+
+target_link_libraries(SiI3512FlashProbe NameRegistryLib InterfaceLib)
+
+if(TARGET retrocrt)
+    add_dependencies(SiI3512FlashProbe retrocrt)
+endif()
+
+add_custom_command(
+    OUTPUT  ${CMAKE_CURRENT_BINARY_DIR}/SiI3512FlashProbe.img
+    COMMAND /usr/bin/env python3 ${CMAKE_CURRENT_SOURCE_DIR}/../../client/scripts/wrap-apm.py
+            ${CMAKE_CURRENT_BINARY_DIR}/SiI3512FlashProbe.dsk
+            ${CMAKE_CURRENT_BINARY_DIR}/SiI3512FlashProbe.img SiI3512FlashProbe
+    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/SiI3512FlashProbe.dsk
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../client/scripts/wrap-apm.py
+    COMMENT "Wrapping SiI3512FlashProbe.dsk -> SiI3512FlashProbe.img" VERBATIM)
+add_custom_target(SiI3512FlashProbe_disk ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/SiI3512FlashProbe.img)
+add_dependencies(SiI3512FlashProbe_disk SiI3512FlashProbe_APPL)
+
 # Wrap the HFS .dsk into an APM .img so OS 9 will mount it (raw HFS won't).
 set(WRAP_APM ${CMAKE_CURRENT_SOURCE_DIR}/../../client/scripts/wrap-apm.py)
 add_custom_command(
