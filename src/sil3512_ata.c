@@ -67,10 +67,24 @@ UInt32 gRecovAtLvl2 = 0;           /* v159: recoveries COMPLETED at deferred lev
  * ⇒ RULE: a self-check must be measured where the metric CAN move. A saturated regime is not a
  * control, it is a blindfold. The production regime was the only valid place to test this. */
 UInt32 gSilShortConfirmUs = 30000UL;  /* v167: 30 ms restored (v166's 3 ms tripled the short rate) */
-/* v178: how long to keep waiting once BMDMA2.COMPLETE says the DEVICE is finished and only our host
- * engine is still draining. 300 ms at task level, a third of that at deferred level so a starved
- * drain cannot starve the other deferred tasks. Set 0 to restore exact v177 behaviour. */
-UInt32 gSilDrainPatienceUs = 300000UL;
+/* ★★★★★ v179 -- PATIENCE IS OFF, AND THE MEASUREMENT THAT KILLED IT WAS UNAMBIGUOUS.
+ * v178 waited for every starved drain that had BMDMA2.COMPLETE set. Result:
+ *     entered the patience path = 525    RESUMED = 0    gave up = 525    mean wasted wait = 192 ms
+ * NOT ONE of 525 ever finished. 525 x 192 ms is ~100 seconds of pure waiting added to a single copy,
+ * which is exactly the "VERY slow" the user reported.
+ * ⇒ SO v167 WAS RIGHT AND MY v177 INFERENCE WAS WRONG. The v177 table was factually correct -- 768 of
+ * 770 shorts did have COMPLETE set -- but I read "COMPLETE" as "nearly finished" when it actually
+ * means only "the DEVICE has delivered its side". An engine still holding bytes after that is a REAL
+ * host-side wedge that never self-clears; the COMRESET is not overhead, it is the only exit.
+ * ⚠⚠ AND THIS IS THE CRITICAL FINDING FOR THE INTERRUPT MILESTONE, so it must not be lost: COMPLETE
+ * IS NOT A SAFE COMPLETION SIGNAL. An ISR that completed a command on COMPLETE alone -- which is what
+ * the reference's ISR triggers on -- would hand the File Manager buffers that are short by ~4,900
+ * bytes, silently. Any interrupt-driven completion we build MUST still verify the drain (ACTIVE clear
+ * / remain == 0) before completing. That means the interrupt saves us the POLLING, not the DETECTION
+ * -- and v170's gap sweep already measured polling as costing nothing (0 us was the fastest of four).
+ * ⇒ Interrupt-driven completion is therefore NOT expected to fix the copy case. Recorded here rather
+ * than discovered again in three builds' time. */
+UInt32 gSilDrainPatienceUs = 0UL;     /* v179: OFF -- 0/525 starved drains ever resumed */
 /* ★★★★★ v169 -- WE HAVE BEEN STEALING THE BUS FROM OUR OWN DMA ENGINE.
  * The completion poll below reads BMDMA status in a TIGHT, UNTHROTTLED loop -- and this project
  * measured its own MMIO cost at 1.05 us per access, which is not CPU time but a PCI TRANSACTION
