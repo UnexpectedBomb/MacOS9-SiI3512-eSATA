@@ -17,5 +17,5 @@ resource 'SIZE' (-1) {
 
 resource 'vers' (1, "SiI3512FlashProbe") {
     0x01, 0x00, development, 0x00, verUS,
-    "f1", "f1 SiI3512: read the card's boot flash through BAR5+0x50 (READ ONLY, no write path)"
+    "f2", "f2 SiI3512: read the card's boot flash through BAR5+0x50 (READ ONLY, no write path)"
 };

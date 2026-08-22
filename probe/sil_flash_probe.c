@@ -35,13 +35,20 @@
  * OF-mapped logical address, and reads. Run it with the eSATA volume idle (the flash interface is
  * independent of the data path, but sharing a chip with an active DMA engine buys nothing).
  *
- * THE ORACLE, which is why this run cannot come back ambiguous
- * ([[feedback_test_content_not_return_codes]]): the datasheet fixes the top three bytes of the flash
- * as 0xAA, 0x55, and 0x55 (Table 12, the auto-initialization block). We know the answer BEFORE we
- * read. If those three bytes come back correct, the protocol, the byte-swapping and the address
- * mapping are all proven in one shot, and the whole-flash dump that follows is trustworthy. If they
- * do not, we stop and report -- rather than writing 512 KB of plausible garbage to a file and calling
- * it a backup.
+ * THE ORACLES, which are why this run cannot come back ambiguous
+ * ([[feedback_test_content_not_return_codes]]). f1 shipped with ONE and it was the wrong one:
+ *   A: the datasheet fixes the top three flash bytes as 0xAA / 0x55 / -- / 0x55 (Table 12). But that
+ *      only holds IF THE CARD HAS AN AUTO-INIT BLOCK, and this one does not -- its top 16 bytes are
+ *      unprogrammed. Bit 26 of 0x50 reports exactly that, and f1 printed bit 26 = 0 one screen ABOVE
+ *      declaring the read broken. The oracle failed for a reason unrelated to what it was testing,
+ *      and it suppressed the dump on a run whose read was demonstrably perfect.
+ *   B: the PCI expansion ROM's 'PCIR' structure carries the vendor and device IDs -- and we reached
+ *      this card by matching those SAME two values in the Name Registry. Two unrelated paths agreeing
+ *      on 0x1095/0x3512 is not something a broken read produces.
+ * B is the authoritative gate; either passing is sufficient. A missing auto-init block is a fact
+ * about the CARD, a bad PCIR is a fact about our READ, and only the second should stop a dump.
+ * ⇒ THE GENERAL RULE THIS COST US A RUN TO LEARN: an oracle must not be able to fail for a reason
+ * unrelated to what it tests, and the strongest oracle is one an INDEPENDENT path can confirm.
  *
  * WHAT IT REPORTS
  *   1. BAR5+0x50 decoded -- in particular bit 26, which is the chip telling us whether it found a
@@ -67,7 +74,7 @@
 #include <NameRegistry.h>
 
 #define kFontIDMonaco 4
-#define SIL_FLASH_VER "f1"
+#define SIL_FLASH_VER "f2"
 
 /* --- the two flash registers, and the bits, straight from the datasheet ----- */
 #define kFlashCmdReg      0x50UL
@@ -261,7 +268,22 @@ int main(void)
     WindowPtr win; Rect bounds; EventRecord evt; short i, y;
     RegEntryID node; UInt32 ctrl;
     UInt8 hdr[kAutoInitBytes], rom[512];
-    int oracleOK = 0;
+    /* ★★★★★ f2 -- TWO ORACLES, AND THE f1 RUN PROVED WHY ONE WAS NOT ENOUGH.
+     * f1 gated the dump on the auto-init signature alone. On this card that block is UNPROGRAMMED
+     * (all FF) -- and bit 26 SAID SO, in the line printed immediately above the oracle: the chip
+     * itself reported that it found no valid sequence at power-on. So the oracle failed for a reason
+     * that had nothing to do with whether our read works, and it suppressed a dump from a run whose
+     * read was demonstrably perfect (a correct 'PCIR' + 0x1095 + 0x3512 came back in the very next
+     * step, and there were zero wait timeouts).
+     * ⇒ RULE, and it generalises past this app: AN ORACLE MUST NOT BE ABLE TO FAIL FOR A REASON
+     * UNRELATED TO WHAT IT TESTS, and the strongest oracle is one an INDEPENDENT path can confirm.
+     * Oracle B is that: the expansion ROM's PCIR structure carries the vendor and device IDs, and we
+     * reached this card through the Name Registry by matching those same two values -- two unrelated
+     * paths agreeing on 0x1095/0x3512 cannot both be a coincidence of a broken read.
+     * Either oracle passing is sufficient. A missing auto-init block is a fact about the CARD; a bad
+     * PCIR is a fact about our READ. */
+    int oracleA = 0;   /* auto-init signature AA/55/../55 -- only meaningful if bit 26 is set */
+    int oracleB = 0;   /* expansion ROM: 55 AA + 'PCIR' + vendor/device matching the node    */
 
     InitGraf(&qd.thePort); InitFonts(); InitWindows(); InitMenus();
     TEInit(); InitDialogs(NULL); InitCursor();
@@ -319,9 +341,9 @@ int main(void)
     for (i = 0; i < kAutoInitBytes; i++) hdr[i] = FlashReadByte(kFlashSize - 1 - (UInt32)i);
     { Str255 L; L[0]=0; PCat(L,"    raw:");
       for (i = 0; i < kAutoInitBytes; i++) { PCat(L," "); PCatHex(L,hdr[i],2); } Out(L); }
-    /* THE ORACLE. We knew these three before we read them. */
-    oracleOK = (hdr[0] == 0xAA && hdr[1] == 0x55 && hdr[3] == 0x55);
-    if (oracleOK) {
+    /* ORACLE A. We knew these three before we read them -- IF the block exists at all. */
+    oracleA = (hdr[0] == 0xAA && hdr[1] == 0x55 && hdr[3] == 0x55);
+    if (oracleA) {
         Say("    ==> SIGNATURE CORRECT (AA / 55 / .. / 55). The read protocol, the byte-swapping and");
         Say("        the address mapping are all PROVEN by data we predicted in advance.");
         SayH("      D02 flash speed byte = ", hdr[2], 2);
@@ -337,10 +359,17 @@ int main(void)
              ((unsigned long)hdr[13] << 8)  |  (unsigned long)hdr[12], 8);
         Say("      ^ the PHY config word is loaded into the chip at every reset and we have never");
         Say("        read it. Record it before anything is ever written to this part.");
+    } else if (!(ctrl & kFlashMemInit)) {
+        /* The f1 case, and it is NOT a failure: bit 26 predicted this before we read a byte. */
+        Say("    ==> NO AUTO-INIT BLOCK, exactly as bit 26 predicted above. This is a fact about the");
+        Say("        CARD, not about our read: the top of the flash is unprogrammed, so the chip");
+        Say("        loads nothing into config space at reset and the device ID, class code and PHY");
+        Say("        config are all silicon defaults. Nothing here is wrong. The dump gate is");
+        Say("        oracle B below, which does not depend on this block existing.");
     } else {
-        Say("    ==> SIGNATURE WRONG. Do NOT trust anything below and do NOT keep a dump from this");
-        Say("        run as a backup. Either the flash has no auto-init block, or our read protocol");
-        Say("        is off (byte order, address mapping, or the wrong BAR).");
+        Say("    ==> SIGNATURE WRONG WHILE BIT 26 IS SET -- the chip says it read a valid sequence at");
+        Say("        power-on but we cannot see one. THAT is a real contradiction and it points at");
+        Say("        our read (byte order, address mapping, or the wrong BAR), not at the card.");
     }
 
     /* ---- 5. the PCI expansion ROM image chain: is there FCode on this card? ---- */
@@ -374,6 +403,25 @@ int main(void)
             Say1("        last image = ", (ind & 0x80) ? 1 : 0);
             if (!(ind & 0x80))
                 Say("          more images follow; re-run with the chain walk once this run is read.");
+            /* ORACLE B. The vendor and device IDs in the ROM must match the ones we matched on in the
+             * Name Registry to find this node at all -- an INDEPENDENT path to the same two values. */
+            oracleB = (vid == 0x1095UL && did == 0x3512UL);
+            if (oracleB) {
+                Say("      ==> ORACLE B PASSED: the ROM's own vendor/device IDs match the values we");
+                Say("          matched on in the Name Registry to find this card. Two independent");
+                Say("          paths agree, so the read protocol is PROVEN.");
+                /* The space budget for goal 3, which is the question a dump is FOR. */
+                { Str255 L; UInt32 used = ilen * 512UL;
+                  L[0]=0; PCat(L,"      FLASH BUDGET: ");    PCatDec(L,(long)used);
+                  PCat(L," of ");                            PCatDec(L,(long)kFlashSize);
+                  PCat(L," bytes used, ");                   PCatDec(L,(long)(kFlashSize - used));
+                  PCat(L," free");                           Out(L); }
+                Say("      ^ if that free figure is large, our own FCode can be ADDED rather than");
+                Say("        having to replace what ships. That is the goal-3 space question.");
+            } else {
+                Say("      ⚠ ORACLE B FAILED: the ROM's IDs do NOT match the node we found. Suspect");
+                Say("        the read, not the card.");
+            }
         } else {
             Say("      no 'PCIR' structure readable at that offset. Either the header is nonstandard,");
             Say("      our read is off, OR the pointer lands beyond the 512 bytes this step reads --");
@@ -387,14 +435,18 @@ int main(void)
 
     /* ---- 6. the dump, gated on the oracle ---- */
     Say("");
-    if (oracleOK) {
-        Say("[6] ORACLE PASSED -> dumping all 512 KB to 'SiI3512 Flash Dump.bin'");
+    if (oracleA || oracleB) {
+        Say1("[6] ORACLE PASSED (A=", (unsigned long)oracleA);
+        Say1("                   B=", (unsigned long)oracleB);
+        Say("    -> dumping all 512 KB to 'SiI3512 Flash Dump.bin'");
+        Say("    (all 512 KB, not just the 36 KB image -- a BACKUP has to restore byte-exact,");
+        Say("     erased regions included.)");
         DumpWholeFlash();
         Say("    THIS FILE IS THE BACKUP. Copy it off this machine before anything is ever written");
         Say("    to the card. Verify it by re-running: two dumps must be byte-identical.");
     } else {
-        Say("[6] ORACLE FAILED -> NO DUMP TAKEN. A dump we cannot trust is worse than none, because");
-        Say("    it would be kept as a backup. Fix the read first.");
+        Say("[6] BOTH ORACLES FAILED -> NO DUMP TAKEN. A dump we cannot trust is worse than none,");
+        Say("    because it would be kept as a backup. Fix the read first.");
     }
     Say1("    bounded-wait timeouts during this run = ", gWaitTimeouts);
     Say1("    worst single access wait (us)         = ", gWorstWaitUs);
