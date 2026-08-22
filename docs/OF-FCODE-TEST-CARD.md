@@ -31,9 +31,44 @@ These exact strings are in the ROM image, so any failure names its own stage:
 | `Block Transfer Unsuccessful !!!` | an actual `read-blocks` transfer |
 | `NO ADDRESSES ASSIGNED !!!` | PCI BAR assignment — OF gave it no window |
 
-## Getting in
+## ⚠ Getting in: Cmd-Opt-O-F IS THE WRONG DOOR FOR THIS TEST
 
-Power on and hold **Cmd-Opt-O-F** until the `0 >` prompt appears.
+The first attempt used Cmd-Opt-O-F and `dev SunrichSATA3512` came back **not found** — on a machine
+where the node demonstrably exists (v61 node probe, 2026-07-23: `name` == `compatible` ==
+`SunrichSATA3512`, `device_type` == `ata`, model `2 channel SATA`, `AAPL,slot-name` **SLOT-5**).
+
+**Why:** Apple OF's documented startup order is *probe the I/O buses and build the device tree*, **then**
+consult `auto-boot?` and boot. **Cmd-Opt-O-F interrupts before the probe.** The card's FCode has not
+been evaluated yet, so its node does not exist yet at that prompt. The tree the v61 probe and OS 9's
+Name Registry see is built later in the same boot.
+
+⇒ **A "not found" at a Cmd-Opt-O-F prompt is not evidence about the card.** It is evidence that the
+tree is not built yet.
+
+### The right door: stop AFTER the probe
+
+From a normal OS 9 session or a Cmd-Opt-O-F prompt, set:
+
+```
+setenv auto-boot? false
+```
+
+With `auto-boot?` false, OF **completes probing and builds the full device tree, and only then halts at
+the user interface** — which is the prompt this whole test card needs.
+
+**Undo, two ways, either is sufficient:**
+
+```
+setenv auto-boot? true
+```
+
+or `set-defaults` + `reset-all`, or an NVRAM reset (Cmd-Opt-P-R at startup).
+
+⚠ While it is false the machine stops at OF on **every** boot. That is the point, but do not leave it
+set. If you ever reach a prompt where the keyboard does not respond, Cmd-Opt-P-R recovers it.
+
+⚠ This is the **one** `setenv` this investigation needs. `boot-device` stays untouched — see
+"Do NOT do this yet" below.
 
 ⚠ The USB keyboard must be plugged **directly into the Mac**, not through a hub — OF's USB support is
 minimal and hub-attached keyboards frequently do not register the key combination.
@@ -80,6 +115,30 @@ version people have to recover from with a PRAM/NVRAM reset.
 PowerPC Linux world, where it is used on machines that reach the OF prompt with *no working console*.
 On a Mac whose console is demonstrably fine — you just typed D1 on it — it can only break what already
 works.
+
+### We already know WHERE to look, from our own driver log
+
+No searching required. The boot Driver Log records the card's BAR assignments:
+
+```
+cfg 0x10 phys=0x440 log=0xF2000440   ... cfg 0x20 phys=0x400 log=0xF2000400
+cfg 0x24 phys=0x80081000 log=0x80081000     (BAR5)
+```
+
+Those I/O windows at `0xF20004xx` put the card under the PCI bridge whose I/O space is based at
+**`0xF2000000`**, and the v61 probe puts it in **SLOT-5**. So the targeted walk is:
+
+```
+dev /pci@f2000000
+ls
+```
+
+This is also a clean discriminator at an *early* (Cmd-Opt-O-F) prompt:
+
+- bridge listed, card absent → PCI probing has not reached the slot yet
+- card present as generic **`pci1095,3512`** → the node exists but its **FCode has not been evaluated**;
+  OF's auto-generated name is what you see before FCode renames it
+- card present as `SunrichSATA3512` → FCode has run and the tree is ready; proceed to D2
 
 ### D1 fallback ladder, safest first
 
@@ -128,9 +187,10 @@ words
 
 Look for and record:
 
-- `device_type` — **this is the one that matters.** OF will only boot from a device whose
-  `device_type` is `block`. If it says something else (`ata`, `sata`, or absent), that alone can be
-  why the machine never offers the card as a boot option.
+- `device_type` — **already known: it is `ata`** (v61 probe, 2026-07-23). That is *correct and normal*
+  for a controller; OF boots from a **child disk node** whose `device_type` is `block`, not from the
+  controller itself. So the real question moves to D4: **does the FCode create such a child?** Do not
+  read `ata` here as a defect.
 - `model` (expect `SunrichSATA3512`), `compatible`
 - `#blocks`, `block-size`, `max-transfer` — if these carry real values, the FCode has already talked
   to the drive
