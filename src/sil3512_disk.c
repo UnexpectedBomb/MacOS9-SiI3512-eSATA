@@ -519,6 +519,51 @@ typedef struct {
     UInt32 deferQueued, deferBusyDrops;    /* v115 deferred-task outcomes */
 } SilHealth;
 static SilHealth gHealth;
+
+/* ★ v182: THE FAILURE-BLOCK TYPES AND THE GLOBAL LIVE HERE, not down beside fail_snap(), because
+ * sil_disk_shutdown() -- far above fail_snap() in this file -- now PERSISTS the block to the log at
+ * close. The FUNCTION stays below, where gIoStage/gPioThisReq/gDmaShortsRun/gConsecFail are in scope.
+ * Declaration order is the only reason for the split. */
+#define SIL_FAILSNAP_MAGIC 0x53693346UL   /* 'Si3F' */
+#define kSilFailSnaps      4
+typedef struct {
+    UInt32 seq;             /* 1-based failure number within this boot (0 = slot unused)        */
+    UInt32 lba, nblk;       /* the request the File Manager asked for                            */
+    UInt32 isWrite;
+    UInt32 ok;              /* disk_rw's return: 0 = failed, <0 = unreachable                    */
+    UInt32 stage;           /* ★ gIoStage AT FAILURE -- 1 entered, 2 past MMIO check, 3 pre-DMA-prep,
+                             *   4 pre-ata-rw-dma, 9 completed. THE FIRST THING TO READ.          */
+    UInt32 execLevel;       /* gSilIntLevel: 0 task, 1 hw-interrupt, 2 deferred task              */
+    UInt32 pioThisReq;      /* was this request already on the PIO fallback when it died          */
+    UInt32 opChunks;        /* chunks this op needed (>1 = a chunk train)                         */
+    UInt32 consecFail;      /* how many consecutive failures at this point (breaker proximity)    */
+    UInt32 shortsRun;       /* gDmaShortsRun: the CURRENT unbroken run of shorts                  */
+    /* history totals AT the failure, so the failure can be placed against the run's ambient rate */
+    UInt32 shortsTotal, wedgesTotal, pioFallbacksTotal;
+    /* hardware, read at the moment of failure. hwValid = 0 means the gate refused the reads. */
+    UInt32 hwValid;
+    UInt32 sstatus, serror, scontrol;
+    UInt32 bmStatus;        /* BMDMA cmd/status for this port                                     */
+    UInt32 bmdma2;          /* the v177 register: COMPLETE / ACTIVE / ERROR / SATA_IRQ            */
+    UInt32 fifoCfg;         /* proves the shipping FIFO threshold was still in force              */
+    /* ★ v181: the discriminator this build exists to read. failWhere 1 = an ENTRY POLL refused before
+     * any command was issued (the v137/v181 defect); 2 = DRQ wait; 3 = completion wait; 4 = a real
+     * ERR/DF from the device. failStatus is the ATA status byte -- 0x51 is the canonical
+     * "last command aborted" that v180 could not see. */
+    UInt32 failWhere, failStatus;
+} SilFailSnap;
+/* ⚠ ONE STRUCT, NOT THREE STATICS. The first cut of this declared the magic, the count and the array
+ * as three separate statics and published the magic's address -- and C guarantees NOTHING about the
+ * relative layout of separate statics, so the reader's offsets to count and to the array would have
+ * been a coin flip that happened to work on one compiler. That is the same defect class as the census
+ * mirror this block exists to avoid. A struct makes the layout the language's problem. */
+typedef struct {
+    UInt32 magic;                    /* 'Si3F' -- validate before trusting a raw cast    */
+    UInt32 count;                    /* total hard failures this boot (may exceed the ring) */
+    UInt32 nslots;                   /* how many slots the ring actually has              */
+    SilFailSnap snap[kSilFailSnaps];
+} SilFailBlock;
+static SilFailBlock gFailBlk;
 static UInt32 gReentryRefused = 0;
 static UInt32 gOpLba = 0, gOpNblk = 0, gOpChunks = 0;   /* v87: current op geometry */
 typedef struct {
@@ -640,6 +685,59 @@ void sil_disk_shutdown(void)
         { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
         L[0]=0; PApp(L,"    deferred PIO>0 with DMA=0 means it never does, whatever the throughput felt like.");
         { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
+        /* ★★★★★★★ v182 -- PERSIST THE FAILURE SNAPSHOT, BECAUSE RAM-ONLY LOSES IT EXACTLY WHEN IT
+         * MATTERS. On 2026-08-23 an install failed, the eSATA volume vanished from the desktop, and the
+         * machine was restarted before the census app ran -- so the whole 'Si3F' block died with the
+         * reboot and we had to reason the cause out from a photograph. The snapshot is most valuable at
+         * precisely the moment the user most wants to restart, which makes RAM-only the wrong home for
+         * it. My design flaw, not the user's mistake.
+         * ⚠ WHY HERE AND NOWHERE ELSE. There is no safe task-level moment inside disk_io: it is reachable
+         * from the deferred path AND it is called from inside the File Manager, so a file write there is a
+         * File Manager call inside a File Manager call -- which is the entire reason gLogQuiet exists and
+         * the exact shape of the latent v152 hang. sil_disk_shutdown is the ONE place the File Manager is
+         * legal (it already calls FSClose here), and it writes with FSWrite directly on the open `f`
+         * WITHOUT clearing gLogQuiet -- so no other DWriteRaw-reachable path gets a window. Same rule the
+         * v153 census above follows, for the same reason.
+         * ⚠ HONEST LIMIT: kClose fires on a clean Shut Down / Restart, and on an eject or unmount. It
+         * does NOT fire on a hard power-cycle or a hang. So this covers the case that actually bit us --
+         * a Finder Restart -- and not a wedge. Running the census before rebooting is still strictly
+         * better; this is the safety net for when that is forgotten. */
+        if (gFailBlk.magic == SIL_FAILSNAP_MAGIC && gFailBlk.count > 0) {
+            UInt32 k, shown = (gFailBlk.count < gFailBlk.nslots) ? gFailBlk.count : gFailBlk.nslots;
+            L[0]=0; PApp(L,"=== HARD FAILURES THIS SESSION (v182 persisted at close) === total=");
+            PAppN(L,(long)gFailBlk.count);
+            { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
+            for (k = 0; k < shown; k++) {
+                SilFailSnap *s = &gFailBlk.snap[k];
+                L[0]=0; PApp(L,"  #"); PAppN(L,(long)s->seq);
+                PApp(L," lba=");        PAppN(L,(long)s->lba);
+                PApp(L," nblk=");       PAppN(L,(long)s->nblk);
+                PApp(L, s->isWrite ? " WRITE" : " read");
+                PApp(L," failWhere=");  PAppN(L,(long)s->failWhere);
+                PApp(L," ataStatus=0x");PAppHex(L,s->failStatus);
+                { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
+                L[0]=0; PApp(L,"     stage=");   PAppN(L,(long)s->stage);
+                PApp(L," lvl=");        PAppN(L,(long)s->execLevel);
+                PApp(L," onPio=");      PAppN(L,(long)s->pioThisReq);
+                PApp(L," consecFail="); PAppN(L,(long)s->consecFail);
+                PApp(L," shorts=");     PAppN(L,(long)s->shortsTotal);
+                PApp(L," wedges=");     PAppN(L,(long)s->wedgesTotal);
+                { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
+                L[0]=0; PApp(L,"     hwValid="); PAppN(L,(long)s->hwValid);
+                PApp(L," SStatus=0x");  PAppHex(L,s->sstatus);
+                PApp(L," SError=0x");   PAppHex(L,s->serror);
+                PApp(L," BMDMA2=0x");   PAppHex(L,s->bmdma2);
+                PApp(L," fifo=0x");     PAppHex(L,s->fifoCfg);
+                { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
+            }
+            L[0]=0; PApp(L,"  failWhere: 1=ENTRY POLL refused (the v137/v181 defect -- should never be 1)"
+                           "  2=DRQ wait  3=completion  4=real ERR/DF");
+            { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
+        } else if (gFailBlk.magic == SIL_FAILSNAP_MAGIC) {
+            /* Say it POSITIVELY. A silent absence reads as "the block was never wired up". */
+            L[0]=0; PApp(L,"=== HARD FAILURES THIS SESSION: ZERO (v182) ===");
+            { long n=L[0]; FSWrite(f,&n,(Ptr)&L[1]); n=1; FSWrite(f,&n,(Ptr)"\r"); }
+        }
         (void)FlushVol(NULL, gDVol);
     }
     gDLog = 0;                 /* nobody can log from here on, including via DWriteRaw */
@@ -1412,46 +1510,6 @@ static UInt32 gRejReason = 0, gRejCount = 0, gRejLba = 0, gRejNblk = 0, gRejWasW
 /* Moved up from below the block: fail_snap() reads gConsecFail, so it must be declared first. */
 static UInt32 gConsecFail = 0, gIoOps = 0, gIoBytes = 0;
 
-#define SIL_FAILSNAP_MAGIC 0x53693346UL   /* 'Si3F' */
-#define kSilFailSnaps      4
-typedef struct {
-    UInt32 seq;             /* 1-based failure number within this boot (0 = slot unused)        */
-    UInt32 lba, nblk;       /* the request the File Manager asked for                            */
-    UInt32 isWrite;
-    UInt32 ok;              /* disk_rw's return: 0 = failed, <0 = unreachable                    */
-    UInt32 stage;           /* ★ gIoStage AT FAILURE -- 1 entered, 2 past MMIO check, 3 pre-DMA-prep,
-                             *   4 pre-ata-rw-dma, 9 completed. THE FIRST THING TO READ.          */
-    UInt32 execLevel;       /* gSilIntLevel: 0 task, 1 hw-interrupt, 2 deferred task              */
-    UInt32 pioThisReq;      /* was this request already on the PIO fallback when it died          */
-    UInt32 opChunks;        /* chunks this op needed (>1 = a chunk train)                         */
-    UInt32 consecFail;      /* how many consecutive failures at this point (breaker proximity)    */
-    UInt32 shortsRun;       /* gDmaShortsRun: the CURRENT unbroken run of shorts                  */
-    /* history totals AT the failure, so the failure can be placed against the run's ambient rate */
-    UInt32 shortsTotal, wedgesTotal, pioFallbacksTotal;
-    /* hardware, read at the moment of failure. hwValid = 0 means the gate refused the reads. */
-    UInt32 hwValid;
-    UInt32 sstatus, serror, scontrol;
-    UInt32 bmStatus;        /* BMDMA cmd/status for this port                                     */
-    UInt32 bmdma2;          /* the v177 register: COMPLETE / ACTIVE / ERROR / SATA_IRQ            */
-    UInt32 fifoCfg;         /* proves the shipping FIFO threshold was still in force              */
-    /* ★ v181: the discriminator this build exists to read. failWhere 1 = an ENTRY POLL refused before
-     * any command was issued (the v137/v181 defect); 2 = DRQ wait; 3 = completion wait; 4 = a real
-     * ERR/DF from the device. failStatus is the ATA status byte -- 0x51 is the canonical
-     * "last command aborted" that v180 could not see. */
-    UInt32 failWhere, failStatus;
-} SilFailSnap;
-/* ⚠ ONE STRUCT, NOT THREE STATICS. The first cut of this declared the magic, the count and the array
- * as three separate statics and published the magic's address -- and C guarantees NOTHING about the
- * relative layout of separate statics, so the reader's offsets to count and to the array would have
- * been a coin flip that happened to work on one compiler. That is the same defect class as the census
- * mirror this block exists to avoid. A struct makes the layout the language's problem. */
-typedef struct {
-    UInt32 magic;                    /* 'Si3F' -- validate before trusting a raw cast    */
-    UInt32 count;                    /* total hard failures this boot (may exceed the ring) */
-    UInt32 nslots;                   /* how many slots the ring actually has              */
-    SilFailSnap snap[kSilFailSnaps];
-} SilFailBlock;
-static SilFailBlock gFailBlk;
 
 /* Called from disk_io the instant a transfer reports failure, BEFORE the rejection reason is decided,
  * so it captures every hard failure (breaker, link-down and plain transfer-failed alike) rather than

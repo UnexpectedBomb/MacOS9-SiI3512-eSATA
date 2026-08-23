@@ -78,7 +78,7 @@ typedef struct {
  * census produced by c6, which reads only 11 of the 19 published counters -- so the chunk-size table
  * the whole build existed to collect was silently absent, the data died with the reboot, and the run
  * was wasted. An old reader against a new driver must SAY it is under-reporting, not omit quietly. */
-#define kCensusKnowsDriver 181UL
+#define kCensusKnowsDriver 182UL
 
 /* ★★★★★★★ c12 -- MIRROR OF THE v180 FAILURE BLOCK ('Si3F'). THE POINT OF THIS WHOLE BUILD.
  * For ~85 builds every run ended with one user-visible disk error and the sum total of our knowledge
