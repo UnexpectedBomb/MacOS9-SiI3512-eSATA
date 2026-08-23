@@ -44,7 +44,7 @@
 #include <Devices.h>
 
 #define kFontIDMonaco 4
-#define SIL_CENSUS_VER "c11"
+#define SIL_CENSUS_VER "c12"
 
 /* ★ MIRROR OF THE DRIVER'S HEALTH BLOCK -- sil3512_disk.c, the SilHealth typedef.
  * ⚠ KEEP IN SYNC, FIELD FOR FIELD. This is a raw cast over driver memory: one inserted field and
@@ -78,7 +78,28 @@ typedef struct {
  * census produced by c6, which reads only 11 of the 19 published counters -- so the chunk-size table
  * the whole build existed to collect was silently absent, the data died with the reboot, and the run
  * was wasted. An old reader against a new driver must SAY it is under-reporting, not omit quietly. */
-#define kCensusKnowsDriver 178UL
+#define kCensusKnowsDriver 180UL
+
+/* ★★★★★★★ c12 -- MIRROR OF THE v180 FAILURE BLOCK ('Si3F'). THE POINT OF THIS WHOLE BUILD.
+ * For ~85 builds every run ended with one user-visible disk error and the sum total of our knowledge
+ * about it was "rejCount=1 rejReason=10". The driver's only narrative channel on that path is
+ * DWriteRaw, which gLogQuiet correctly suppresses (disk_io is reachable from the deferred path, so a
+ * File Manager call there is a File Manager call inside a File Manager call). So the failure was never
+ * hard to find -- it was structurally UNOBSERVED. v180 snapshots it in pure memory instead.
+ * ⚠ Unlike SilHealthMirror below, this block is SELF-DESCRIBING: it carries its own magic AND its own
+ * slot count, so this reader validates both before trusting a single field. That is deliberate --
+ * the health mirror's "keep in sync field for field" hazard is exactly what a new block should avoid. */
+#define SIL_FAILSNAP_MAGIC 0x53693346UL   /* 'Si3F' */
+typedef struct {
+    UInt32 seq, lba, nblk, isWrite, ok;
+    UInt32 stage, execLevel, pioThisReq, opChunks, consecFail, shortsRun;
+    UInt32 shortsTotal, wedgesTotal, pioFallbacksTotal;
+    UInt32 hwValid, sstatus, serror, scontrol, bmStatus, bmdma2, fifoCfg;
+} SilFailSnapMirror;
+typedef struct {
+    UInt32 magic, count, nslots;
+    SilFailSnapMirror snap[4];
+} SilFailBlockMirror;
 
 static void PCat(Str255 d, const char *s){ short l=d[0]; while(*s&&l<255)d[++l]=(unsigned char)*s++; d[0]=(unsigned char)l; }
 static void PCatDec(Str255 d, long v){ char t[12]; short n=0; unsigned long u;
@@ -89,7 +110,10 @@ static void PCatHex(Str255 d, unsigned long v, int digits){ static const char h[
   int i; for(i=digits-1;i>=0;i--) if(d[0]<255) d[++d[0]]=(unsigned char)h[(v>>(i*4))&0xF]; }
 
 static short gLogRef=0, gLogVol=0;
-static Str255 gLines[120]; static short gN=0;
+/* c12: raised from 120. The failure section adds up to ~12 lines per snapshot on top of the ~65 this
+ * app already emitted, and Out() SILENTLY DROPS anything past the cap -- a truncated diagnostic that
+ * looks complete is worse than one that admits it. */
+static Str255 gLines[220]; static short gN=0;
 
 static void LogOpen(void){ long dirID; FSSpec sp;
   if(FindFolder(kOnSystemDisk,kSystemFolderType,kDontCreateFolder,&gLogVol,&dirID)!=noErr) return;
@@ -98,7 +122,7 @@ static void LogOpen(void){ long dirID; FSSpec sp;
   if(FSpOpenDF(&sp,fsRdWrPerm,&gLogRef)!=noErr) gLogRef=0; }
 static void Out(Str255 s){
   if(gLogRef){ long len=s[0]; char cr='\r'; FSWrite(gLogRef,&len,&s[1]); len=1; FSWrite(gLogRef,&len,&cr); FlushVol(NULL,gLogVol); }
-  if(gN<120){ BlockMoveData(s,gLines[gN],(long)s[0]+1); gN++; } }
+  if(gN<220){ BlockMoveData(s,gLines[gN],(long)s[0]+1); gN++; } }
 static void Say(const char *s){ Str255 L; L[0]=0; PCat(L,s); Out(L); }
 /* label + one unsigned decimal */
 static void Say1(const char *s, unsigned long v){ Str255 L; L[0]=0; PCat(L,s); PCatDec(L,(long)v); Out(L); }
@@ -378,6 +402,100 @@ int main(void)
                 L[0]=0; PCat(L,"  ==> GUARD AMPLIFICATION: "); PCatDec(L,(long)(latched / shorts));
                 PCat(L,"x  (PIO chunks per real short -- large means the guard costs more"); Out(L);
                 Say("      than the fault; see feedback_guards_must_not_latch)");
+            }
+        }
+        Say("");
+    }
+
+    /* ★★★★★★★ c12 -- THE FAILURE SNAPSHOTS. Read this section FIRST on any run that produced a disk
+     * error; everything above is aggregate and this is the individual event. */
+    {
+        long fAddr = 0;
+        Say("");
+        Say("=== THE HARD FAILURES ('Si3F', v180+) -- WHY THE DISK ERROR HAPPENED ===");
+        if (Gestalt('Si3F', &fAddr) != noErr || fAddr == 0) {
+            Say("  'Si3F' ABSENT -- driver predates v180, or it never brought up this boot.");
+        } else if (!PlausibleRead((unsigned long)fAddr, (long)sizeof(SilFailBlockMirror))) {
+            Say("  'Si3F' present but the pointer is not plausible -- refusing to dereference.");
+        } else {
+            SilFailBlockMirror *F = (SilFailBlockMirror *)fAddr;
+            if (F->magic != SIL_FAILSNAP_MAGIC) {
+                Say("  !! MAGIC MISMATCH -- not the failure block. Refusing to decode.");
+            } else if (F->count == 0) {
+                Say("  ZERO HARD FAILURES THIS BOOT. If the copy also completed without a disk-error");
+                Say("  alert, that is the result we have been chasing -- record the workload exactly.");
+            } else {
+                UInt32 k, shown = (F->count < F->nslots) ? F->count : F->nslots;
+                Say1("  total hard failures this boot = ", F->count);
+                if (F->count > F->nslots)
+                    Say1("  ...only the FIRST this many were captured = ", F->nslots);
+                for (k = 0; k < shown; k++) {
+                    SilFailSnapMirror *s = &F->snap[k];
+                    Str255 L;
+                    Say("");
+                    Say1("  --- failure #", s->seq);
+                    L[0]=0; PCat(L,"    lba="); PCatDec(L,(long)s->lba);
+                    PCat(L,"  nblk="); PCatDec(L,(long)s->nblk);
+                    PCat(L,"  "); PCat(L, s->isWrite ? "WRITE" : "read");
+                    PCat(L,"  disk_rw returned "); PCatDec(L,(long)(SInt32)s->ok); Out(L);
+                    /* THE FIRST THING TO READ: which stage died. */
+                    Say1("    STAGE AT FAILURE = ", s->stage);
+                    if      (s->stage == 1) Say("      (1) entered disk_rw and died BEFORE the MMIO health check");
+                    else if (s->stage == 2) Say("      (2) passed the MMIO health check, died before DMA prepare");
+                    else if (s->stage == 3) Say("      (3) died inside/at sil_dma_prepare -- PRD build");
+                    else if (s->stage == 4) Say("      (4) died inside sil_ata_rw_dma -- THE TRANSFER ITSELF");
+                    else if (s->stage == 9) Say("      (9) marked complete yet reported failure -- CONTRADICTION, read carefully");
+                    else                    Say("      (unexpected stage -- compare against sil3512_disk.c gIoStage)");
+                    L[0]=0; PCat(L,"    execLevel="); PCatDec(L,(long)s->execLevel);
+                    PCat(L, (s->execLevel == 0) ? " (task)" : (s->execLevel == 1) ? " (HW INTERRUPT)" : " (deferred task)");
+                    PCat(L,"  onPio="); PCatDec(L,(long)s->pioThisReq);
+                    PCat(L,"  opChunks="); PCatDec(L,(long)s->opChunks); Out(L);
+                    L[0]=0; PCat(L,"    consecFail="); PCatDec(L,(long)s->consecFail);
+                    PCat(L,"  shortsRun="); PCatDec(L,(long)s->shortsRun);
+                    PCat(L,"   (run of shorts unbroken by a clean chunk)"); Out(L);
+                    L[0]=0; PCat(L,"    at this moment: shorts="); PCatDec(L,(long)s->shortsTotal);
+                    PCat(L," wedges="); PCatDec(L,(long)s->wedgesTotal);
+                    PCat(L," pioFallbacks="); PCatDec(L,(long)s->pioFallbacksTotal); Out(L);
+                    if (!s->hwValid) {
+                        Say("    HARDWARE STATE NOT CAPTURED -- bar5 unmapped or the op never passed the");
+                        Say("    MMIO health check. That is itself a finding: a dead PCI decode is the");
+                        Say("    prime suspect, and it is why the snapshot refuses to read registers.");
+                    } else {
+                        L[0]=0; PCat(L,"    SStatus=0x"); PCatHex(L,s->sstatus,8);
+                        PCat(L,"  DET="); PCatDec(L,(long)(s->sstatus & 0xF));
+                        PCat(L, ((s->sstatus & 0xF) == 3) ? " (present+ready: THE LINK WAS FINE)"
+                                                          : " (NOT ready -- the link dropped)"); Out(L);
+                        L[0]=0; PCat(L,"    SError =0x"); PCatHex(L,s->serror,8); Out(L);
+                        if (s->serror == 0) {
+                            Say("      SError CLEAR -- the SATA layer reported no error at all. Then the");
+                            Say("      fault is host-side (FIFO/PCI/engine), not the link or the drive.");
+                        } else {
+                            Say("      SError NONZERO -- the SATA layer DID report a fault. Decode the bits");
+                            Say("      against the datasheet; bit 16 = PHYRDY changed (link glitch).");
+                            if (s->serror & (1UL << 16))
+                                Say("      ⚠ bit 16 SET: PHYRDY CHANGED -- the link bounced under load.");
+                        }
+                        L[0]=0; PCat(L,"    BMDMA2 =0x"); PCatHex(L,s->bmdma2,8);
+                        if (s->bmdma2 & (1UL << 18)) PCat(L,"  COMPLETE");
+                        if (s->bmdma2 & (1UL << 16)) PCat(L,"  ACTIVE");
+                        if (s->bmdma2 & (1UL << 17)) PCat(L,"  PCI-ERROR");
+                        if (s->bmdma2 & (1UL <<  4)) PCat(L,"  SATA_IRQ");
+                        Out(L);      /* deliberately UNguarded -- the line always prints */
+                        if (s->bmdma2 & (1UL << 17)) {
+                            Say("      ⚠⚠ PCI BUS ERROR BIT SET. That is a bus-level fault, not a truncation,");
+                            Say("      and it would be the first hard evidence of one in this project.");
+                        }
+                        L[0]=0; PCat(L,"    BMDMA st=0x"); PCatHex(L,s->bmStatus,8);
+                        PCat(L,"   FIFO cfg=0x"); PCatHex(L,s->fifoCfg,8);
+                        PCat(L, (( s->fifoCfg & 0xFFFF) == 0x0202) ? " (the shipping 0x0202 -- in force)"
+                                                                   : " ⚠ NOT 0x0202"); Out(L);
+                    }
+                }
+                Say("");
+                Say("  ==> HOW TO READ THIS: stage 4 + SError clear + DET==3 means the link and the drive");
+                Say("      were healthy and our own engine/FIFO lost the transfer -- the same mechanism as");
+                Say("      an ordinary short, but one the retry could not rescue. Any other combination");
+                Say("      points somewhere we have never looked, which is the outcome worth having.");
             }
         }
         Say("");

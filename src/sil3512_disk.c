@@ -1375,10 +1375,124 @@ static UInt32 gRejReason = 0, gRejCount = 0, gRejLba = 0, gRejNblk = 0, gRejWasW
                          gHealth.rejWasWrite = gRejWasWrite; } while (0)
 #define REJOP(code) do { REJ(code); gRejLba = lba; gRejNblk = nblk; \
                          gHealth.rejLba = gRejLba; gHealth.rejNblk = gRejNblk; } while (0)
+
+/* ★★★★★★★ v180 -- THE FAILURE SNAPSHOT. WHY THIS IS THE BUILD THAT MATTERS.
+ *
+ * Every run for the last ~85 builds has ended the same way: one user-visible disk error during a
+ * Finder copy, DFA clean before and after, and rejCount=1 rejReason=10 in the census. That is the
+ * SUM of everything we know about it. 490 of 491 shorts in v179 recovered perfectly; ONE did not,
+ * and we have never once seen WHY -- because the only channel that could have told us is DWriteRaw,
+ * and gLogQuiet suppresses it on this path for a genuine safety reason (disk_io is reachable from the
+ * deferred path, so a File Manager call here is a File Manager call inside a File Manager call).
+ * ⇒ So the failure has been structurally unobservable. Not hard to find: UNOBSERVED.
+ *
+ * ⚠ AND THE TARGET CHANGED WITH IT. Read THROUGHPUT is a tuning problem and every knob is measured;
+ * rejCount is a CORRECTNESS problem, and by this project's own rule a known path back to the original
+ * symptom is not shippable ([[feedback_no_partial_fixes_that_reproduce_the_symptom]]). One hard error
+ * per copy is what makes this card feel broken, not the MB/s.
+ *
+ * HOW IT STAYS SAFE AT ANY EXECUTION LEVEL -- this is the whole design constraint:
+ *   - NO File Manager. Not gated, not quiet-checked: absent. Pure MMIO reads and memory stores, which
+ *     is exactly what preop_stash() has done safely on every single op since v83.
+ *   - NO allocation, NO spin-wait, NO COMRESET, NO config writes, NO live-QH reprogramming. Nothing on
+ *     the static audit's task-level-only list ([[reference_os9_no_filemgr_at_interrupt]]).
+ *   - The MMIO reads are GATED on bar5 being mapped AND the op having passed the MMIO health check
+ *     (gIoStage >= 2). A failure caused by a torn-down PCI decode is exactly the case where reading
+ *     registers would bus-error, and that case must degrade to "no hardware detail", never to a fault.
+ *   - It CHANGES NO BEHAVIOUR. No config value, no timing, no policy. Rule 10 is satisfied vacuously:
+ *     it explores nothing. The cost is ~8 MMIO reads on a path that runs 1-3 times per run.
+ *
+ * WHY A SEPARATE GESTALT BLOCK AND NOT MORE FIELDS ON SilHealth: the census app raw-casts a hand-kept
+ * mirror over gHealth and says so in capitals -- one inserted field and every value after it is
+ * silently wrong. A new selector cannot desynchronise an existing mirror. 'Si3F' = fail.
+ *
+ * WHY A RING OF 4 AND NOT ONE: rejCount is 1-3 per run. A single slot would be overwritten by a later
+ * failure and we would analyse the last one while believing it was the first; a ring keeps the FIRST
+ * failure of the run intact, which is the one that happened while the system was still healthy. */
+/* Moved up from below the block: fail_snap() reads gConsecFail, so it must be declared first. */
+static UInt32 gConsecFail = 0, gIoOps = 0, gIoBytes = 0;
+
+#define SIL_FAILSNAP_MAGIC 0x53693346UL   /* 'Si3F' */
+#define kSilFailSnaps      4
+typedef struct {
+    UInt32 seq;             /* 1-based failure number within this boot (0 = slot unused)        */
+    UInt32 lba, nblk;       /* the request the File Manager asked for                            */
+    UInt32 isWrite;
+    UInt32 ok;              /* disk_rw's return: 0 = failed, <0 = unreachable                    */
+    UInt32 stage;           /* ★ gIoStage AT FAILURE -- 1 entered, 2 past MMIO check, 3 pre-DMA-prep,
+                             *   4 pre-ata-rw-dma, 9 completed. THE FIRST THING TO READ.          */
+    UInt32 execLevel;       /* gSilIntLevel: 0 task, 1 hw-interrupt, 2 deferred task              */
+    UInt32 pioThisReq;      /* was this request already on the PIO fallback when it died          */
+    UInt32 opChunks;        /* chunks this op needed (>1 = a chunk train)                         */
+    UInt32 consecFail;      /* how many consecutive failures at this point (breaker proximity)    */
+    UInt32 shortsRun;       /* gDmaShortsRun: the CURRENT unbroken run of shorts                  */
+    /* history totals AT the failure, so the failure can be placed against the run's ambient rate */
+    UInt32 shortsTotal, wedgesTotal, pioFallbacksTotal;
+    /* hardware, read at the moment of failure. hwValid = 0 means the gate refused the reads. */
+    UInt32 hwValid;
+    UInt32 sstatus, serror, scontrol;
+    UInt32 bmStatus;        /* BMDMA cmd/status for this port                                     */
+    UInt32 bmdma2;          /* the v177 register: COMPLETE / ACTIVE / ERROR / SATA_IRQ            */
+    UInt32 fifoCfg;         /* proves the shipping FIFO threshold was still in force              */
+} SilFailSnap;
+/* ⚠ ONE STRUCT, NOT THREE STATICS. The first cut of this declared the magic, the count and the array
+ * as three separate statics and published the magic's address -- and C guarantees NOTHING about the
+ * relative layout of separate statics, so the reader's offsets to count and to the array would have
+ * been a coin flip that happened to work on one compiler. That is the same defect class as the census
+ * mirror this block exists to avoid. A struct makes the layout the language's problem. */
+typedef struct {
+    UInt32 magic;                    /* 'Si3F' -- validate before trusting a raw cast    */
+    UInt32 count;                    /* total hard failures this boot (may exceed the ring) */
+    UInt32 nslots;                   /* how many slots the ring actually has              */
+    SilFailSnap snap[kSilFailSnaps];
+} SilFailBlock;
+static SilFailBlock gFailBlk;
+
+/* Called from disk_io the instant a transfer reports failure, BEFORE the rejection reason is decided,
+ * so it captures every hard failure (breaker, link-down and plain transfer-failed alike) rather than
+ * only the one branch I happened to instrument. */
+static void fail_snap(UInt32 lba, UInt32 nblk, int isWrite, int ok, int port)
+{
+    SilFailSnap *f;
+    gFailBlk.magic  = SIL_FAILSNAP_MAGIC;   /* idempotent; survives even if kInitialize changes */
+    gFailBlk.nslots = kSilFailSnaps;
+    gFailBlk.count++;
+    /* Keep the FIRST kSilFailSnaps failures. Later ones only bump the count -- losing failure #5 is
+     * cheap; losing failure #1 to an overwrite is how a run gets misread. */
+    if (gFailBlk.count > kSilFailSnaps) return;
+    f = &gFailBlk.snap[gFailBlk.count - 1];
+    f->seq        = gFailBlk.count;
+    f->lba        = lba;
+    f->nblk       = nblk;
+    f->isWrite    = (UInt32)(isWrite ? 1 : 0);
+    f->ok         = (UInt32)ok;
+    f->stage      = (UInt32)gIoStage;
+    f->execLevel  = gSilIntLevel;
+    f->pioThisReq = (UInt32)gPioThisReq;
+    f->opChunks   = gOpChunks;
+    f->consecFail = gConsecFail;
+    f->shortsRun  = gDmaShortsRun;
+    f->shortsTotal        = gHealth.dmaShorts;
+    f->wedgesTotal        = gHealth.wedgeResets;
+    f->pioFallbacksTotal  = gHealth.pioFallbacks;
+    /* ⚠ THE GATE. If the op never passed the MMIO health check, or bar5 was never mapped, the very
+     * failure we are recording may BE a dead PCI decode -- and then these reads fault. Degrade to
+     * hwValid=0 rather than turning a diagnostic into a crash. */
+    if (gSil.bar5 != 0 && gIoStage >= 2 && port >= 0 && port < SIL3512_N_PORTS) {
+        f->sstatus  = sil_scr_read(&gSil, port, SIL_SCR_STATUS);
+        f->serror   = sil_scr_read(&gSil, port, SIL_SCR_ERROR);
+        f->scontrol = sil_scr_read(&gSil, port, SIL_SCR_CONTROL);
+        f->bmStatus = sil_r32(gSil.bar5, kSilPort[port].bmdma);
+        f->bmdma2   = sil_r32(gSil.bar5, kSilPort[port].bmdma2);
+        f->fifoCfg  = sil_r32(gSil.bar5, kSilPort[port].fifo_cfg);
+        f->hwValid  = 1;
+    } else {
+        f->hwValid  = 0;
+    }
+}
 /* v115: set by DoDriverIO before each dispatch so the deferred path knows what to complete. */
 void         *gSilCurCmdID = 0;
 unsigned long gSilCurKind  = 0;
-static UInt32 gConsecFail = 0, gIoOps = 0, gIoBytes = 0;
 /* ★★★★★ v98 -- MAKE THE MOUNT OBSERVABLE. Three consecutive runs "hung" at PBMountVol and produced
  * NOT ONE LINE of evidence about it, because disk_io's per-op logging goes through DWrite, which is
  * compiled out below SIL_LOG_LEVEL 2. So I theorised three times about a black box, and each theory
@@ -4109,6 +4223,13 @@ OSStatus sil_disk_scan_and_add(short refNum)
       gCensusBlk[10] = gSil.shortRemSum;
       if (NewGestaltValue('Si3W', (long)&gCensusBlk[0]) != noErr)
           (void)SetGestaltValue('Si3W', (long)&gCensusBlk[0]); }
+    /* ★ v180: 'Si3F' -- the failure snapshots. Published next to 'Si3W' rather than folded into the
+     * health block, so the census's hand-kept SilHealth mirror cannot desynchronise (its own comment
+     * warns in capitals that one inserted field silently corrupts every value after it). The magic
+     * word sits immediately before the array so a reader can validate before trusting a raw cast. */
+    { gFailBlk.magic = SIL_FAILSNAP_MAGIC; gFailBlk.nslots = kSilFailSnaps;
+      if (NewGestaltValue('Si3F', (long)&gFailBlk) != noErr)
+          (void)SetGestaltValue('Si3F', (long)&gFailBlk); }
     D1Global("global block BASELINE (healthy, scan end):");
     { Str255 L; UInt32 off;   /* v77: SATA block baseline (SControl..SIEN..sfis) */
       for (off = 0x100; off < 0x160; off += 0x10) {
@@ -4452,6 +4573,9 @@ static OSStatus disk_io(void *pbv, int isWrite)
      * sustained failure, and both of those reset on success. Nothing needs a global latch. */
     if (ok > 0) { gConsecFail = 0; gIoOps++; gIoBytes += nblk; }
     else {
+        /* ★ v180: snapshot BEFORE the rejection reason is chosen, so every hard failure is captured --
+         * breaker, link-down and plain transfer-failed alike -- rather than only the branch I picked. */
+        fail_snap(lba, nblk, isWrite, ok, (d != 0) ? (int)d->port : -1);
         gIoOps++;
         if (++gConsecFail == kSilMaxConsecFail) {
             Str255 M; M[0]=0;

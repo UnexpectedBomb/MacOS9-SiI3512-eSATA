@@ -1,0 +1,1 @@
+/Users/chrissell/Retro68-build/toolchain/bin/powerpc-apple-macos-gcc CMakeFiles/SiI3512Census.dir/sil_census_app.c.obj -o SiI3512Census.xcoff  -lInterfaceLib

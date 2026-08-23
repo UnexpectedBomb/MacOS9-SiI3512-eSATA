@@ -1,0 +1,5 @@
+/Users/chrissell/Developer/claude-os9/esata-sil3512/census/build-c12/CMakeFiles/SiI3512Census.dir
+/Users/chrissell/Developer/claude-os9/esata-sil3512/census/build-c12/CMakeFiles/SiI3512Census_APPL.dir
+/Users/chrissell/Developer/claude-os9/esata-sil3512/census/build-c12/CMakeFiles/SiI3512Census_disk.dir
+/Users/chrissell/Developer/claude-os9/esata-sil3512/census/build-c12/CMakeFiles/edit_cache.dir
+/Users/chrissell/Developer/claude-os9/esata-sil3512/census/build-c12/CMakeFiles/rebuild_cache.dir
