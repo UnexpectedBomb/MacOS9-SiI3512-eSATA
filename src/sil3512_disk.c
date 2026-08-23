@@ -1434,6 +1434,11 @@ typedef struct {
     UInt32 bmStatus;        /* BMDMA cmd/status for this port                                     */
     UInt32 bmdma2;          /* the v177 register: COMPLETE / ACTIVE / ERROR / SATA_IRQ            */
     UInt32 fifoCfg;         /* proves the shipping FIFO threshold was still in force              */
+    /* ★ v181: the discriminator this build exists to read. failWhere 1 = an ENTRY POLL refused before
+     * any command was issued (the v137/v181 defect); 2 = DRQ wait; 3 = completion wait; 4 = a real
+     * ERR/DF from the device. failStatus is the ATA status byte -- 0x51 is the canonical
+     * "last command aborted" that v180 could not see. */
+    UInt32 failWhere, failStatus;
 } SilFailSnap;
 /* ⚠ ONE STRUCT, NOT THREE STATICS. The first cut of this declared the magic, the count and the array
  * as three separate statics and published the magic's address -- and C guarantees NOTHING about the
@@ -1475,6 +1480,11 @@ static void fail_snap(UInt32 lba, UInt32 nblk, int isWrite, int ok, int port)
     f->shortsTotal        = gHealth.dmaShorts;
     f->wedgesTotal        = gHealth.wedgeResets;
     f->pioFallbacksTotal  = gHealth.pioFallbacks;
+    /* v181: pure memory reads of globals the ATA engine set on its way out. No MMIO here -- the
+     * taskfile read already happened inside ATA_FAIL, at a point where tf_wait had just read it. */
+    { extern UInt32 gLastFailWhere, gLastFailStatus;
+      f->failWhere  = gLastFailWhere;
+      f->failStatus = gLastFailStatus; }
     /* ⚠ THE GATE. If the op never passed the MMIO health check, or bar5 was never mapped, the very
      * failure we are recording may BE a dead PCI decode -- and then these reads fault. Degrade to
      * hwValid=0 rather than turning a diagnostic into a crash. */

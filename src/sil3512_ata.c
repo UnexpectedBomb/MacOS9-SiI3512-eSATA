@@ -248,6 +248,26 @@ static int wait_entry_ready(sil_softc *sc, int port, UInt32 ms)
  * device actually came back as instead of anyone inferring it. 0xFFFF = never recovered this session. */
 UInt32 gLastRecovStatus = 0xFFFFUL;
 
+/* ★★★★★ v181 -- THE REGISTER v180 WAS MISSING, AND THE FIX'S OWN VERDICT.
+ * v180 captured SStatus, SError, BMDMA and BMDMA2 at each failure -- all of which read HEALTHY -- but
+ * NOT the ATA status byte, which is the one register that says whether the drive was sitting at 0x51
+ * ("last command aborted", ERR latched). So the diagnosis had to be argued from source rather than
+ * read off the run. That gap closes here.
+ * gLastFailWhere is the discriminator for whether the v181 fix worked:
+ *   1 = an ENTRY POLL refused before any command was issued  <- the v137/v181 defect. If failures
+ *       STILL report 1 after this build, the fix did not take and the entry poll is not the whole story.
+ *   2 = the DRQ wait timed out (command issued, data phase never opened)
+ *   3 = the completion wait after the data phase
+ *   4 = the explicit ERR|DF check at the end of a PIO op -- a REAL device error, correctly caught
+ * ⇒ EXPECTED AFTER v181: the cascade failures vanish entirely, and any surviving failure reports 2, 3
+ * or 4 rather than 1. A surviving failure with where==1 would refute this build's whole premise, which
+ * is exactly the property a good discriminator has.
+ * Pure memory stores plus one taskfile read that tf_wait had just performed anyway -- no new hazard. */
+UInt32 gLastFailWhere  = 0;
+UInt32 gLastFailStatus = 0;
+#define ATA_FAIL(where) do { gLastFailWhere = (UInt32)(where); \
+                             gLastFailStatus = (UInt32)tf_r8(sc, port, SIL_TF_STATUS); } while (0)
+
 /* Spin until DRQ sets with BSY clear (data ready), or timeout. */
 static int wait_drq(sil_softc *sc, int port, UInt32 ms)
 {
@@ -699,7 +719,7 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
     if (st & SIL_BMDMA_ERR) return 0;
     if (gDmaVerbose) sil_dbg("phase7-engine stopped, bmdma-st", (unsigned long)st);
     TF_SITE(4);                                   /* v84: post-completion status read */
-    if (tf_r8(sc, port, SIL_TF_STATUS) & (SIL_ATA_ERR | SIL_ATA_DF)) return 0;
+    if (tf_r8(sc, port, SIL_TF_STATUS) & (SIL_ATA_ERR | SIL_ATA_DF)) { ATA_FAIL(4); return 0; }
     if (gDmaVerbose) sil_dbg("phase8-COMPLETE", 0);
     TF_SITE(0);                                   /* clean exit */
     return 1;
@@ -720,7 +740,30 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
 int sil_ata_read_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, UInt8 *buf)
 {
     UInt16 sec;
-    if (!wait_not_busy(sc, port, TF_WAIT_MS)) return 0;
+    /* ★★★★★★★ v181 -- wait_entry_ready, NOT wait_not_busy. THE v137 FIX WAS NEVER APPLIED HERE.
+     * v137 diagnosed this exact defect and built wait_entry_ready for it, then wired it into ONE site:
+     * the DMA path's entry poll (line ~349). The two PIO entry polls were left on wait_not_busy, which
+     * is tf_wait(BSY,0) -- and tf_wait returns 0 THE INSTANT ERR IS SET. The comment at line ~372 in
+     * this very file says so out loud: "PIO's wait_not_busy uses the SAME tf_wait with the SAME ERR
+     * early-out". The knowledge was here; the fix just stopped one site short.
+     * WHY IT IS WRONG, restated from v137 because it is the whole argument: ATA ERR is status ABOUT THE
+     * LAST COMMAND, and the spec clears it when the host writes the Command register. A drive sitting at
+     * 0x51 (BSY=0, DRDY=1, ERR=1 -- the canonical "last command aborted") is perfectly able to accept a
+     * new command; ISSUING ONE IS WHAT CLEARS ERR. Refusing to issue it is refusing the very act that
+     * would recover the drive.
+     * ⇒ THE v180 CASCADE IS THIS, AND EVERY OBSERVATION FITS: one genuine failure leaves ERR latched,
+     * then each following op is refused in MICROSECONDS by its own entry poll before any command is
+     * issued -- which is exactly why the v180 snapshots showed dmaShorts/wedgeResets FROZEN at 683
+     * across all four failures, SError CLEAR, DET==3 and BMDMA status 0x00. Nothing was wrong with the
+     * hardware because nothing was ever sent to it. v134 measured the same shape: "One real failure,
+     * eleven phantoms."
+     * ⇒ AND IT ANSWERS WHY v126 WAS CLEAN: the seed is a genuine failure, genuine failures track
+     * COMRESETs, and v126's DMA request gate meant almost no DMA, almost no shorts, almost no resets.
+     * Old latent defect, new exposure -- 686 resets in one copy where v126 had ~none.
+     * ⚠ THE COMPLETION WAIT AFTER THE DATA PHASE IS DELIBERATELY LEFT ON wait_not_busy. For a
+     * completion wait, bailing on ERR is CORRECT -- that ERR is about the command we just issued. Only
+     * ENTRY polls must tolerate it. Changing both would discard real errors. */
+    if (!wait_entry_ready(sc, port, TF_WAIT_MS)) { ATA_FAIL(1); return 0; }
     if (sc->port[port].lba48) {
         tf_w8(sc, port, SIL_TF_NSECT, (UInt8)(count >> 8));
         tf_w8(sc, port, SIL_TF_LBAL,  (UInt8)(lba >> 24));
@@ -737,7 +780,7 @@ int sil_ata_read_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, UInt8 *b
           (UInt8)(sc->port[port].lba48 ? 0x24 /* READ SECTORS EXT */ : 0x20 /* READ SECTORS */));
     for (sec = 0; sec < count; sec++) {
         int w;
-        if (!wait_drq(sc, port, TF_WAIT_MS)) return 0;
+        if (!wait_drq(sc, port, TF_WAIT_MS)) { ATA_FAIL(2); return 0; }
         for (w = 0; w < 256; w++) {
             UInt16 d = sc->ioTF[port]
                      ? sil_r16((volatile void *)sc->ioTF[port], SIL_TF_DATA)
@@ -762,7 +805,7 @@ int sil_ata_read_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, UInt8 *b
     }
     /* v95: and CHECK THE DEVICE at the end -- a PIO read that ends in ERR/DF returned garbage no
      * matter how many DRQ blocks it counted. No DMA is armed here, so the taskfile is safe. */
-    if (tf_r8(sc, port, SIL_TF_STATUS) & (SIL_ATA_ERR | SIL_ATA_DF)) return 0;
+    if (tf_r8(sc, port, SIL_TF_STATUS) & (SIL_ATA_ERR | SIL_ATA_DF)) { ATA_FAIL(4); return 0; }
     return 1;
 }
 
@@ -780,7 +823,10 @@ int sil_ata_read_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, UInt8 *b
 int sil_ata_write_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, const UInt8 *buf)
 {
     UInt16 sec;
-    if (!wait_not_busy(sc, port, TF_WAIT_MS)) return 0;
+    /* ★ v181: the same one-site-short v137 fix as in sil_ata_read_pio above -- see the full argument
+     * there. THIS is the site the v180 snapshots caught: failures #2, #3 and #4 were all nblk=1 WRITES
+     * refused here, consecutively, with the hardware reading perfectly healthy at every one. */
+    if (!wait_entry_ready(sc, port, TF_WAIT_MS)) { ATA_FAIL(1); return 0; }
     if (sc->port[port].lba48) {
         tf_w8(sc, port, SIL_TF_NSECT, (UInt8)(count >> 8));
         tf_w8(sc, port, SIL_TF_LBAL,  (UInt8)(lba >> 24));
@@ -797,7 +843,7 @@ int sil_ata_write_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, const U
           (UInt8)(sc->port[port].lba48 ? 0x34 /* WRITE SECTORS EXT */ : 0x30 /* WRITE SECTORS */));
     for (sec = 0; sec < count; sec++) {
         int w;
-        if (!wait_drq(sc, port, TF_WAIT_MS)) return 0;
+        if (!wait_drq(sc, port, TF_WAIT_MS)) { ATA_FAIL(2); return 0; }
         for (w = 0; w < 256; w++) {
             /* Mirror of the read path's byte order: the low-numbered sector byte is bits 7:0 of the
              * word, and sil_w16 (sthbrx) byte-reverses on the way out. Getting this backwards is the
@@ -809,7 +855,7 @@ int sil_ata_write_pio(sil_softc *sc, int port, UInt32 lba, UInt16 count, const U
             else                sil_w16(sc->bar5, kSilPort[port].tf + SIL_TF_DATA, d);
         }
     }
-    if (!wait_not_busy(sc, port, TF_WAIT_MS)) return 0;
-    if (tf_r8(sc, port, SIL_TF_STATUS) & (SIL_ATA_ERR | SIL_ATA_DF)) return 0;
+    if (!wait_not_busy(sc, port, TF_WAIT_MS)) { ATA_FAIL(3); return 0; }
+    if (tf_r8(sc, port, SIL_TF_STATUS) & (SIL_ATA_ERR | SIL_ATA_DF)) { ATA_FAIL(4); return 0; }
     return 1;
 }

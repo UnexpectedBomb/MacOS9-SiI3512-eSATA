@@ -44,7 +44,7 @@
 #include <Devices.h>
 
 #define kFontIDMonaco 4
-#define SIL_CENSUS_VER "c12"
+#define SIL_CENSUS_VER "c13"
 
 /* ★ MIRROR OF THE DRIVER'S HEALTH BLOCK -- sil3512_disk.c, the SilHealth typedef.
  * ⚠ KEEP IN SYNC, FIELD FOR FIELD. This is a raw cast over driver memory: one inserted field and
@@ -78,7 +78,7 @@ typedef struct {
  * census produced by c6, which reads only 11 of the 19 published counters -- so the chunk-size table
  * the whole build existed to collect was silently absent, the data died with the reboot, and the run
  * was wasted. An old reader against a new driver must SAY it is under-reporting, not omit quietly. */
-#define kCensusKnowsDriver 180UL
+#define kCensusKnowsDriver 181UL
 
 /* ★★★★★★★ c12 -- MIRROR OF THE v180 FAILURE BLOCK ('Si3F'). THE POINT OF THIS WHOLE BUILD.
  * For ~85 builds every run ended with one user-visible disk error and the sum total of our knowledge
@@ -95,6 +95,7 @@ typedef struct {
     UInt32 stage, execLevel, pioThisReq, opChunks, consecFail, shortsRun;
     UInt32 shortsTotal, wedgesTotal, pioFallbacksTotal;
     UInt32 hwValid, sstatus, serror, scontrol, bmStatus, bmdma2, fifoCfg;
+    UInt32 failWhere, failStatus;   /* v181: WHICH wait refused, and the ATA status byte */
 } SilFailSnapMirror;
 typedef struct {
     UInt32 magic, count, nslots;
@@ -456,6 +457,26 @@ int main(void)
                     L[0]=0; PCat(L,"    at this moment: shorts="); PCatDec(L,(long)s->shortsTotal);
                     PCat(L," wedges="); PCatDec(L,(long)s->wedgesTotal);
                     PCat(L," pioFallbacks="); PCatDec(L,(long)s->pioFallbacksTotal); Out(L);
+                    /* ★★★ v181/c13 -- THE DISCRIMINATOR. Printed OUTSIDE the hwValid gate because these
+                     * two are plain memory, not MMIO, so they survive even a dead PCI decode. */
+                    { Str255 L2; L2[0]=0; PCat(L2,"    FAIL SITE = "); PCatDec(L2,(long)s->failWhere);
+                      PCat(L2,"   ATA status = 0x"); PCatHex(L2,s->failStatus,2); Out(L2); }
+                    if      (s->failWhere == 1) {
+                        Say("      (1) AN ENTRY POLL REFUSED IT -- no command was ever issued.");
+                        Say("      ⚠⚠ IF THIS APPEARS ON A v181+ BUILD THE FIX DID NOT TAKE. v181's whole");
+                        Say("      premise is that entry polls must tolerate a stale ERR; seeing 1 here");
+                        Say("      REFUTES this build. Check that both PIO entry polls use");
+                        Say("      wait_entry_ready and not wait_not_busy.");
+                    }
+                    else if (s->failWhere == 2) Say("      (2) the DRQ wait timed out -- command issued, data phase never opened");
+                    else if (s->failWhere == 3) Say("      (3) the completion wait after the data phase");
+                    else if (s->failWhere == 4) Say("      (4) an explicit ERR/DF from the device -- a REAL device error, correctly caught");
+                    else                        Say("      (0/unset -- the failure did not come from an instrumented PIO exit)");
+                    if (s->failStatus == 0x51UL) {
+                        Say("      ATA 0x51 = BSY clear, DRDY set, ERR set: the canonical 'LAST COMMAND");
+                        Say("      ABORTED'. The drive was READY to accept a new command -- issuing one");
+                        Say("      is what clears ERR. This is the v137/v181 signature exactly.");
+                    }
                     if (!s->hwValid) {
                         Say("    HARDWARE STATE NOT CAPTURED -- bar5 unmapped or the op never passed the");
                         Say("    MMIO health check. That is itself a finding: a dead PCI decode is the");
