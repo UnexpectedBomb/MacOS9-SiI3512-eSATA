@@ -44,7 +44,7 @@
 #include <Devices.h>
 
 #define kFontIDMonaco 4
-#define SIL_CENSUS_VER "c13"
+#define SIL_CENSUS_VER "c14"
 
 /* ★ MIRROR OF THE DRIVER'S HEALTH BLOCK -- sil3512_disk.c, the SilHealth typedef.
  * ⚠ KEEP IN SYNC, FIELD FOR FIELD. This is a raw cast over driver memory: one inserted field and
@@ -78,7 +78,7 @@ typedef struct {
  * census produced by c6, which reads only 11 of the 19 published counters -- so the chunk-size table
  * the whole build existed to collect was silently absent, the data died with the reboot, and the run
  * was wasted. An old reader against a new driver must SAY it is under-reporting, not omit quietly. */
-#define kCensusKnowsDriver 182UL
+#define kCensusKnowsDriver 183UL
 
 /* ★★★★★★★ c12 -- MIRROR OF THE v180 FAILURE BLOCK ('Si3F'). THE POINT OF THIS WHOLE BUILD.
  * For ~85 builds every run ended with one user-visible disk error and the sum total of our knowledge
@@ -408,6 +408,44 @@ int main(void)
         Say("");
     }
 
+    /* ★★★★★★★ c14 -- FIFO OCCUPANCY AT THE MOMENT OF A SHORT (v183+). THE MEASUREMENT THAT DECIDES
+     * WHERE THE MISSING BYTES GO. Read this BEFORE the failure section on any run with shorts.
+     * Context that makes the numbers mean something: the datasheet says register 0x40 bits[24:16] is a
+     * live FIFO byte count where 0x100 = a FULL FIFO at 256 BYTES. Two hundred fifty-six. We push
+     * 12,288-byte chunks through it, which is ~1.7 us of bus-grant tolerance at SATA-150. */
+    if (haveW) {
+        UInt32 fS=W[33], fSum=W[34], fMax=W[35], fMin=W[36], fFull=W[37], fEmpty=W[38];
+        Say("");
+        Say("=== FIFO OCCUPANCY AT THE SHORT (v183+; FIFO IS 256 BYTES TOTAL) ===");
+        if (fS == 0) {
+            Say("  no samples -- either no shorts occurred, or the driver predates v183.");
+        } else {
+            Say1("  shorts sampled              = ", fS);
+            Say1("  mean FIFO bytes at short    = ", fSum / fS);
+            Say1("  max                         = ", fMax);
+            Say1("  min                         = ", fMin);
+            Say1("  at/near FULL (>=224 bytes)  = ", fFull);
+            Say1("  EMPTY (0 bytes)             = ", fEmpty);
+            { Str255 L2; L2[0]=0; PCat(L2,"  ==> "); PCatDec(L2,(long)((fFull * 100UL) / fS));
+              PCat(L2,"% at/near full, "); PCatDec(L2,(long)((fEmpty * 100UL) / fS));
+              PCat(L2,"% empty"); Out(L2); }
+            if (fFull * 2UL > fS) {
+                Say("  ==> MOSTLY FULL. The card was HOLDING data it could not drain to memory: this is");
+                Say("      PCI-side starvation and the 256-byte FIFO is the ceiling. The fix direction is");
+                Say("      winning the bus sooner/more often (Wr Req Ctrl, arbitration), NOT the SATA side.");
+            } else if (fEmpty * 2UL > fS) {
+                Say("  ==> MOSTLY EMPTY. The card had nothing left to give, so the bytes never arrived from");
+                Say("      the DRIVE. That is a SATA-side fault and every PCI-side knob we have tuned for");
+                Say("      90 builds is aimed at the wrong half of the problem.");
+            } else {
+                Say("  ==> MIXED. Neither pure starvation nor pure SATA loss; compare the mean against 256");
+                Say("      and treat the two populations separately before tuning anything.");
+            }
+            Say("  (Either way: 256 bytes of buffer for a 12,288-byte chunk is the standing constraint.)");
+        }
+        Say("");
+    }
+
     /* ★★★★★★★ c12 -- THE FAILURE SNAPSHOTS. Read this section FIRST on any run that produced a disk
      * error; everything above is aggregate and this is the individual event. */
     {
@@ -508,8 +546,13 @@ int main(void)
                         }
                         L[0]=0; PCat(L,"    BMDMA st=0x"); PCatHex(L,s->bmStatus,8);
                         PCat(L,"   FIFO cfg=0x"); PCatHex(L,s->fifoCfg,8);
-                        PCat(L, (( s->fifoCfg & 0xFFFF) == 0x0202) ? " (the shipping 0x0202 -- in force)"
-                                                                   : " ⚠ NOT 0x0202"); Out(L);
+                        PCat(L, ((( s->fifoCfg >> 8) & 7UL) == 2UL) ? " (WrReqCtrl=2, shipping)"
+                                                                    : " ⚠ WrReqCtrl NOT 2"); Out(L);
+                        /* c14: bits[24:16] of that SAME dword are the live FIFO byte count --
+                         * already captured since v180, never decoded until now. */
+                        { Str255 L3; L3[0]=0; PCat(L3,"    FIFO bytes held at failure = ");
+                          PCatDec(L3,(long)((s->fifoCfg >> 16) & 0x1FFUL));
+                          PCat(L3," of 256"); Out(L3); }
                     }
                 }
                 Say("");

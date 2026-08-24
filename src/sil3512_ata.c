@@ -674,6 +674,22 @@ int sil_ata_rw_dma(sil_softc *sc, int port, UInt32 lba, UInt16 count,
              * If most shorts are remain==0, the completion test is wrong, not the transfer: the fix
              * is to complete on IRQ + bytes-left==0 regardless of ACTIVE, and the whole 7% short tax
              * disappears. If most are remain>0, truncation is real and this closes the question. */
+            /* ★★★★★★★ v183 -- SAMPLE THE FIFO *BEFORE* ANYTHING ELSE TOUCHES IT.
+             * 0x40 bits[24:16] = live FIFO byte count (0x000 empty, 0x100 = full at 256 bytes). This
+             * MUST be read here, ahead of the engine stop above and the COMRESET below, because both of
+             * those change FIFO state -- sampling after them would measure our own cleanup instead of
+             * the fault. One MMIO read (~1.05 us) per short; at 2,378 shorts that is ~2.5 ms total.
+             * ⚠ SAFE REGISTER: 0x40 is in the low block that preop_stash() has read unconditionally on
+             * every op since v83, and the v93 note confirms BMDMA+SCR territory stays alive while ACTIVE
+             * is stuck. The taskfile does NOT, and is deliberately not touched here. */
+            { UInt32 fifoNow = (sil_r32(sc->bar5, kSilPort[port].fifo_cfg) >> 16) & 0x1FFUL;
+              if (sc->fifoSamples == 0UL) sc->fifoMin = fifoNow;
+              else if (fifoNow < sc->fifoMin) sc->fifoMin = fifoNow;
+              if (fifoNow > sc->fifoMax) sc->fifoMax = fifoNow;
+              sc->fifoSamples++;
+              sc->fifoSum += fifoNow;
+              if (fifoNow >= 224UL) sc->fifoFull++;    /* >= 7/8 of 256: effectively no headroom left */
+              if (fifoNow == 0UL)   sc->fifoEmpty++; }
             { int isShort = (st & SIL_BMDMA_IRQ) ? 1 : 0;
               UInt32 remNow = sil_r32(sc->bar5, bm + 0x24UL) & 0x7FFFFFFFUL;
               if (isShort) {

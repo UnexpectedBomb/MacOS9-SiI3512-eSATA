@@ -82,6 +82,20 @@ typedef struct {
      * the mean is small, waiting is strictly cheaper than the ~46 ms abort we have been paying. */
     UInt32           drainWaited, drainResumed, drainGaveUp;
     UInt32           drainResumeSumMs, drainResumeMaxMs, drainGaveUpSumMs;
+    /* ★★★★★★★ v183 -- FIFO OCCUPANCY SAMPLED AT THE MOMENT OF A SHORT. THE MEASUREMENT THAT ENDS THE
+     * ARGUMENT. v167, v177, v178 and v179 all reasoned about where the missing ~4,957 bytes were, from
+     * inference over correlated bits, and one of those inferences (v177 -> v178's patience) cost a
+     * whole build and was flat wrong. Register 0x40 bits[24:16] is a LIVE FIFO BYTE COUNT -- "0x000
+     * indicates empty, 0x100 indicates a full FIFO with 256 bytes" -- and in 182 builds nobody read it.
+     * ⚠ AND THE HEADLINE FROM THE DATASHEET: THE FIFO IS ONLY 256 BYTES. We push 12,288-byte chunks
+     * through it. At SATA-150 that is ~1.7 us of bus-grant latency the card can absorb before it loses
+     * data, which is nothing against a second bus master and 1.05 us MMIO. That is very likely the whole
+     * truncation story, and this counter set is how we confirm or kill it.
+     * READING THE RESULT: FULL at the short => the card held data it could not drain, i.e. a PCI-side
+     * starvation and the 256-byte ceiling is the cause. EMPTY => the bytes never arrived from the drive
+     * and the fault is SATA-side, not PCI-side. Those two demand opposite fixes, which is exactly why
+     * guessing has been expensive. */
+    UInt32           fifoSamples, fifoSum, fifoMax, fifoMin, fifoFull, fifoEmpty;
 } sil_softc;
 
 /* single controller instance (one card); generalise to a list if needed later */
@@ -129,14 +143,14 @@ int      sil_dce_plant(void *tvector, sil_dce_result *out);
 #define kSilOpenGestalt   'Si3O'
 /* v74: ONE version string for the driver (banner). The v73 run's driver log still said "v71" --
  * the same drift disease the app had. steps 8 (no plausible refNum) added to the beacon. */
-#define SIL_DRIVER_VER    "v182persist"
+#define SIL_DRIVER_VER    "v183fifo"
 /* ★★★ v110 -- A NUMERIC VERSION THAT THE HEALTH BLOCK ACTUALLY REPORTS. gHealth.ver was hard-coded to
  * the literal 104 in v104 and never bumped, so a v109 driver still reported 104 -- and when a MacsBug
  * dump of the health block arrived, I COULD NOT TELL WHICH BUILD HAD PRODUCED IT. The struct had grown
  * a csCode tail in v109, so the same bytes were consistent with two different layouts and the run's
  * central question stayed unanswered. ⚠ BUMP BOTH OF THESE TOGETHER. An instrument that cannot
  * identify its own build is only as trustworthy as my memory of what the user installed. */
-#define SIL_DRIVER_VERNUM 182
+#define SIL_DRIVER_VERNUM 183
 typedef struct { UInt32 cfgReg, space, phys, logical; } SilBarInfo;   /* v79 */
 long     sil_bar_table(void *nodeArg, SilBarInfo *out, long maxOut);  /* v79: all BARs' pairings */
 OSStatus sil_bringup(void *regEntryID);       /* enable+map+PRD (no reset); RegEntryIDPtr */
