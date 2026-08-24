@@ -1,4 +1,4 @@
-# Open Firmware and the Sunrich FCode — ANSWERED 2026-08-22
+# Open Firmware and the Sunrich FCode, ANSWERED 2026-08-22
 
 ## ★★★ THE RESULT: Open Firmware reads the eSATA disk using the card's own FCode
 
@@ -26,7 +26,7 @@ card, unmodified, today:** `open` → `read-blocks` → deblocker → disk-label
 boot."** No FCode authoring. No flash write. None of the ~220 KB free budget needed.
 
 **The only missing piece: the eSATA volume has no System Folder.** Nothing on it is blessed, so there
-is nothing to boot — see "What is left" below.
+is nothing to boot, see "What is left" below.
 
 ## The verified sequence
 
@@ -45,7 +45,7 @@ dir /pci@f2000000/SunrichSATA3512@15/sd:3,\
 ### Why the control comes first
 
 `dir` on the known-good **internal** disk lists `OS9 LAB` (including `*System Folder`). That proves
-`dir` exists on this ROM, that the syntax is right, and that a listing is what success looks like —
+`dir` exists on this ROM, that the syntax is right, and that a listing is what success looks like,
 so the card's result is real information rather than a possible syntax artifact.
 
 **This control is the only reason the card's `:3` listing could be trusted the moment it appeared.**
@@ -57,11 +57,11 @@ Four separate mistakes were made getting here (below); the control is what made 
 |---|---|
 | Controller node | `/pci@f2000000/SunrichSATA3512@15` (SLOT-5) |
 | Disk child node | `/sd` |
-| `sd` `device_type` | **`block`** — OF's own definition of a bootable device |
+| `sd` `device_type` | **`block`**, OF's own definition of a bootable device |
 | `sd` `name` | `sd` |
 | Apple_HFS partition | **`:3`** (matches our driver's own `AddDrive drive#=9`) |
 | `boot-device` (internal) | `/pci@f2000000/mac-io@17/ata-4@1f000/@0:9,\\:tbxi   hd:,\\:tbxi` |
-| Internal disk path | `/pci@f2000000/mac-io@17/ata-4@1f000/@0` — the **`@0`** unit-address form |
+| Internal disk path | `/pci@f2000000/mac-io@17/ata-4@1f000/@0`, the **`@0`** unit-address form |
 
 `words` on `sd`, all **real installed methods**, not strings in a ROM image:
 
@@ -76,7 +76,7 @@ dma-alloc  dma-free  size  timeout  cmdbuf
 ## Two results that look like failures and are not
 
 **`:2` → `MAC-PARTS: specified partition is not valid`.** This is the Apple partition-map package
-*correctly* reporting that entry 2 is not mountable — which it can only know **after reading the map
+*correctly* reporting that entry 2 is not mountable, which it can only know **after reading the map
 off the disk**. The `:2` error is therefore itself proof the read path works. It was first misread as a
 possible card defect.
 
@@ -98,11 +98,11 @@ stage instead of leaving you to guess:
 | `FAILED TO OPEN DISK-LABEL !!!` | partition-map / disk-label package |
 | `FAILED TO OPEN DEBLOCKER !!!` | the deblocker (block→byte) layer |
 | `Block Transfer Unsuccessful !!!` | an actual `read-blocks` transfer |
-| `NO ADDRESSES ASSIGNED !!!` | PCI BAR assignment — OF gave the card no window |
+| `NO ADDRESSES ASSIGNED !!!` | PCI BAR assignment, OF gave the card no window |
 
 Having the dump *before* the OF session is what makes this card's failure modes pre-decoded.
 
-## ⚠⚠ THE FOUR TRAPS — each one cost a reboot
+## ⚠⚠ THE FOUR TRAPS, each one cost a reboot
 
 All four are the same underlying error: **confusing Open Firmware's BROWSING vocabulary with its
 EXECUTION vocabulary, and trusting an instrument's output without checking the instrument was ready.**
@@ -116,7 +116,7 @@ live as `0 >`, and accepted no keystrokes at all.
 `output-device`. On New World Macs **the USB keyboard binding is frequently lost** in that rebuild.
 
 - **Recovery:** power cycle. None of those three words writes NVRAM.
-- ⚠⚠ **NEVER put it in `nvramrc`** — there it runs on every boot and strands the machine in a
+- ⚠⚠ **NEVER put it in `nvramrc`**, there it runs on every boot and strands the machine in a
   keyboard-dead Open Firmware permanently.
 - **Why it was wrong at all:** that incantation comes from the PowerPC Linux world, for machines that
   reach OF with *no* console. On a Mac whose console is demonstrably fine, it can only break what works.
@@ -125,17 +125,17 @@ live as `0 >`, and accepted no keystrokes at all.
 ended the session, because it reconfigured the channel the investigation reads through. Ask not only
 "does this persist" but **"can this break the instrument I am reading through."**
 
-### 2. Cmd-Opt-O-F is the wrong door — but `probe-all` alone fixes it
+### 2. Cmd-Opt-O-F is the wrong door, but `probe-all` alone fixes it
 
 Apple OF's startup order is *probe the buses and build the device tree*, **then** consult `auto-boot?`.
 **Cmd-Opt-O-F interrupts before the probe**, so the card's FCode has not run and its node does not
 exist. `dev SunrichSATA3512` → **not found**, which is evidence about the *tree*, not the card.
 
-**Fix: `probe-all` alone** (never with `install-console`). That populated the full tree — USB, keyboard,
-mouse and the card — and **no NVRAM change was needed**.
+**Fix: `probe-all` alone** (never with `install-console`). That populated the full tree, USB, keyboard,
+mouse and the card, and **no NVRAM change was needed**.
 
 `setenv auto-boot? false` also works (OF completes probing, then halts at the prompt) and is reversible
-with `setenv auto-boot? true`, `set-defaults` + `reset-all`, or Cmd-Opt-P-R. **It proved unnecessary —
+with `setenv auto-boot? true`, `set-defaults` + `reset-all`, or Cmd-Opt-P-R. **It proved unnecessary,
 prefer `probe-all`.**
 
 ### 3. `dev` selects; `open-dev` instantiates
@@ -153,13 +153,13 @@ dh @ close-dev
 
 ⚠ Forth gotcha: `"` is a *word*, so there must be **a space after the opening quote**.
 
-**But `dir` needs none of this** — it manages its own instance and tests the whole chain in one line.
+**But `dir` needs none of this**, it manages its own instance and tests the whole chain in one line.
 Reach for `dir` first; `open-dev` only to isolate a stage after `dir` fails ambiguously.
 
-### 4. `dev` vs `dir` — one letter voided a whole round
+### 4. `dev` vs `dir`, one letter voided a whole round
 
 A transcript slip ran `dev <path>:2,\` instead of `dir`. `dev` just selects a node and answers `ok`, so
-an entire round of results — **including a deliberate `:99` known-bad control** — came back bare `ok`
+an entire round of results, **including a deliberate `:99` known-bad control**, came back bare `ok`
 and were **void, not negative**. A control that cannot fail is not a control.
 
 ## What is left for goal 3
@@ -178,10 +178,10 @@ the OS ever needs a disk. The chicken-and-egg solves itself.
 
 ### Next actions
 
-1. **Cheap, read-only:** `dir /pci@f2000000/SunrichSATA3512@15/sd:3,\\` — **double** backslash, the
+1. **Cheap, read-only:** `dir /pci@f2000000/SunrichSATA3512@15/sd:3,\\`, **double** backslash, the
    blessed directory. **Expect failure**, and it is benign: a fact about a volume with nothing blessed,
    not about the FCode. It pre-tests the exact blessed-lookup mechanism `boot` needs.
-2. **The real work:** build a bootable eSATA volume — a blessed System Folder whose `tbxi` is our
+2. **The real work:** build a bootable eSATA volume, a blessed System Folder whose `tbxi` is our
    **patched** Mac OS ROM. On the **expendable** volume per
    [[feedback_os9_bootcode_testing_safety]], never the primary.
 3. Then: `boot /pci@f2000000/SunrichSATA3512@15/sd:3,\\:tbxi`

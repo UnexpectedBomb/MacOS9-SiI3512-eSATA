@@ -1,4 +1,4 @@
-# The fixed benchmark — run this, and only this, for every throughput claim
+# The fixed benchmark, run this, and only this, for every throughput claim
 
 ## Why this exists, and it is the uncomfortable part
 
@@ -15,13 +15,13 @@ We even *measured* how much that matters and then failed to act on it:
 | 51 MB Finder copy | **9.5%** | v172 |
 | 15.7 MB copy | **~45% of DMA chunks** | v179 |
 
-The v170 pair is the killer: **the same driver, the same machine, the same file — 2.8% vs 7.0%, purely
+The v170 pair is the killer: **the same driver, the same machine, the same file, 2.8% vs 7.0%, purely
 because of whether the data had recently been written.** Cache-hot blocks stream out of the drive's
 SLC/cache at line rate, which is exactly the fill rate that overruns our FIFO; cold TLC reads arrive
 slowly enough to drain.
 
 So the v179 number cannot be compared to the v172 number, and I should never have presented it as a
-regression or a baseline. A tuning campaign that cannot compare two runs is not converging — it is
+regression or a baseline. A tuning campaign that cannot compare two runs is not converging, it is
 generating noise and reading it as signal.
 
 ⇒ **RULE: no throughput or short-rate figure may be compared across builds unless both runs used the
@@ -29,14 +29,14 @@ procedure below, verbatim.**
 
 ## The procedure
 
-### Fixed inputs — never vary these
+### Fixed inputs, never vary these
 
 | Parameter | Value |
 |---|---|
 | File | ONE file, same file every time. `Unreal Tournament.img` (546,833,382 bytes) is already on the eSATA volume and is a good pick: large enough to swamp boot noise, single file so there is no directory-walk overhead, and non-compressible. |
 | Direction | eSATA → internal disk (the READ path under contention, which is the case being measured). |
 | Destination | The same folder on the internal boot volume, every time. |
-| Cache state | **COLD.** See below — this is the parameter that was silently varying. |
+| Cache state | **COLD.** See below, this is the parameter that was silently varying. |
 | Concurrency | Nothing else running. No other copy, no QuickBench, no disk utility. |
 
 ### Establishing a COLD read, which is the whole point
@@ -46,7 +46,7 @@ procedure below, verbatim.**
    cache-hot on the drive and will short at 2-3x the cold rate.
 3. Copy the file OFF the eSATA disk. One copy. Do not repeat it in the same boot.
 
-If a run needs a HOT measurement instead, say so explicitly and label it HOT — a hot number and a cold
+If a run needs a HOT measurement instead, say so explicitly and label it HOT, a hot number and a cold
 number are two different benchmarks, not two samples of one.
 
 ### The run order, which is not negotiable
@@ -56,7 +56,7 @@ boot  →  DFA Verify (eSATA volume)  →  ONE copy  →  DFA Verify  →  censu
 ```
 
 - **Census last, same boot.** The counters are cumulative since boot and there is no reset. A census
-  from a later boot describes a different run — the v174 wasted run was exactly this.
+  from a later boot describes a different run, the v174 wasted run was exactly this.
 - **Check the census's own VERNUM line** against the ROM you booted before reading a single number.
 - **Delete the three logs before booting** (`SiI3512 Driver Log`, `SiI3512 Census Log`,
   `SiI3512 Activate Log`). The driver appends; a stale file reads as a fresh one.
@@ -92,7 +92,7 @@ moved and therefore validates the harness:
 - Run QuickBench (or any read-to-memory benchmark) on the eSATA volume with nothing else active.
 - Expect **36-69 MB/s and zero shorts** (v172 measured 109 MB read with exactly 0 shorts as sole
   master).
-- **If that number is wrong, the run is invalid** — something about the setup changed and the
+- **If that number is wrong, the run is invalid**, something about the setup changed and the
   contention figure means nothing. This is the positive control, and the Open Firmware session proved
   again how much a control is worth.
 
@@ -100,5 +100,5 @@ moved and therefore validates the harness:
 
 Write throughput. Writes are PIO-only at ~2.5 MB/s and `kSilDmaWriteProven` is 0, so a write benchmark
 needs its own procedure *and* an LBA-stamped oracle on an expendable volume before DMA writes are ever
-enabled — see [[feedback_measure_every_direction_before_enabling]], which exists because v129 corrupted
+enabled, see [[feedback_measure_every_direction_before_enabling]], which exists because v129 corrupted
 a volume by enabling a direction it had not measured.
