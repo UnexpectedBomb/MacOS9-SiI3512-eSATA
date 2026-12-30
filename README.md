@@ -1,5 +1,12 @@
 # SiI3512 SATA, a from-scratch Mac OS 9 driver for the LaCie 130823 eSATA card
 
+> **This project has ended (December 2026). For these cards, see [Mac OS 9 bootable Silicon Image 3512 ROM](https://68kmla.org/bb/threads/mac-os-9-bootable-silicon-image-3512-rom.53353/) on 68kmla instead.**
+> The Finale of Seem has made a ROM for the card itself, with a separate version for a LaCie card. The driver is then on the
+> card, so the Mac OS ROM file doesn't need to be modified, and Mac OS 9 can start from a disk on the card. Read the thread
+> before you flash a card, and save a copy of the card's own ROM first.
+>
+> This repository stays as the record of the driver. The rest of this page describes the state of August 2026.
+
 A native PowerPC `ndrv` for the Silicon Image **SiI3512** 2-port SATA controller (the LaCie 130823 eSATA
 PCI card) on a Power Mac G4 MDD, Mac OS 9.2.2, written from scratch with Retro68 (no CodeWarrior).
 
